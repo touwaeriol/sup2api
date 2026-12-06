@@ -216,13 +216,6 @@ export default {
     },
     summary: { open: 'Exits {open}/{total}', extra: '{n} converted', limited: '{n} model(s) limited' },
     conversionOff: 'No conversion in use: no entry converted by the common protocol is ticked on the protocol card',
-    marks: {
-      partial: 'Partial {open}/{total}', converted: 'C',
-      own: '{platform}: {protocols}', ownAll: '{platform}: every declared protocol ({protocols})', ownNone: '{platform}: no declared protocol open',
-      conversionAll: '{platform} {protocols} (converted): every model',
-      conversion: '{platform} {protocols} (converted): {n} model(s) {models}',
-      stale: 'Ticked protocols no converter serves now: {protocols}'
-    },
     extraState: {
       stale: 'No converter',
       staleList: 'Ticked, but no converter serves them now: {protocols}. They open again once a converter is back.',

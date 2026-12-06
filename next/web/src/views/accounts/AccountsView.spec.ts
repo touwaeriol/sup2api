@@ -8,6 +8,7 @@ import { SAutoRefresh, SDropdown, SModal, SSwitch } from '@sub2api/ui'
 import AccountModelTest from './AccountModelTest.vue'
 import AccountGroupsCell from './AccountGroupsCell.vue'
 import PlatformIcon from '@/components/platform/PlatformIcon.vue'
+import PluginAvatar from '@/views/plugins/parts/PluginAvatar.vue'
 import EntityPicker from '@/components/EntityPicker.vue'
 
 describe('account editor dialog', () => {
@@ -363,7 +364,7 @@ describe('account status recovery', () => {
 
 describe('account list layout', () => {
   const row = (id: number, over: Partial<Account> = {}) => ({ id, name: 'a@example.com', plugin_key: 'codex', type: 'codex_oauth', status: 'active', schedulable: true, created_by: 1, settings: {}, ...over }) as unknown as Account
-  const renderLayout = () => render({ AccountProtocolMarks: false, STable: { props: ['rows', 'columns'], template: '<div><i data-testid="cols">{{ columns.map((c) => c.key).join() }}</i><div v-for="row in rows" :key="row.id"><slot name="cell-name" :row="row" /><slot name="cell-groups" :row="row" /></div></div>' } })
+  const renderLayout = () => render({ AccountTypeIcon: false, STable: { props: ['rows', 'columns'], template: '<div><i data-testid="cols">{{ columns.map((c) => c.key).join() }}</i><div v-for="row in rows" :key="row.id"><slot name="cell-name" :row="row" /><slot name="cell-groups" :row="row" /></div></div>' } })
   beforeEach(() => {
     mocks.findType.mockReset()
     mocks.get.mockResolvedValue([])
@@ -394,19 +395,31 @@ describe('account list layout', () => {
     }
   })
 
-  it("leads the type line with the marks of the platforms the account's type serves now", () => {
-    mocks.findType.mockReturnValue({ platforms: [{ id: 'anthropic', available: true }, { id: 'foo', available: false }, { id: 'openai' }] })
-    list.items.value = [row(1)]
+  it("leads the type line with one icon: the plugin's own, never a conversion mark", () => {
+    mocks.findType.mockReturnValue({ plugin_key: 'codex', plugin_name: { en: 'Codex' }, icon: 'assets/openai.svg', asset_base: '/p/codex', platforms: [{ id: 'openai' }, { id: 'anthropic' }] })
+    list.items.value = [row(1, { extra_protocols: ['openai.chat', 'anthropic.messages'], protocols: ['openai.responses'] })]
     const w = renderLayout()
-    expect(w.find('[data-testid="account-platforms"]').exists()).toBe(true)
-    expect(w.findAllComponents(PlatformIcon).map((icon) => icon.props('id'))).toEqual(['anthropic', 'openai'])
+    expect(w.findAll('[data-testid="account-type-icon"]')).toHaveLength(1)
+    expect(w.getComponent(PluginAvatar).props()).toMatchObject({ pluginKey: 'codex', icon: 'assets/openai.svg', assetBase: '/p/codex' })
+    expect(w.findAllComponents(PlatformIcon)).toHaveLength(0)
+    expect(w.find('[data-testid="account-platform-converted"]').exists()).toBe(false)
+    expect(w.text()).not.toContain('转')
   })
 
-  it('shows no platform mark for a type that is gone or serves no platform now', () => {
+  it("falls back to the first platform the type serves now when its plugin has no icon", () => {
+    mocks.findType.mockReturnValue({ plugin_key: 'x', plugin_name: { en: 'X' }, platforms: [{ id: 'foo', available: false }, { id: 'anthropic', available: true }, { id: 'openai' }] })
     list.items.value = [row(1)]
-    expect(renderLayout().find('[data-testid="account-platforms"]').exists()).toBe(false)
+    const w = renderLayout()
+    expect(w.findAll('[data-testid="account-type-icon"]')).toHaveLength(1)
+    expect(w.findAllComponents(PlatformIcon).map((icon) => icon.props('id'))).toEqual(['anthropic'])
+    expect(w.findAllComponents(PluginAvatar)).toHaveLength(0)
+  })
+
+  it('shows no icon for a type that is gone or serves no platform now', () => {
+    list.items.value = [row(1)]
+    expect(renderLayout().find('[data-testid="account-type-icon"]').exists()).toBe(false)
     mocks.findType.mockReturnValue({ platforms: [{ id: 'foo', available: false }] })
-    expect(renderLayout().find('[data-testid="account-platforms"]').exists()).toBe(false)
+    expect(renderLayout().find('[data-testid="account-type-icon"]').exists()).toBe(false)
   })
 
   it('hands the groups cell every group of the account: the name the row carries, the platforms the lookup knows', () => {

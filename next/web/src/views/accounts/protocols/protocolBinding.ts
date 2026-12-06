@@ -5,7 +5,7 @@
 // protocols of chosen models. Everything here is pure: the columns an account
 // type offers, the per-model rules of the editor, what is saved, the checks
 // and the summaries. The editor state lives in useProtocolEdit.
-import type { Account, AccountType, ConversionGrade, ModelProtocolRule, SelectableProtocol, ServedVia } from '@/api/types'
+import type { AccountType, ConversionGrade, ModelProtocolRule, SelectableProtocol, ServedVia } from '@/api/types'
 
 /** The entry of `model_protocols` standing for every model no other entry lists. */
 export const REST = '*'
@@ -292,52 +292,4 @@ export function bindingSummary(protocols: readonly string[] | null, rules: Model
 /** Whether a request may be converted on this account: an extra protocol, or a model with a conversion. */
 export function conversionInUse(rules: ModelRules, c: ProtocolColumns, extra: readonly string[] = []): boolean {
   return extra.length > 0 || Object.values(rules).some(ids => converts(c, ids))
-}
-
-// ---------------------------------------------------------------- what an account serves, by platform (account list)
-
-/** A platform an account serves: one its type declares, or one reached through a conversion. */
-export interface PlatformMark {
-  platform: string
-  /** true: reached through conversion only. */
-  converted: boolean
-  /** The columns served: own ones the account opens, or conversions it or some model turns on. */
-  columns: ProtocolColumn[]
-  /** Own columns of the platform (0 for a converted one). */
-  total: number
-  /** Models with a rule converting to the platform (REST included), for a converted one. */
-  models: string[]
-  /** A converted one every model without a rule is served on: an extra protocol of the account. */
-  all: boolean
-}
-
-/**
- * The platforms an account serves (design §5.2): the available platforms of
- * its type with the declared protocols the account opens, then the platforms
- * reached through a conversion, by an extra protocol of the account or by
- * the rule of some model. A platform can be both: Codex declares Responses
- * and converts Chat Completions.
- */
-export function platformMarks(a: Pick<Account, 'protocols' | 'model_protocols' | 'extra_protocols'>, at: TypeProtocols): PlatformMark[] {
-  const c = protocolColumns(at)
-  const protocols = a.protocols ?? null
-  const extra = a.extra_protocols ?? []
-  const rules = rulesByModel(a.model_protocols)
-  const open = openColumns(c, protocols)
-  const own = (at?.platforms ?? [])
-    .filter(p => p.available !== false)
-    .map(p => ({ platform: p.id, converted: false, columns: open.filter(x => x.platform === p.id), total: c.own.filter(x => x.platform === p.id).length, models: [], all: false }))
-  const cross: PlatformMark[] = []
-  for (const column of c.cross) {
-    const models = Object.keys(rules).filter(m => holds(rules[m], column))
-    // An extra protocol reaches the models without a rule; none is left once the other models have one.
-    const all = holds(extra, column) && !(REST in rules)
-    if (!models.length && !all) continue
-    let mark = cross.find(x => x.platform === column.platform)
-    if (!mark) cross.push((mark = { platform: column.platform, converted: true, columns: [], total: 0, models: [], all: false }))
-    mark.columns.push(column)
-    mark.models = [...new Set([...mark.models, ...models])]
-    mark.all ||= all
-  }
-  return [...own, ...cross]
 }

@@ -3,7 +3,7 @@ import type { AccountType } from '@/api/types'
 import { claude, codex, ep, images, openai, type } from './fixtures'
 import {
   bindingIssues, bindingSummary, conversionInUse, defaultProtocols, exitOf, holds, modelProtocolRules, openColumns,
-  cardRules, platformMarks, protocolColumns, REST, ruleCards, rulesByModel, sameModelProtocols, sameProtocolColumns, sameProtocols, toggleColumn,
+  cardRules, protocolColumns, REST, ruleCards, rulesByModel, sameModelProtocols, sameProtocolColumns, sameProtocols, toggleColumn,
   sharedOwnProtocols, staleExtras, suggestedExtras, unknownOwnProtocols, withCardModels, withNewCard, withoutModels, type ModelRules
 } from './protocolBinding'
 
@@ -245,45 +245,5 @@ describe('comparing saved values (bulk edit)', () => {
     expect(sameModelProtocols(one, [{ models: ['a'], protocols: ['x', 'y'] }])).toBe(false)
     expect(sameModelProtocols(one, [{ models: ['a', 'b'], protocols: ['x'] }])).toBe(false)
     expect(sameModelProtocols(undefined, [])).toBe(true)
-  })
-})
-
-describe('the platforms an account serves (account list)', () => {
-  const marks = (a: Parameters<typeof platformMarks>[0], at = openai) => platformMarks(a, at).map(m => [m.platform, m.converted, m.columns.map(c => c.key), m.total, m.all ? 'all' : m.models])
-
-  it('shows the platforms of the type with every own protocol by default, and no conversion', () => {
-    expect(marks({})).toEqual([['openai', false, ['openai.chat', 'openai.responses', 'openai.responses_ws', 'openai.embeddings'], 4, []]])
-  })
-
-  it('counts the own protocols a bound account opens', () => {
-    expect(marks({ protocols: ['openai.chat'] })).toEqual([['openai', false, ['openai.chat'], 4, []]])
-    expect(marks({ protocols: [], model_protocols: [{ models: ['a'], protocols: ['anthropic.messages'] }] })).toEqual([
-      ['openai', false, [], 4, []],
-      ['anthropic', true, ['anthropic.messages'], 0, ['a']]
-    ])
-  })
-
-  it('adds the platforms some model is converted for, with those models', () => {
-    const a = { model_protocols: [{ models: ['claude-sonnet-4-5', 'gpt-5.6'], protocols: ['openai.chat', 'anthropic.messages'] }, { models: ['*'], protocols: ['openai.chat', 'gemini.generate'] }, { models: ['m'], protocols: ['openai.chat'] }] }
-    expect(marks(a).slice(1)).toEqual([
-      ['anthropic', true, ['anthropic.messages'], 0, ['claude-sonnet-4-5', 'gpt-5.6']],
-      ['gemini', true, ['gemini.generate'], 0, ['*']]
-    ])
-  })
-
-  it('marks the platform of an extra protocol as reached by every model, the type\'s own platform included', () => {
-    expect(marks({ extra_protocols: ['openai.chat'] }, codex)).toEqual([
-      ['openai', false, ['openai.responses'], 1, []],
-      ['openai', true, ['openai.chat'], 0, 'all']
-    ])
-    // A rule of the other models leaves no model for the tick: only the models whose rule names the protocol.
-    const ruled = { extra_protocols: ['openai.chat', 'anthropic.messages'], model_protocols: [{ models: ['*'], protocols: ['openai.responses'] }, { models: ['a'], protocols: ['anthropic.messages'] }] }
-    expect(marks(ruled, codex).slice(1)).toEqual([['anthropic', true, ['anthropic.messages'], 0, ['a']]])
-  })
-
-  it('leaves out a platform that is not available now and marks nothing for a type that is gone', () => {
-    const at = { ...openai, platforms: [...openai.platforms, { id: 'foo', label: { en: 'Foo' }, builtin: false, available: false }] } as AccountType
-    expect(marks({}, at).map(m => m[0])).toEqual(['openai'])
-    expect(platformMarks({}, undefined)).toEqual([])
   })
 })

@@ -215,13 +215,6 @@ export default {
     },
     summary: { open: '出口 {open}/{total}', extra: '协议转换 {n}', limited: '限定 {n} 个模型' },
     conversionOff: '未开启协议转换：协议卡里没有勾选经通用协议转换的入口',
-    marks: {
-      partial: '部分 {open}/{total}', converted: '转',
-      own: '{platform}：{protocols}', ownAll: '{platform}：全部声明协议（{protocols}）', ownNone: '{platform}：声明协议均未开放',
-      conversionAll: '{platform} {protocols}（经转换）：全部模型',
-      conversion: '{platform} {protocols}（经转换）：{n} 个模型 {models}',
-      stale: '有已勾选的协议当前没有可用转换器：{protocols}'
-    },
     extraState: {
       stale: '无可用转换器',
       staleList: '已勾选但当前没有可用的转换器：{protocols}。转换器恢复后会自动恢复开放。',

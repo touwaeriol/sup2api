@@ -1,4 +1,4 @@
-// Display names of protocols and models in the protocol cards and marks. A
+// Display names of protocols and models in the protocol cards. A
 // protocol is named, in this order, with the label the server gives it (a
 // plugin's protocol has no other name), with the console's own name
 // ("Chat Completions"), or with its id.
