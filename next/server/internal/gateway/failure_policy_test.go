@@ -525,3 +525,31 @@ func TestDefaultRetryRulesOnlyRetryUsefulRateLimits(t *testing.T) {
 		})
 	}
 }
+
+// OpenAI/Codex answers a revoked OAuth token with 401 token_revoked; the
+// default login rule disables the account on it, and only on 401.
+func TestDefaultLoginRuleDisablesRevokedOpenAIToken(t *testing.T) {
+	p := migrationDraft(defaultGatewaySettings(), AutoDisableSettings{Enabled: true})
+	require.Empty(t, p.validate(t.Context()))
+	full := `{"error":{"message":"Encountered invalidated oauth token for user, failing request","type":null,"code":"token_revoked","param":null},"status":401}`
+	for _, tc := range []struct {
+		name, text string
+		status     int
+		rule       string
+	}{
+		{"full body", full, 401, "login-invalid"},
+		{"code only", `{"error":{"code":"token_revoked"}}`, 401, "login-invalid"},
+		{"message only", `{"error":{"message":"Encountered invalidated oauth token for user, failing request"}}`, 401, "login-invalid"},
+		{"not 401", full, 400, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := p.decide(FailureFacts{Source: "upstream", Status: tc.status, Text: tc.text})
+			require.Equal(t, tc.rule, d.AccountRule)
+			if tc.rule == "" {
+				require.Equal(t, "none", d.AccountAction)
+			} else {
+				require.Equal(t, "disable", d.AccountAction)
+			}
+		})
+	}
+}

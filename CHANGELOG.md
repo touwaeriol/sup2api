@@ -8,7 +8,7 @@
 
 开发完成、尚未上线的改动。发布时改成发布日期的一节，补上提交、实际版本号和发布过程。
 
-（暂无。）
+- **默认失败策略的登录失效规则覆盖 OpenAI/Codex 吊销的 OAuth 令牌**：`login-invalid`（401）的默认关键词加上 `token_revoked`、`invalidated oauth token`（上游回 401 `{"error":{"message":"Encountered invalidated oauth token for user, failing request","code":"token_revoked"}}`）。只改代码默认值（新策略和迁移草稿），没有迁移；已发布的策略由管理员在“失败策略”页手动加这两个关键词。
 
 ## 2026-12-06
 

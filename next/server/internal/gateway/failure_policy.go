@@ -122,7 +122,9 @@ func defaultFailurePolicy() FailurePolicy {
 // and 0074 wrote these rules into a published policy in place of the
 // migrated rule, with keywords only CCGateway produced besides (its Worker's
 // codes and Claude Code's own messages), which 0075 extended and 0102 took
-// out again.
+// out again. The OpenAI/Codex keywords (code token_revoked, message
+// "Encountered invalidated oauth token") came later and reach a published
+// policy only through the administrator.
 func loginAccountRules() []FailureRule {
 	rule := func(id, name, status string, keywords ...string) FailureRule {
 		return FailureRule{ID: id, Name: name, Enabled: true, Action: "disable",
@@ -135,7 +137,9 @@ func loginAccountRules() []FailureRule {
 			"invalid x-api-key",
 			"invalid bearer token",
 			"the security token included in the request is invalid",
-			"your account is not authorized"),
+			"your account is not authorized",
+			"token_revoked",
+			"invalidated oauth token"),
 		rule("account-on-hold", "Account on hold (403)", "403",
 			"oauth authentication is currently not allowed for this organization"),
 	}

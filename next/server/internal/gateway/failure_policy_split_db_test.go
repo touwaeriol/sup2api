@@ -34,6 +34,10 @@ var (
 	keyword0075 = map[string]string{"login-invalid": "stored_login_refused_restart_needed", "account-on-hold": "stored_login_refused_admin"}
 )
 
+// keywordsAfter0102 are the login keywords loginAccountRules gained after
+// migration 0102; no migration writes them into a published policy.
+var keywordsAfter0102 = []string{"token_revoked", "invalidated oauth token"}
+
 func keywords0075(id string) []string {
 	return append(slices.Clone(keywords0072[id]), keyword0075[id])
 }
@@ -346,7 +350,8 @@ func TestMigrationDropsCCGatewayKeywords(t *testing.T) {
 		require.Equal(t, before.Revision+1, p.Revision)
 		for i, r := range loginAccountRules() {
 			require.Equal(t, r.ID, p.AccountRules[i].ID)
-			require.Equal(t, r.Match.Keywords, p.AccountRules[i].Match.Keywords, "migration 0102 and loginAccountRules must agree")
+			want := slices.DeleteFunc(slices.Clone(r.Match.Keywords), func(k string) bool { return slices.Contains(keywordsAfter0102, k) })
+			require.Equal(t, want, p.AccountRules[i].Match.Keywords, "migration 0102 and loginAccountRules must agree")
 		}
 		require.Equal(t, migratedPolicyKeywords(t), p.AccountRules[2].Match.Keywords, "other rules are not touched")
 		want := defaultRetryRules()[1]

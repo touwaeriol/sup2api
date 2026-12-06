@@ -53,10 +53,11 @@ func (m *migrationDB) read(sql string) (v string) {
 	return v
 }
 
-// rows is the text of each row of sql, sorted and joined by ", ".
+// rows is the text of each row of sql, sorted bytewise (COLLATE "C", so the
+// order does not depend on the database's collation) and joined by ", ".
 func (m *migrationDB) rows(sql string) string {
 	m.t.Helper()
-	return m.read(`SELECT coalesce(string_agg(x, ', ' ORDER BY x), '') FROM (` + sql + `) r(x)`)
+	return m.read(`SELECT coalesce(string_agg(x, ', ' ORDER BY x COLLATE "C"), '') FROM (` + sql + `) r(x)`)
 }
 
 // migrate runs the pending migrations and returns those it ran.
