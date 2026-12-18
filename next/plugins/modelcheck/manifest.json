@@ -3,10 +3,10 @@
   "key": "modelcheck",
   "name": { "en": "Model Verification", "zh": "模型检测" },
   "description": {
-    "en": "Checks that accounts answer as the model they claim. Only accounts that natively declare and serve an OpenAI, Anthropic or Gemini dialogue protocol are probed, on that protocol, through pluggable verifiers; the first is the Ikale digital fingerprint (Dubias), whose reference data is built into each plugin version. A round judges only when its top model has at least 75% confidence, and the verdict is the majority of the rounds (else \"low confidence\"); the last 5 verifications keep their answers and diagnostics. Rules pick the accounts and models by group, by chosen accounts of a group or per account; the platform's built-in timer re-checks them periodically, and an account whose fingerprint does not match can be disabled automatically. The account list marks the results.",
-    "zh": "核对账号是否真的是它声称的模型。只检测原生声明并开放 OpenAI、Anthropic 或 Gemini 对话协议的账号，在该协议上经可插拔的验证组件检测；首个组件是 Ikale 数字指纹（Dubias），参考库随插件版本内置。每轮第一名置信度不低于 75% 才判定，多数轮一致才得出结论（否则为\"置信度不足\"）；最近 5 次检测保留回答原文和诊断。规则可按分组、分组内的特定渠道或单个账号选择账号与模型；平台内置定时器周期巡检，指纹不符的账号可自动停用。账号列表用装饰器标记检测结果。"
+    "en": "Checks that accounts answer as the model they claim. Only accounts that natively declare and serve an OpenAI, Anthropic or Gemini dialogue protocol are probed, on that protocol, through pluggable verifiers; the first is the Ikale digital fingerprint (Dubias), whose reference data is built into each plugin version. Each verification sends 3 challenges at once, each once; it judges only on 3 valid answers whose top model has at least 75% confidence (else \"low confidence\" or \"insufficient samples\"); the last 5 verifications keep every probe's outcome, time, answer and diagnostics. Rules pick the accounts and models by group, by chosen accounts of a group or per account; the platform's built-in timer re-checks them periodically, and an account whose fingerprint does not match can be disabled automatically. The account list marks the results.",
+    "zh": "核对账号是否真的是它声称的模型。只检测原生声明并开放 OpenAI、Anthropic 或 Gemini 对话协议的账号，在该协议上经可插拔的验证组件检测；首个组件是 Ikale 数字指纹（Dubias），参考库随插件版本内置。每次检测同时发 3 道题、每道只发一次，3 条回答都有效且第一名置信度不低于 75% 才判定（否则为\"置信度不足\"或\"样本不足\"）；最近 5 次检测保留每条探测的结果、耗时、回答原文和诊断。规则可按分组、分组内的特定渠道或单个账号选择账号与模型；平台内置定时器周期巡检，指纹不符的账号可自动停用。账号列表用装饰器标记检测结果。"
   },
-  "version": "0.3.3",
+  "version": "0.3.4",
   "publisher": "sub2api",
   "icon": "text:M",
   "runtime": "grpc",

@@ -8,8 +8,8 @@ const texts = (o: unknown): string[] => (o && typeof o === 'object' ? Object.val
 describe('messages', () => {
   checkMessages(messages, {
     sources: import.meta.glob<string>(['./*.vue', './*.ts', '!./*.spec.ts', '!./messages*.ts'], { query: '?raw', import: 'default', eager: true }),
-    // Keys looked up with a computed suffix: t(`tabs.${…}`), t(`state.${…}`), t(`mode.${…}`), t(`cfg.rounds.${…}`), t(`cfg.schedule.${…}`), t(`acct.sources.${…}`), t(`history.vote.${…}`), t(`history.analysis.${…}`).
-    dynamic: ['tabs.', 'state.', 'mode.', 'cfg.rounds.', 'cfg.schedule.', 'acct.sources.', 'history.vote.', 'history.analysis.']
+    // Keys looked up with a computed suffix: t(`tabs.${…}`), t(`state.${…}`), t(`mode.${…}`), t(`cfg.schedule.${…}`), t(`cfg.statuses.${…}`), t(`acct.sources.${…}`), t(`history.outcome.${…}`), t(`history.analysis.${…}`).
+    dynamic: ['tabs.', 'state.', 'mode.', 'cfg.schedule.', 'cfg.statuses.', 'acct.sources.', 'history.outcome.', 'history.analysis.']
   })
 
   it('keeps the wording neutral', () => {

@@ -79,9 +79,8 @@ export const result = (over: Partial<Result>): Result => ({
     { model: 'gpt-5.6-luna', probability: 0.061, score: 0 },
     { model: 'gpt-4o', probability: 0.019, score: 0 }
   ],
-  rounds_completed: 3,
+  rounds_completed: 1,
   valid_samples: 3,
-  votes: { matched: 0, mismatched: 3, low_confidence: 0 },
   reference_built_at: '2026-12-14T11:57:33.071Z',
   message: '',
   checked_at: 1_765_000_000,

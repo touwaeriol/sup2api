@@ -2,6 +2,7 @@ package modelcheck
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -13,7 +14,6 @@ import (
 
 	"github.com/Sub2API-Devs/sup2api/next/plugins/modelcheck/internal/model"
 	"github.com/Sub2API-Devs/sup2api/next/plugins/modelcheck/internal/rules"
-	"github.com/Sub2API-Devs/sup2api/next/plugins/modelcheck/internal/verifier"
 )
 
 // probeDelay is how long a fake probe takes.
@@ -90,10 +90,10 @@ func (e *env) timed() (int, time.Duration) {
 	return n, time.Since(start)
 }
 
-// TestBatchRunsConcurrently: one run verifies every account of the batch at
-// once (8 accounts take about one probe), never two at once on an account,
-// reads the account directory once, and a failing pair does not stop the
-// others.
+// TestBatchRunsConcurrently: one run verifies every pair at once, each on
+// its own goroutine (8 accounts take about one probe; so do the 3 models of
+// one account), reads the account directory once, and a failing pair does
+// not stop the others.
 func TestBatchRunsConcurrently(t *testing.T) {
 	e := newEnv(t)
 	l := newLoad(e, 8)
@@ -124,8 +124,7 @@ func TestBatchRunsConcurrently(t *testing.T) {
 		}
 	}
 
-	// Three models of 101 and one of 102: 101's go one after the other,
-	// 102 alongside.
+	// Three models of 101 and one of 102: all four at once.
 	e.putConfig(func(c *rules.Config) {
 		c.Accounts = map[string]rules.AccountOverride{"101": {Mode: rules.ModeCustom, Models: []string{"gpt-5", "o3", "gpt-4.1"}}}
 	})
@@ -133,54 +132,142 @@ func TestBatchRunsConcurrently(t *testing.T) {
 		t.Fatalf("queued %d", q)
 	}
 	l.reset()
-	if n, took := e.timed(); n != 4 || took < 3*probeDelay || took >= 4*probeDelay || l.maxAccount != 1 || l.maxInflight != 2 {
+	if n, took := e.timed(); n != 4 || took < probeDelay || took >= 2*probeDelay || l.maxAccount != 3 || l.maxInflight != 4 {
 		t.Fatalf("ran %d in %s, max per account %d, in flight %d", n, took, l.maxAccount, l.maxInflight)
 	}
 }
 
-// TestConfigIgnoresConcurrency: a configuration saved with the 0.2.0
-// development field concurrency still loads and saves.
-func TestConfigIgnoresConcurrency(t *testing.T) {
+// TestConfigIgnoresRounds: a configuration stored before 0.3.4 with
+// rounds (and the 0.2.0 development field concurrency) still loads, and
+// saving it no longer writes them.
+func TestConfigIgnoresRounds(t *testing.T) {
 	e := newEnv(t)
+	s, err := e.p.store(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := model.Config{ID: model.ConfigID, Version: 4, UpdatedAt: time.Now().UTC(),
+		Config: json.RawMessage(`{"enabled":true,"verifier":"ikale","rounds":3,"concurrency":4,"schedule_mode":"every","every":"6h","groups":[],"accounts":{}}`)}
+	if err := s.db.Create(&old).Error; err != nil {
+		t.Fatal(err)
+	}
 	c := e.config()
+	if c.Version != 4 || c.Config.ScheduleMode != rules.ScheduleEvery || c.Config.Every != "6h" {
+		t.Fatalf("config = %+v", c)
+	}
 	body := map[string]any{"version": c.Version, "config": map[string]any{"enabled": true, "verifier": "ikale", "rounds": 3, "concurrency": 4,
 		"schedule_mode": "off", "groups": []any{}, "accounts": map[string]any{}}}
 	var out storedConfig
 	e.do("PUT", "/config", nil, body, http.StatusOK, &out)
-	if got := e.config(); got.Version != out.Version || got.Config.Rounds != 3 {
-		t.Fatalf("config = %+v", got)
+	var row model.Config
+	if err := s.db.Take(&row, model.ConfigID).Error; err != nil || row.Version != out.Version || strings.Contains(string(row.Config), "rounds") ||
+		strings.Contains(string(row.Config), "concurrency") {
+		t.Fatalf("stored %s (version %d) %v", row.Config, row.Version, err)
+	}
+}
+
+// markRunning marks account's model running, as a re-check does.
+func (e *env) markRunning(account int64, m string) {
+	e.t.Helper()
+	s, err := e.p.store(context.Background())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := s.markRunning(context.Background(), []pair{{AccountID: account, Model: m, Verifier: "ikale"}}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// runJob runs JobManual with ctx on its own goroutine.
+func (e *env) runJob(ctx context.Context) <-chan *pluginv1.RunJobResponse {
+	out := make(chan *pluginv1.RunJobResponse, 1)
+	go func() {
+		resp, err := e.h.App.RunJob(ctx, &pluginv1.RunJobRequest{JobId: JobManual, Args: []byte("{}"), Scope: "cluster", Attempt: 1})
+		if err != nil {
+			e.t.Errorf("RunJob: %v", err)
+		}
+		out <- resp
+	}()
+	return out
+}
+
+// TestNoBarrier: a pair marked running while a run's verifications go on
+// starts within a poll and finishes on its own, while account 101's probe
+// still blocks; the run ends once both are done.
+func TestNoBarrier(t *testing.T) {
+	e := newEnv(t)
+	newLoad(e, 2)
+	release := make(chan struct{})
+	probe := e.fh.ProbeAccountModelFunc
+	e.fh.ProbeAccountModelFunc = func(ctx context.Context, in *pluginv1.ProbeAccountModelRequest) (*pluginv1.ProbeAccountModelResponse, error) {
+		if in.GetAccountId() == 101 {
+			<-release
+		}
+		return probe(ctx, in)
+	}
+	e.p.pollEvery = 20 * time.Millisecond
+	e.putConfig(func(c *rules.Config) {
+		c.Groups = []rules.GroupRule{{GroupID: 9, Scope: rules.ScopeAll, Models: []string{"gpt-5"}}}
+	})
+	if q := e.postRun(map[string]any{"account_ids": []int64{101}}); q != 1 {
+		t.Fatalf("queued %d", q)
+	}
+	e.tasks.take()
+	done := e.runJob(context.Background())
+	time.Sleep(50 * time.Millisecond) // 101 is in flight
+	e.markRunning(102, "gpt-5")
+	deadline := time.Now().Add(5 * time.Second)
+	for e.running() != "101:gpt-5" {
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatalf("102 did not finish while 101 blocked; running %q", e.running())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if r := e.results(map[string]string{"account_id": "102"}); r.Stats != (counts{Total: 1, Matched: 1}) {
+		t.Fatalf("102 = %+v", r.Stats)
+	}
+	select {
+	case resp := <-done:
+		t.Fatalf("the run ended with 101 in flight: %+v", resp)
+	default:
+	}
+	close(release)
+	if resp := <-done; resp.GetCount() != 2 || resp.GetContinueAfterMs() != 0 || e.running() != "" {
+		t.Fatalf("run = %+v, running %q", resp, e.running())
 	}
 }
 
 // TestBatchContinuesNearDeadline: a run stops starting verifications
-// runWindow before its deadline and continues; the next run verifies only
-// what is left (account 101 with three models, one after the other).
+// runWindow before its deadline, lets those in flight finish and continues;
+// the next run verifies only what is left (101's o3, marked after the stop).
 func TestBatchContinuesNearDeadline(t *testing.T) {
 	e := newEnv(t)
 	newLoad(e, 1)
+	e.p.pollEvery = 20 * time.Millisecond
 	e.putConfig(func(c *rules.Config) {
-		c.Groups = []rules.GroupRule{{GroupID: 9, Scope: rules.ScopeAll, Models: []string{"gpt-5", "o3", "gpt-4.1"}}}
+		c.Groups = []rules.GroupRule{{GroupID: 9, Scope: rules.ScopeAll, Models: []string{"gpt-5", "o3"}}}
 	})
-	e.postRun(nil)
-	e.tasks.take()
-	ctx, cancel := context.WithTimeout(context.Background(), runWindow(verifier.DefaultRounds)+probeDelay*3/2)
+	e.markRunning(101, "gpt-5")
+	ctx, cancel := context.WithTimeout(context.Background(), runWindow+probeDelay/2)
 	defer cancel()
-	resp, err := e.h.App.RunJob(ctx, &pluginv1.RunJobRequest{JobId: JobManual, Args: []byte("{}"), Scope: "cluster", Attempt: 1})
-	if err != nil || resp.GetContinueAfterMs() <= 0 || resp.GetCount() != 2 {
-		t.Fatalf("first run = %+v %v", resp, err)
+	done := e.runJob(ctx)
+	time.Sleep(probeDelay * 3 / 4) // past the stop, gpt-5 in flight
+	e.markRunning(101, "o3")
+	if resp := <-done; resp.GetContinueAfterMs() <= 0 || resp.GetCount() != 1 {
+		t.Fatalf("first run = %+v", resp)
 	}
 	if got := e.running(); got != "101:o3" {
 		t.Fatalf("left running %q", got)
 	}
-	resp, err = e.h.App.RunJob(context.Background(), &pluginv1.RunJobRequest{JobId: JobManual, Args: []byte("{}"), Scope: "cluster", Attempt: 1})
-	if err != nil || resp.GetContinueAfterMs() != 0 || resp.GetCount() != 1 || e.running() != "" {
-		t.Fatalf("continued run = %+v %v, running %q", resp, err, e.running())
+	if resp := <-e.runJob(context.Background()); resp.GetContinueAfterMs() != 0 || resp.GetCount() != 1 || e.running() != "" {
+		t.Fatalf("continued run = %+v, running %q", resp, e.running())
 	}
 }
 
 // TestCutVerificationContinues: a verification the run's end cuts keeps its
-// rounds in the history but stays running, like the account's models after
-// it, for the next run to verify; nothing is put in the error state.
+// probes in the history but stays running, for the next run to verify;
+// nothing is put in the error state.
 func TestCutVerificationContinues(t *testing.T) {
 	e := newEnv(t)
 	newLoad(e, 1)
@@ -201,7 +288,7 @@ func TestCutVerificationContinues(t *testing.T) {
 	e.ver.cut = true
 	ending, cancel := context.WithTimeout(ctx, 20*time.Second) // probes are bounded by the deadline by now
 	defer cancel()
-	k := b.accounts[0][0]
+	k := b.keys[0]
 	if state, err := e.p.verifyPair(ending, b, k); state != stateCut || err != nil {
 		t.Fatalf("verifyPair = %q %v", state, err)
 	}
@@ -211,5 +298,89 @@ func TestCutVerificationContinues(t *testing.T) {
 	runs, err := s.runs(ctx, k.AccountID, k.Model)
 	if err != nil || len(runs) != 1 || runs[0].State != model.StateError {
 		t.Fatalf("history %+v %v", runs, err)
+	}
+}
+
+// TestNoDoubleStart: a pair that ends after a poll read it as running (its
+// verdict stored meanwhile) is not started again from that stale read; the
+// poll after it sees the verdict. Marked running again after it ended (a
+// recheck), the same run picks it up once more.
+func TestNoDoubleStart(t *testing.T) {
+	e := newEnv(t)
+	newLoad(e, 1)
+	release := make(chan struct{})
+	var mu sync.Mutex
+	probes := 0
+	probe := e.fh.ProbeAccountModelFunc
+	e.fh.ProbeAccountModelFunc = func(ctx context.Context, in *pluginv1.ProbeAccountModelRequest) (*pluginv1.ProbeAccountModelResponse, error) {
+		mu.Lock()
+		probes++
+		mu.Unlock()
+		<-release
+		return probe(ctx, in)
+	}
+	e.p.pollEvery = 20 * time.Millisecond
+	e.putConfig(func(c *rules.Config) {
+		c.Groups = []rules.GroupRule{{GroupID: 9, Scope: rules.ScopeAll, Models: []string{"gpt-5"}}}
+	})
+	e.markRunning(101, "gpt-5")
+	reads := 0
+	e.p.afterRunningRead = func() {
+		// The second read happens right after the pair started, while its
+		// probe blocks: it reads the pair running. Let the pair end before
+		// the read's keys are checked against the pairs in flight.
+		if reads++; reads != 2 {
+			return
+		}
+		close(release)
+		for deadline := time.Now().Add(5 * time.Second); e.running() != "" && time.Now().Before(deadline); {
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(100 * time.Millisecond) // past the pair's broadcast and the end of its goroutine
+	}
+	if resp := <-e.runJob(context.Background()); resp.GetCount() != 1 {
+		t.Fatalf("run = %+v", resp)
+	}
+	mu.Lock()
+	n := probes
+	mu.Unlock()
+	if n != 1 { // the stub verifier sends one probe per verification
+		t.Fatalf("%d probes, want 1 (the pair started twice)", n)
+	}
+
+	// A recheck marked while the run goes on is picked up again.
+	e.p.afterRunningRead = nil
+	blocked := make(chan struct{})
+	e.fh.ProbeAccountModelFunc = func(ctx context.Context, in *pluginv1.ProbeAccountModelRequest) (*pluginv1.ProbeAccountModelResponse, error) {
+		mu.Lock()
+		probes++
+		mu.Unlock()
+		if in.GetAccountId() == 101 && in.GetModel() == "o3" {
+			<-blocked
+		}
+		return probe(ctx, in)
+	}
+	waitRunning := func(want string) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); e.running() != want; {
+			if time.Now().After(deadline) {
+				t.Fatalf("running %q, want %q", e.running(), want)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	e.putConfig(func(c *rules.Config) {
+		c.Groups = []rules.GroupRule{{GroupID: 9, Scope: rules.ScopeAll, Models: []string{"gpt-5", "o3"}}}
+	})
+	e.markRunning(101, "o3")
+	e.markRunning(101, "gpt-5")
+	done := e.runJob(context.Background())
+	waitRunning("101:o3") // gpt-5 done in this run, o3 blocked
+	time.Sleep(50 * time.Millisecond)
+	e.markRunning(101, "gpt-5") // rechecked in the same run
+	waitRunning("101:o3")
+	close(blocked)
+	if resp := <-done; resp.GetCount() != 3 || e.running() != "" {
+		t.Fatalf("second run = %+v, running %q", resp, e.running())
 	}
 }

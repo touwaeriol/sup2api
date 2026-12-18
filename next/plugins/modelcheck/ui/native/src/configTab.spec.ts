@@ -68,6 +68,21 @@ describe('ConfigTab', () => {
     expect(w.find('[data-testid="mc-save"]').exists()).toBe(false)
   })
 
+  it('saves the account status switches, defaulting a configuration without them', async () => {
+    const { w, api } = await mountTab()
+    const sw = (label: string) => byLabel(w, 'SSwitch', label)
+    expect([sw('Check enabled accounts'), sw('Check disabled accounts'), sw('Check automatically disabled accounts')].map((x) => x.props('modelValue'))).toEqual([true, false, true])
+    sw('Check disabled accounts').vm.$emit('update:modelValue', true)
+    sw('Check automatically disabled accounts').vm.$emit('update:modelValue', false)
+    await flushPromises()
+    await w.get('[data-testid="mc-save"]').trigger('click')
+    await flushPromises()
+    expect(api.put.mock.calls[0][1].config.account_statuses).toEqual({ active: true, disabled: true, auto_disabled: false })
+    const { normalizeConfig } = await import('./host')
+    expect(normalizeConfig({ enabled: true }).account_statuses).toEqual({ active: true, disabled: false, auto_disabled: true })
+    expect(normalizeConfig({ account_statuses: { active: false } as never }).account_statuses).toEqual({ active: false, disabled: false, auto_disabled: true })
+  })
+
   it('lists a period the console does not offer as is', async () => {
     const { w } = await mountTab()
     byLabel(w, 'SSelect', 'Schedule (platform task)').vm.$emit('update:modelValue', '6h')

@@ -24,46 +24,74 @@ function routes(over: { override?: AccountOverride | null } = {}) {
       return { version: 5, updated_at: 2, override }
     }),
     'POST /run': vi.fn(() => ({ queued: 2 })),
-    'GET /history': vi.fn(() => ({ items: [historyRun] }))
+    'GET /history': vi.fn(() => ({ items: [historyRun, oldRun] }))
   }
   return r
 }
 
+const ok = (n: number, ms: number) => ({
+  outcome: 'ok',
+  elapsed_ms: ms,
+  finish_reason: 'stop',
+  input_tokens: 120,
+  output_tokens: 900,
+  text: '12, 7, 300',
+  text_bytes: n,
+  diagnostic: { parsed_numbers: 301, minimum_numbers: 166, accepted: true, raw_out_of_range_count: 0 }
+})
+
 const historyRun = {
   id: 7,
   model: 'gpt-6.3-astra',
-  state: 'mismatched',
+  state: 'insufficient',
   reference_built_at: '2026-12-14T11:57:33.071Z',
   checked_at: 1_765_000_000,
   summary: {
     verifier: 'ikale',
     protocol: 'openai.responses',
     top_model: 'gpt-5.5',
-    top_probability: 0.91,
-    probability_status: 'reference_calibrated',
+    top_probability: 0,
+    probability_status: 'uncalibrated',
     top_candidates: [],
-    rounds_completed: 1,
-    valid_samples: 3,
-    votes: { matched: 0, mismatched: 1, low_confidence: 0 },
-    message: ''
+    valid_samples: 2,
+    message: '2/3 valid answers: 1 timed out'
   },
   rounds: [
     {
-      vote: 'mismatched',
-      analysis: 'scored',
-      top_model: 'gpt-5.5',
-      top_probability: 0.91,
+      analysis: 'partial',
+      valid_samples: 2,
+      samples: [
+        { expected_count: 301, attempts: [ok(70000, 37200)] },
+        { expected_count: 310, attempts: [{ outcome: 'timeout', elapsed_ms: 180000, error_code: 'probe_timeout', error: 'ran past 180s', text: '1, 2', text_bytes: 4 }] },
+        { expected_count: 320, attempts: [ok(10, 41000)] }
+      ]
+    }
+  ]
+}
+
+// A run of 0.3.0–0.3.3: rounds, re-sends, no outcome or time recorded.
+const oldRun = {
+  id: 6,
+  model: 'gpt-6.2-astra',
+  state: 'matched',
+  reference_built_at: '',
+  checked_at: 1_764_000_000,
+  summary: { verifier: 'ikale', protocol: 'openai.responses', top_model: 'gpt-6.2-astra', top_probability: 0.9, probability_status: 'reference_calibrated', top_candidates: [], valid_samples: 3, message: '' },
+  rounds: [
+    {
+      vote: 'matched',
       valid_samples: 3,
       samples: [
         {
-          expected_count: 301,
+          expected_count: 300,
           attempts: [
             { status: 529, error_code: 'overloaded_error', error: 'busy', text: '', text_bytes: 0 },
-            { finish_reason: 'stop', input_tokens: 120, output_tokens: 900, text: '12, 7, 300', text_bytes: 70000, diagnostic: { parsed_numbers: 301, minimum_numbers: 166, accepted: true, raw_out_of_range_count: 0 } }
+            { text: '1', text_bytes: 1, diagnostic: { parsed_numbers: 1, minimum_numbers: 165, accepted: false, raw_out_of_range_count: 0 } }
           ]
         }
       ]
-    }
+    },
+    { vote: 'matched', valid_samples: 3, samples: [{ expected_count: 300, attempts: [{ text: '1', text_bytes: 1 }] }] }
   ]
 }
 
@@ -106,29 +134,18 @@ describe('ModelCheckAccountTab', () => {
     expect(w.text()).not.toContain('Top-3')
   })
 
-  it('shows the vote of the rounds and the reference data, low confidence apart', async () => {
+  it('shows the reference data, low confidence apart, and no vote', async () => {
     const r = routes()
     r['GET /results'] = () => ({
       stats: { total: 2, matched: 0, mismatched: 1, low_confidence: 1, insufficient: 0, pending: 0, running: 0, error: 0 },
-      items: [result({}), result({ model: 'gpt-6.2-astra', state: 'low_confidence', top_model: 'gpt-6.2-astra', top_probability: 0.62, votes: { matched: 1, mismatched: 1, low_confidence: 1 } })],
+      items: [result({}), result({ model: 'gpt-6.2-astra', state: 'low_confidence', top_model: 'gpt-6.2-astra', top_probability: 0.62 })],
       page: { page: 1, page_size: 200, total: 2 }
     })
     const { w } = await mountTab(r)
-    const votes = w.findAll('[data-testid="mc-votes"]').map((v) => v.text())
-    expect(votes).toEqual(['Mismatched 3/3 · Reference data 2026-12-14', 'Matched 1 · mismatched 1 · low confidence 1 (of 3 rounds) · Reference data 2026-12-14'])
+    const refs = w.findAll('[data-testid="mc-reference"]').map((v) => v.text())
+    expect(refs).toEqual(['Reference data 2026-12-14', 'Reference data 2026-12-14'])
     expect(w.text()).toContain('Low confidence')
-  })
-
-  it('shows where the mismatched rounds point, beside the mean ranking\'s top model', async () => {
-    const r = routes()
-    r['GET /results'] = () => ({
-      stats: { total: 1, matched: 0, mismatched: 1, low_confidence: 0, insufficient: 0, pending: 0, running: 0, error: 0 },
-      items: [result({ votes: { matched: 0, mismatched: 2, low_confidence: 1, mismatch_model: 'gpt-5.6-luna', mismatch_probability: 0.9 } })],
-      page: { page: 1, page_size: 200, total: 1 }
-    })
-    const { w } = await mountTab(r)
-    expect(w.get('[data-testid="mc-mismatch-model"]').text()).toBe('Mismatched rounds detected gpt-5.6-luna 90.0%')
-    expect(w.text()).toContain('gpt-5.5')
+    expect(w.text()).not.toMatch(/rounds|\d\/3 ·/)
   })
 
   it('reads the recent details when opened, the answers behind their own toggle', async () => {
@@ -138,24 +155,33 @@ describe('ModelCheckAccountTab', () => {
     await w.get('[data-testid="mc-history"] button').trigger('click')
     await flushPromises()
     expect(api.get).toHaveBeenCalledWith('/history', { account_id: '109' })
-    const run = w.get('[data-testid="mc-history-run"]')
+    const [run, old] = w.findAll('[data-testid="mc-history-run"]')
     expect(run.text()).toContain('gpt-6.3-astra')
-    expect(run.text()).toContain('Mismatched 1/1')
+    // The 3 probes in the title, each with its outcome and time; the timeout in danger.
+    const probes = run.findAll('[data-testid="mc-history-probe"]')
+    expect(probes.map((p) => p.text())).toEqual(['OK · 37.2 s', 'Timed out · 180.0 s', 'OK · 41.0 s'])
+    expect(probes[1].attributes('data-tone') ?? probes[1].html()).toContain('danger')
     await run.get('button').trigger('click')
     await flushPromises()
     const text = run.text()
-    expect(text).toContain('Round 1')
-    expect(text).toContain('Calibrated')
-    expect(text).toContain('Top gpt-5.5 91.0%')
-    expect(text).toContain('Challenge 1 · 301 numbers asked')
-    expect(text).toContain('Sent 2 times')
-    expect(text).toContain('HTTP 529 overloaded_error busy')
-    expect(text).toContain('Valid · 301 numbers, 166 needed · Finish reason stop · Tokens in 120 / out 900')
+    expect(text).not.toMatch(/Round|Send \d|Sent \d/)
+    expect(text).toContain('2/3 valid answers: 1 timed out')
+    expect(text).toContain('Ranking only')
+    expect(text).toContain('Challenge 2 · 310 numbers asked')
+    expect(text).toContain('Timed out · 180.0 s')
+    expect(text).toContain('probe_timeout ran past 180s')
+    expect(text).toContain('301 numbers, 166 needed · Finish reason stop · Tokens in 120 / out 900')
     expect(text).not.toContain('12, 7, 300')
     const answer = run.findAll('button').find((b) => b.text() === 'Answer')!
     await answer.trigger('click')
     expect(run.text()).toContain('12, 7, 300')
     expect(run.text()).toContain('70000 bytes; the first 64 KB are kept')
+    // A run before 0.3.4: the last send of each challenge of every round, outcome guessed, no time.
+    expect(old.findAll('[data-testid="mc-history-probe"]').map((p) => p.text())).toEqual(['Invalid answer', 'OK'])
+    await old.get('button').trigger('click')
+    await flushPromises()
+    expect(old.text()).toContain('Error')
+    expect(old.text()).toContain('HTTP 529 overloaded_error busy')
   })
 
   it('saves the account override inline and reloads', async () => {

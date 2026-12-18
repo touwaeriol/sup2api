@@ -4,6 +4,7 @@ import { SAlert, SBadge, SButton, SCard, SChip, SHint, SInput, SRowAction, SSele
 import AccountOverrideModal from './AccountOverrideModal.vue'
 import GroupRuleModal from './GroupRuleModal.vue'
 import {
+  accountStatuses,
   canManage,
   clone,
   cronValid,
@@ -26,7 +27,7 @@ import {
 } from './host'
 
 // The configuration in three cards: the verifier and default strategy
-// (master switch, verifier, rounds, the schedule the plugin keeps as a
+// (master switch, verifier, the schedule the plugin keeps as a
 // platform task, first check on add, automatic disabling of mismatched
 // accounts) saved through the bar below; the group rules and the account
 // overrides, each saved as soon as its dialog or removal is confirmed
@@ -104,16 +105,11 @@ function persist(edit: (c: ModelCheckConfig) => void, done = 'cfg.saved') {
 }
 
 // ---- strategy options
+// A value the plugin accepts but the console does not offer (another verifier, another period) is listed as is.
 const verifierOptions = computed<SelectOption[]>(() => {
   const opts = verifiers.value.map(v => ({ value: v.id, label: host.i18n.text(v.name) }))
   const cur = draft.value?.verifier
   return cur && !opts.some(o => o.value === cur) ? [...opts, { value: cur, label: cur }] : opts
-})
-// A value the plugin accepts but the console does not offer (other rounds, another period) is listed as is.
-const roundsOptions = computed<SelectOption[]>(() => {
-  const opts = [3, 1].map(n => ({ value: n, label: t(`cfg.rounds.${n}`) }))
-  const cur = draft.value?.rounds
-  return cur && cur !== 3 && cur !== 1 ? [...opts, { value: cur, label: t('cfg.roundsN', { n: cur }) }] : opts
 })
 const scheduleOptions = computed<SelectOption[]>(() => {
   const opts = ['off', ...everyChoices, 'cron'].map(v => ({ value: v, label: t(`cfg.schedule.${v}`) }))
@@ -196,9 +192,6 @@ async function removeOverride(id: number) {
         <SSettingRow :label="t('cfg.strategy.verifier')" :description="t('cfg.strategy.verifierHint')">
           <SSelect v-model="draft.verifier" :options="verifierOptions" :disabled="!manage" :aria-label="t('cfg.strategy.verifier')" />
         </SSettingRow>
-        <SSettingRow :label="t('cfg.strategy.rounds')" :description="t('cfg.strategy.roundsHint')">
-          <SSelect v-model="draft.rounds" :options="roundsOptions" :disabled="!manage" :aria-label="t('cfg.strategy.rounds')" />
-        </SSettingRow>
         <SSettingRow :label="t('cfg.strategy.schedule')" :description="t('cfg.strategy.scheduleHint')">
           <SSelect v-model="schedule" :options="scheduleOptions" :disabled="!manage" :aria-label="t('cfg.strategy.schedule')" data-testid="mc-schedule" />
           <SInput
@@ -215,6 +208,14 @@ async function removeOverride(id: number) {
         <SHint v-if="draft.schedule_mode === 'cron'" size="xs" :tone="cronBad ? 'danger' : 'muted'" class="mc-row-hint">{{
           t(cronBad ? 'cfg.strategy.cronInvalid' : 'cfg.strategy.cronHint')
         }}</SHint>
+        <SSettingRow
+          v-for="st in accountStatuses"
+          :key="st"
+          :label="t(`cfg.statuses.${st}`)"
+          :description="t(`cfg.statuses.${st}Hint`)"
+        >
+          <SSwitch v-model="draft.account_statuses[st]" :disabled="!manage" :aria-label="t(`cfg.statuses.${st}`)" :data-testid="`mc-status-${st}`" />
+        </SSettingRow>
         <SSettingRow :label="t('cfg.strategy.triggerOnAdd')" :description="t('cfg.strategy.triggerOnAddHint')">
           <SSwitch v-model="draft.trigger_on_add" :disabled="!manage" :aria-label="t('cfg.strategy.triggerOnAdd')" />
         </SSettingRow>

@@ -28,7 +28,7 @@ import {
 // its models, and an inline panel setting its own models: follow its
 // groups' rules, verify the models ticked, or exempt it (PUT
 // /accounts/override, then everything reloads). Below, each model with its
-// result, the highest-probability model and Top-3, the vote of the rounds,
+// result, the highest-probability model and Top-3, the reference data,
 // and a rerun; under them the recent verification details (HistoryPanel),
 // read again whenever the results reload.
 const props = defineProps<{ account: { id: number; name?: string } }>()

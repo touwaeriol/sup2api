@@ -3,12 +3,12 @@ package modelcheck
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -97,8 +97,8 @@ func (c *statusCatalog) set(id int64, status string) {
 	c.status[id] = status
 }
 
-// TestDisabledAccountsSkipped: a disabled account is never queued, and one
-// disabled while its batch runs is not probed for its next model.
+// TestDisabledAccountsSkipped: by default a disabled account is never
+// queued, and one disabled after its pairs were queued is not probed.
 func TestDisabledAccountsSkipped(t *testing.T) {
 	e := newEnv(t)
 	cat := serveStatuses(e)
@@ -118,34 +118,25 @@ func TestDisabledAccountsSkipped(t *testing.T) {
 		t.Fatalf("running %q", got)
 	}
 
-	// 10 is disabled while its first model is checked, a minute and more
-	// before the second starts.
-	var clock atomic.Int64
-	start := time.Unix(1_800_000_000, 0)
-	e.p.now = func() time.Time { return start.Add(time.Duration(clock.Load())) }
-	probe := e.fh.ProbeAccountModelFunc
-	e.fh.ProbeAccountModelFunc = func(ctx context.Context, in *pluginv1.ProbeAccountModelRequest) (*pluginv1.ProbeAccountModelResponse, error) {
-		cat.set(in.GetAccountId(), "disabled")
-		clock.Add(int64(2 * time.Minute))
-		return probe(ctx, in)
-	}
+	// 10 is disabled after its models were queued: neither is probed.
+	cat.set(10, "disabled")
 	e.tasks.take()
 	resp, err = e.h.App.RunJob(context.Background(), &pluginv1.RunJobRequest{JobId: JobManual, Args: []byte("{}"), Scope: "cluster", Attempt: 1})
-	if err != nil || resp.GetCount() != 1 || !strings.HasSuffix(resp.GetMessage(), "; skipped 1 of disabled accounts") {
+	if err != nil || resp.GetCount() != 0 || !strings.HasSuffix(resp.GetMessage(), "; skipped 2 of accounts whose status is not verified") {
 		t.Fatalf("run = %+v %v", resp, err)
 	}
 	e.mu.Lock()
 	probes := len(e.probes)
 	e.mu.Unlock()
-	if probes != 1 {
+	if probes != 0 {
 		t.Fatalf("%d probes", probes)
 	}
 	r := e.results(map[string]string{"account_id": "10"})
-	if r.Stats != (counts{Total: 2, Matched: 1, Error: 1}) {
+	if r.Stats != (counts{Total: 2, Error: 2}) {
 		t.Fatalf("results = %+v", r.Stats)
 	}
 	for _, it := range r.Items {
-		if it.Model == "gpt-6.1-sol" && it.Message != "skipped: the account is disabled" {
+		if it.Message != "skipped: the account is disabled" {
 			t.Fatalf("skipped = %+v", it)
 		}
 	}
@@ -192,5 +183,87 @@ func TestMigrationReclassifiesVotes(t *testing.T) {
 	if vote.State != model.StateInsufficient || vote.TopProbability != 0 || string(vote.TopCandidates) != "[]" || vote.TopModel != "gpt-5.6-luna" ||
 		calibrated.State != model.StateMismatched || calibrated.TopProbability != 0.99 {
 		t.Fatalf("after 0002: %+v / %+v", vote, calibrated)
+	}
+}
+
+// TestAccountStatusesFilter: each account status is verified or not as its
+// switch says, alone, for a manual run and the periodic one: queued and
+// probed when on, neither when off.
+func TestAccountStatusesFilter(t *testing.T) {
+	for _, status := range []string{rules.StatusActive, rules.StatusDisabled, rules.StatusAutoDisabled} {
+		for _, on := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s %v", status, on), func(t *testing.T) {
+				e := newEnv(t)
+				cat := serveStatuses(e)
+				cat.set(10, status)
+				cat.set(20, status)
+				// Only this status's switch differs from the others.
+				sw := rules.AccountStatuses{Active: !on, Disabled: !on, AutoDisabled: !on}
+				switch status {
+				case rules.StatusActive:
+					sw.Active = on
+				case rules.StatusDisabled:
+					sw.Disabled = on
+				default:
+					sw.AutoDisabled = on
+				}
+				e.putConfig(func(c *rules.Config) {
+					c.AccountStatuses = &sw
+					c.Groups = []rules.GroupRule{{GroupID: 1, Scope: rules.ScopeAll, Models: []string{"gpt-5"}}}
+				})
+				want := 0
+				if on {
+					want = 2
+				}
+				if q := e.postRun(nil); q != want {
+					t.Fatalf("manual run queued %d, want %d", q, want)
+				}
+				e.runQueued()
+				resp, err := e.h.App.RunJob(context.Background(), &pluginv1.RunJobRequest{JobId: JobPeriodic, Scope: "cluster", Attempt: 1})
+				if err != nil || int(resp.GetCount()) != want {
+					t.Fatalf("periodic = %+v %v, want %d", resp, err, want)
+				}
+				e.runQueued()
+				e.mu.Lock()
+				probes := len(e.probes)
+				e.mu.Unlock()
+				if probes != 2*want {
+					t.Fatalf("%d probes, want %d", probes, 2*want)
+				}
+			})
+		}
+	}
+}
+
+// TestAccountStatusesDefault: a configuration stored before the setting
+// verifies active and automatically disabled accounts, not disabled ones,
+// and is saved with the switches.
+func TestAccountStatusesDefault(t *testing.T) {
+	e := newEnv(t)
+	s, err := e.p.store(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := model.Config{ID: model.ConfigID, Version: 2, UpdatedAt: time.Now().UTC(),
+		Config: json.RawMessage(`{"enabled":true,"verifier":"ikale","rounds":3,"schedule_mode":"off","groups":[{"group_id":1,"scope":"all","models":["gpt-5"]}],"accounts":{}}`)}
+	if err := s.db.Create(&old).Error; err != nil {
+		t.Fatal(err)
+	}
+	c := e.config()
+	if c.Config.AccountStatuses == nil || *c.Config.AccountStatuses != rules.DefaultAccountStatuses() {
+		t.Fatalf("statuses = %+v", c.Config.AccountStatuses)
+	}
+	cat := serveStatuses(e)
+	cat.set(10, rules.StatusAutoDisabled)
+	cat.set(20, rules.StatusDisabled)
+	if got := e.postRun(nil); got != 1 || e.running() != "10:gpt-5" {
+		t.Fatalf("queued %d, running %q", got, e.running())
+	}
+	e.putConfig(func(*rules.Config) {})
+	var row model.Config
+	var stored rules.Config
+	if err := s.db.Take(&row, model.ConfigID).Error; err != nil || json.Unmarshal(row.Config, &stored) != nil ||
+		stored.AccountStatuses == nil || *stored.AccountStatuses != rules.DefaultAccountStatuses() {
+		t.Fatalf("stored %s %v", row.Config, err)
 	}
 }

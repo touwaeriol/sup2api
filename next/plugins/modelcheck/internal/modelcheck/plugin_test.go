@@ -88,15 +88,15 @@ func (f *fakeTasks) task(id string) (pluginsdk.Task, bool) {
 }
 
 // stubVerifier answers the top model set for a claimed model, after one
-// probe; for a claim set insufficient its rounds have 2 valid answers and
+// probe; for a claim set insufficient its ranking has 2 valid answers and
 // no probability, for one set low its top candidate has 60%.
 type stubVerifier struct {
 	mu           sync.Mutex
 	top          map[string]string
 	insufficient map[string]bool
 	low          map[string]bool
-	// cut ends a verification after its first round, as a run's context
-	// ending does.
+	// cut ends a verification with the run's context error after its
+	// probe, as a run's context ending does.
 	cut bool
 }
 
@@ -110,12 +110,15 @@ func (s *stubVerifier) set(claimed, top string) {
 	s.top[claimed] = top
 }
 
-func (s *stubVerifier) Verify(ctx context.Context, claimed string, rounds int, probe verifier.ProbeFunc) (verifier.Verdict, error) {
-	if _, err := probe(ctx, "list numbers"); err != nil {
-		return verifier.Verdict{}, err
+func (s *stubVerifier) Verify(ctx context.Context, claimed string, probe verifier.ProbeFunc) (verifier.Verdict, error) {
+	start := time.Now()
+	ans, err := probe(ctx, "list numbers")
+	trace := verifier.Trace{Samples: []verifier.Sample{{ExpectedCount: 300, Attempts: []verifier.Attempt{verifier.NewAttempt(ans, err, time.Since(start))}}}}
+	if err != nil {
+		return verifier.Verdict{Trace: trace, Message: err.Error()}, err
 	}
 	s.mu.Lock()
-	top, insufficient, low := s.top[claimed], s.insufficient[claimed], s.low[claimed]
+	top, insufficient, low, cut := s.top[claimed], s.insufficient[claimed], s.low[claimed], s.cut
 	s.mu.Unlock()
 	if top == "" {
 		top = claimed
@@ -124,17 +127,14 @@ func (s *stubVerifier) Verify(ctx context.Context, claimed string, rounds int, p
 	if low {
 		p = 0.6
 	}
-	round := verifier.Round{ValidSamples: 3, Ranking: []verifier.Ranked{{Model: top, Score: 2, Probability: ptr(p)}, {Model: "other", Score: 1, Probability: ptr(1 - p)}}}
+	v := verifier.Judge(claimed, []verifier.Ranked{{Model: top, Score: 2, Probability: ptr(p)}, {Model: "other", Score: 1, Probability: ptr(1 - p)}}, 3)
 	if insufficient {
-		round = verifier.Round{ValidSamples: 2, Ranking: []verifier.Ranked{{Model: top, Score: 2}, {Model: "other", Score: 1}}}
+		v = verifier.Judge(claimed, []verifier.Ranked{{Model: top, Score: 2}, {Model: "other", Score: 1}}, 2)
 	}
-	if s.cut {
-		v, _ := verifier.Aggregate(claimed, []verifier.Round{round})
-		v.ReferenceVersion = "2026-12-14T11:57:33.071Z"
+	v.ReferenceVersion, v.Trace = "2026-12-14T11:57:33.071Z", trace
+	if cut {
 		return v, context.DeadlineExceeded
 	}
-	v, _ := verifier.Aggregate(claimed, slices.Repeat([]verifier.Round{round}, rounds))
-	v.ReferenceVersion = "2026-12-14T11:57:33.071Z"
 	return v, nil
 }
 
@@ -301,7 +301,7 @@ func (e *env) results(query map[string]string) resultsPage {
 func TestConfigDefaultsAndTasks(t *testing.T) {
 	e := newEnv(t)
 	c := e.config()
-	if c.Version != 0 || c.UpdatedAt != nil || !c.Config.Enabled || c.Config.Verifier != "ikale" || c.Config.Rounds != 3 ||
+	if c.Version != 0 || c.UpdatedAt != nil || !c.Config.Enabled || c.Config.Verifier != "ikale" ||
 		c.Config.ScheduleMode != "off" || c.Config.Every != "24h" || c.Config.Groups == nil || c.Config.Accounts == nil {
 		t.Fatalf("default = %+v", c)
 	}
@@ -379,7 +379,6 @@ func TestRunVerifyAutoDisable(t *testing.T) {
 	e := newEnv(t)
 	e.putConfig(func(c *rules.Config) {
 		c.AutoDisableOnMismatch = true
-		c.Rounds = 2
 		c.Groups = []rules.GroupRule{
 			{GroupID: 1, Scope: rules.ScopeAll, Models: []string{"gpt-5", "gpt-image-2"}},
 			{GroupID: 1, Scope: rules.ScopeAccounts, AccountIDs: []int64{10}, Models: []string{"gpt-6.1-sol"}},
@@ -413,16 +412,14 @@ func TestRunVerifyAutoDisable(t *testing.T) {
 	}
 	sol := r.Items[slices.IndexFunc(r.Items, func(it resultItem) bool { return it.Model == "gpt-6.1-sol" })]
 	if sol.State != model.StateMismatched || sol.TopModel != "gpt-5.6-luna" || sol.ValidSamples != 3 || sol.TopProbability != 0.92 || sol.ProbabilityStatus != verifier.ProbabilityCalibrated ||
-		sol.RoundsCompleted != 2 || len(sol.TopCandidates) != 2 || sol.CheckedAt == nil || sol.NativeProtocol != "openai.responses" ||
+		sol.RoundsCompleted != 1 || len(sol.TopCandidates) != 2 || sol.CheckedAt == nil || sol.NativeProtocol != "openai.responses" ||
 		sol.Source != rules.SourceGroup || !slices.Equal(sol.SourceGroupIDs, []int64{1}) || sol.AccountName != "alpha" || sol.Verifier != "ikale" {
 		t.Fatalf("gpt-6.1-sol = %+v", sol)
 	}
-	if sol.Votes == nil || sol.Votes.MismatchModel != "gpt-5.6-luna" || sol.Votes.MismatchProbability != 0.92 || sol.Votes.Mismatched != 2 {
-		t.Fatalf("gpt-6.1-sol votes = %+v", sol.Votes)
-	}
-	// 10 gpt-5 ran while gpt-6.1-sol was still running: no change then.
+	// 10's two models run at once: whichever ends second sees the mismatch
+	// (the first may too, which disables 10 once more).
 	states := e.takeStates()
-	if len(states) != 2 {
+	if len(states) < 2 || len(states) > 3 {
 		t.Fatalf("states = %v", states)
 	}
 	var disabled, cleared []int64
@@ -430,7 +427,7 @@ func TestRunVerifyAutoDisable(t *testing.T) {
 		switch s.GetAction() {
 		case pluginv1.AccountAutomaticState_ACTION_DISABLE:
 			disabled = append(disabled, s.GetAccountId())
-			if s.GetReason() != "fingerprint mismatch on gpt-6.1-sol (detected as gpt-5.6-luna in 2 of 2 rounds, 92.0%)" {
+			if s.GetReason() != "fingerprint mismatch on gpt-6.1-sol (detected as gpt-5.6-luna, 92.0%)" {
 				t.Errorf("reason = %q", s.GetReason())
 			}
 		case pluginv1.AccountAutomaticState_ACTION_CLEAR:
@@ -438,7 +435,7 @@ func TestRunVerifyAutoDisable(t *testing.T) {
 		}
 	}
 	// 10 is disabled on its mismatch, 20 matches all.
-	if !slices.Equal(disabled, []int64{10}) || !slices.Equal(cleared, []int64{20}) {
+	if disabled = slices.Compact(disabled); !slices.Equal(disabled, []int64{10}) || !slices.Equal(cleared, []int64{20}) {
 		t.Fatalf("disabled %v cleared %v", disabled, cleared)
 	}
 

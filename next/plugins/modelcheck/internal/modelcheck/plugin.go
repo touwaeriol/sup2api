@@ -22,8 +22,8 @@ const (
 	// JobPeriodic queues a verification of every target on the schedule
 	// of the configuration.
 	JobPeriodic = "periodic_verify"
-	// JobManual verifies one (account, model); it has no schedule and only
-	// runs what Enqueue submits.
+	// JobManual verifies the (account, model) pairs in the running state;
+	// it has no schedule and only runs what Enqueue submits.
 	JobManual = "manual_verify"
 	// TopicUpdated tells the other nodes the configuration or results changed.
 	TopicUpdated = "updated"
@@ -44,8 +44,12 @@ type Plugin struct {
 	host      pluginsdk.Host
 	log       *slog.Logger
 	now       func() time.Time
-	verifiers *verifier.Registry
-	tasksOf   func(pluginsdk.Host) pluginsdk.Tasks
+	pollEvery time.Duration
+	// afterRunningRead runs in nextBatch between reading the running pairs
+	// and skipping those in flight (tests: order a race; nil otherwise).
+	afterRunningRead func()
+	verifiers        *verifier.Registry
+	tasksOf          func(pluginsdk.Host) pluginsdk.Tasks
 }
 
 // Option tunes New.
@@ -66,6 +70,11 @@ func WithClock(now func() time.Time) Option {
 	return func(p *Plugin) { p.now = now }
 }
 
+// WithPollInterval replaces pollInterval (tests).
+func WithPollInterval(d time.Duration) Option {
+	return func(p *Plugin) { p.pollEvery = d }
+}
+
 // New returns the plugin.
 func New(opts ...Option) *Plugin {
 	p := &Plugin{
@@ -74,6 +83,7 @@ func New(opts ...Option) *Plugin {
 		BroadcastMux: pluginsdk.NewBroadcastMux(),
 		log:          slog.Default(),
 		now:          time.Now,
+		pollEvery:    pollInterval,
 		verifiers:    verifier.NewRegistry(ikale.New()),
 		tasksOf:      func(h pluginsdk.Host) pluginsdk.Tasks { return h.Tasks() },
 	}

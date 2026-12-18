@@ -46,18 +46,64 @@ const (
 // MinEvery is the shortest period of the periodic verification.
 const MinEvery = 10 * time.Minute
 
-// Config is the configuration document.
+// Config is the configuration document. A document saved before 0.3.4 may
+// carry "rounds" (one verification now sends one batch of probes): it is
+// ignored on reading and no longer written.
 type Config struct {
-	Enabled               bool                       `json:"enabled"`
-	Verifier              string                     `json:"verifier"`
-	Rounds                int                        `json:"rounds"`
-	ScheduleMode          string                     `json:"schedule_mode"`
-	Every                 string                     `json:"every"`
-	Cron                  string                     `json:"cron"`
-	TriggerOnAdd          bool                       `json:"trigger_on_add"`
-	AutoDisableOnMismatch bool                       `json:"auto_disable_on_mismatch"`
-	Groups                []GroupRule                `json:"groups"`
-	Accounts              map[string]AccountOverride `json:"accounts"`
+	Enabled               bool   `json:"enabled"`
+	Verifier              string `json:"verifier"`
+	ScheduleMode          string `json:"schedule_mode"`
+	Every                 string `json:"every"`
+	Cron                  string `json:"cron"`
+	TriggerOnAdd          bool   `json:"trigger_on_add"`
+	AutoDisableOnMismatch bool   `json:"auto_disable_on_mismatch"`
+	// AccountStatuses picks the account statuses verified; a document
+	// saved before 0.3.4 has none and takes DefaultAccountStatuses.
+	AccountStatuses *AccountStatuses           `json:"account_statuses"`
+	Groups          []GroupRule                `json:"groups"`
+	Accounts        map[string]AccountOverride `json:"accounts"`
+}
+
+// Account statuses of the directory (InspectableAccount.status): the core
+// writes only these three; an automatic disable (usage limit, mismatch, ...)
+// is auto_disabled whatever its release time.
+const (
+	StatusActive       = "active"
+	StatusDisabled     = "disabled"
+	StatusAutoDisabled = "auto_disabled"
+)
+
+// AccountStatuses tells, per account status, whether its accounts are
+// verified (queued and probed).
+type AccountStatuses struct {
+	Active       bool `json:"active"`
+	Disabled     bool `json:"disabled"`
+	AutoDisabled bool `json:"auto_disabled"`
+}
+
+// DefaultAccountStatuses is the behaviour before the setting: an
+// administrator's disable is skipped, an automatic one verified still, so
+// that the plugin can lift its own disable once the account matches again.
+func DefaultAccountStatuses() AccountStatuses {
+	return AccountStatuses{Active: true, AutoDisabled: true}
+}
+
+// Verifies reports whether accounts of status are verified; a status the
+// core does not write is never.
+func (c Config) Verifies(status string) bool {
+	s := DefaultAccountStatuses()
+	if c.AccountStatuses != nil {
+		s = *c.AccountStatuses
+	}
+	switch status {
+	case StatusActive:
+		return s.Active
+	case StatusDisabled:
+		return s.Disabled
+	case StatusAutoDisabled:
+		return s.AutoDisabled
+	}
+	return false
 }
 
 // GroupRule verifies Models on the accounts of a group: all of them, or
@@ -80,13 +126,13 @@ type AccountOverride struct {
 // Default is the configuration before one is saved.
 func Default() Config {
 	return Config{
-		Enabled:      true,
-		Verifier:     "ikale",
-		Rounds:       verifier.DefaultRounds,
-		ScheduleMode: ScheduleOff,
-		Every:        "24h",
-		Groups:       []GroupRule{},
-		Accounts:     map[string]AccountOverride{},
+		Enabled:         true,
+		Verifier:        "ikale",
+		ScheduleMode:    ScheduleOff,
+		Every:           "24h",
+		AccountStatuses: new(DefaultAccountStatuses()),
+		Groups:          []GroupRule{},
+		Accounts:        map[string]AccountOverride{},
 	}
 }
 
@@ -101,11 +147,8 @@ func (c *Config) Normalize(known func(string) bool) error {
 	if !known(c.Verifier) {
 		bad("verifier: unknown verifier %q", c.Verifier)
 	}
-	if c.Rounds == 0 {
-		c.Rounds = verifier.DefaultRounds
-	}
-	if c.Rounds < verifier.MinRounds || c.Rounds > verifier.MaxRounds {
-		bad("rounds: must be %d to %d", verifier.MinRounds, verifier.MaxRounds)
+	if c.AccountStatuses == nil {
+		c.AccountStatuses = new(DefaultAccountStatuses())
 	}
 	if c.ScheduleMode == "" {
 		c.ScheduleMode = ScheduleOff

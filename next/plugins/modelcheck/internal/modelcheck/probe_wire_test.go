@@ -5,6 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
 
 	"github.com/Sub2API-Devs/sup2api/next/plugins/modelcheck/internal/model"
@@ -28,58 +31,46 @@ func TestProbeWire(t *testing.T) {
 	}
 }
 
-// A probe takes at most 3 minutes, a re-send no more than its round's retry
-// budget left, and none runs into the last 30 s before the run's deadline.
+// A probe takes at most 3 minutes, and none runs into the last 30 s before
+// the run's deadline.
 func TestProbeTimeout(t *testing.T) {
 	now := time.Now()
 	bg := context.Background()
 	if d := probeTimeout(bg, now); d != 3*time.Minute {
 		t.Fatalf("no bound: %s", d)
 	}
-	if d := probeTimeout(verifier.WithProbeLimit(bg, verifier.DefaultRetry.Budget), now); d != 3*time.Minute {
-		t.Fatalf("a re-send with the whole budget left: %s", d)
-	}
-	if d := probeTimeout(verifier.WithProbeLimit(bg, 70*time.Second), now); d != 70*time.Second {
-		t.Fatalf("a re-send's budget: %s", d)
-	}
 	ctx, cancel := context.WithDeadline(bg, now.Add(2*time.Minute))
 	defer cancel()
 	if d := probeTimeout(ctx, now); d != 90*time.Second {
 		t.Fatalf("the run's deadline: %s", d)
 	}
-	if d := probeTimeout(verifier.WithProbeLimit(ctx, 40*time.Second), now); d != 40*time.Second {
-		t.Fatalf("both: %s", d)
+}
+
+// A probe call past its deadline is a timeout; any other failed call is an
+// error.
+func TestProbeCallError(t *testing.T) {
+	if got := verifier.Classify(probeCallError(status.Error(codes.DeadlineExceeded, "late"))); got != verifier.OutcomeTimeout {
+		t.Fatalf("deadline = %s", got)
+	}
+	err := probeCallError(status.Error(codes.Unavailable, "gone"))
+	if got := verifier.Classify(err); got != verifier.OutcomeError || err.Error() != "probe: gone" {
+		t.Fatalf("unavailable = %s %v", got, err)
 	}
 }
 
-// The automatic disable names the model the mismatched rounds named; a
-// result from before 0.3.0 has only its top model.
+// The automatic disable names the model detected and its probability.
 func TestMismatchReason(t *testing.T) {
-	r := model.Result{Model: "gpt-6.1-sol", TopModel: "gpt-6-astra", TopProbability: 0.5, RoundsPlanned: 3, VotesMismatched: 2,
-		MismatchModel: "gpt-5.6-luna", MismatchProbability: 0.91}
-	if got := mismatchReason(r); got != "fingerprint mismatch on gpt-6.1-sol (detected as gpt-5.6-luna in 2 of 3 rounds, 91.0%)" {
+	r := model.Result{Model: "gpt-6.1-sol", TopModel: "gpt-5.6-luna", TopProbability: 0.91}
+	if got := mismatchReason(r); got != "fingerprint mismatch on gpt-6.1-sol (detected as gpt-5.6-luna, 91.0%)" {
 		t.Fatalf("reason = %q", got)
-	}
-	r.MismatchModel = ""
-	if got := mismatchReason(r); got != "fingerprint mismatch on gpt-6.1-sol (top match: gpt-6-astra 50.0%)" {
-		t.Fatalf("old reason = %q", got)
 	}
 }
 
 // A run stops starting verifications early enough for the longest of them
-// to end before its deadline, and the one-hour task leaves a window to start
-// them in for every number of rounds.
+// (its probes at once, each at most probeTimeoutMax) to end before its
+// deadline, which leaves most of the one-hour task to start them in.
 func TestRunWindow(t *testing.T) {
-	// Each round: 3 min of first sends and a 4-minute re-send budget.
-	if w := runWindow(3); w != 22*time.Minute+30*time.Second {
-		t.Fatalf("window of 3 rounds = %s", w)
-	}
-	if w := runWindow(verifier.MaxRounds); w != 36*time.Minute+30*time.Second || w > taskTimeout {
-		t.Fatalf("window of %d rounds = %s, the task has %s", verifier.MaxRounds, w, taskTimeout)
-	}
-	// A round's budget leaves room for one re-send that takes a probe's
-	// whole limit.
-	if verifier.DefaultRetry.Budget <= probeTimeoutMax {
-		t.Fatalf("retry budget %s is not longer than a probe's %s", verifier.DefaultRetry.Budget, probeTimeoutMax)
+	if runWindow != 4*time.Minute+30*time.Second || runWindow > taskTimeout/10 {
+		t.Fatalf("window = %s, the task has %s", runWindow, taskTimeout)
 	}
 }

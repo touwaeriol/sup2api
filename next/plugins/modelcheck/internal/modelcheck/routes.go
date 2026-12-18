@@ -333,7 +333,6 @@ type resultItem struct {
 	TopCandidates     []verifier.Candidate `json:"top_candidates"`
 	RoundsCompleted   int                  `json:"rounds_completed"`
 	ValidSamples      int                  `json:"valid_samples"`
-	Votes             *verifier.Votes      `json:"votes"`
 	ReferenceBuiltAt  string               `json:"reference_built_at"`
 	Message           string               `json:"message"`
 	CheckedAt         *time.Time           `json:"checked_at"`
@@ -355,7 +354,7 @@ func (v *view) item(e entry, mt rules.ModelTarget) resultItem {
 	}
 	it.State, it.TopModel, it.TopProbability, it.ProbabilityStatus = r.State, r.TopModel, r.TopProbability, r.ProbabilityStatus
 	it.RoundsCompleted, it.ValidSamples, it.Message, it.CheckedAt = r.RoundsCompleted, r.ValidSamples, r.Message, r.CheckedAt
-	it.Votes, it.ReferenceBuiltAt = votesOf(r), r.ReferenceBuiltAt
+	it.ReferenceBuiltAt = r.ReferenceBuiltAt
 	if r.Protocol != "" {
 		it.NativeProtocol = r.Protocol
 	}
@@ -366,16 +365,6 @@ func (v *view) item(e entry, mt rules.ModelTarget) resultItem {
 		_ = json.Unmarshal(r.TopCandidates, &it.TopCandidates)
 	}
 	return it
-}
-
-// votesOf is the vote of a result's rounds, nil before 0.3.0 recorded it.
-func votesOf(r model.Result) *verifier.Votes {
-	if r.RoundsPlanned == 0 {
-		return nil
-	}
-	return &verifier.Votes{Matched: r.VotesMatched, Mismatched: r.VotesMismatched,
-		LowConfidence: r.RoundsPlanned - r.VotesMatched - r.VotesMismatched,
-		MismatchModel: r.MismatchModel, MismatchProbability: r.MismatchProbability}
 }
 
 var resultStates = []string{model.StateMatched, model.StateMismatched, model.StateLowConfidence, model.StateInsufficient, StatePending, model.StateRunning, model.StateError}
@@ -447,13 +436,12 @@ func queryID(req *pluginv1.HTTPRequest, name string) (int64, *pluginv1.HTTPRespo
 }
 
 type summaryModel struct {
-	Model             string          `json:"model"`
-	State             string          `json:"state"`
-	TopModel          string          `json:"top_model"`
-	TopProbability    float64         `json:"top_probability"`
-	ProbabilityStatus string          `json:"probability_status"`
-	ValidSamples      int             `json:"valid_samples"`
-	Votes             *verifier.Votes `json:"votes"`
+	Model             string  `json:"model"`
+	State             string  `json:"state"`
+	TopModel          string  `json:"top_model"`
+	TopProbability    float64 `json:"top_probability"`
+	ProbabilityStatus string  `json:"probability_status"`
+	ValidSamples      int     `json:"valid_samples"`
 }
 
 type accountSummary struct {
@@ -496,7 +484,7 @@ func (p *Plugin) getSummary(ctx context.Context, req *pluginv1.HTTPRequest) (*pl
 			it := v.item(e, mt)
 			sum.add(it.State)
 			sum.Models = append(sum.Models, summaryModel{Model: it.Model, State: it.State, TopModel: it.TopModel, TopProbability: it.TopProbability,
-				ProbabilityStatus: it.ProbabilityStatus, ValidSamples: it.ValidSamples, Votes: it.Votes})
+				ProbabilityStatus: it.ProbabilityStatus, ValidSamples: it.ValidSamples})
 			if it.CheckedAt != nil && (sum.CheckedAt == nil || it.CheckedAt.After(*sum.CheckedAt)) {
 				sum.CheckedAt = it.CheckedAt
 			}
@@ -543,7 +531,7 @@ type historyItem struct {
 }
 
 // getHistory lists the last verifications of an account (of one model with
-// model=), newest first per model: their verdicts and what every round
+// model=), newest first per model: their verdicts and what every probe
 // sent and got (runRetention per model).
 func (p *Plugin) getHistory(ctx context.Context, req *pluginv1.HTTPRequest) (*pluginv1.HTTPResponse, error) {
 	accountID, bad := queryID(req, "account_id")

@@ -31,11 +31,13 @@ export interface AccountOverride {
   verifier?: string
 }
 
+/** The account statuses the core writes; each has its own switch in account_statuses. */
+export const accountStatuses = ['active', 'disabled', 'auto_disabled'] as const
+export type AccountStatus = (typeof accountStatuses)[number]
+
 export interface ModelCheckConfig {
   enabled: boolean
   verifier: string
-  /** Voting rounds per model: 1 (quick) or 3 (standard). */
-  rounds: number
   schedule_mode: ScheduleMode
   /** '6h' | '12h' | '24h' | '168h' while schedule_mode is 'every'. */
   every: string
@@ -43,6 +45,8 @@ export interface ModelCheckConfig {
   cron: string
   trigger_on_add: boolean
   auto_disable_on_mismatch: boolean
+  /** Whether accounts of each status are verified (queued and probed). */
+  account_statuses: Record<AccountStatus, boolean>
   groups: GroupRule[]
   accounts: Record<string, AccountOverride>
 }
@@ -117,22 +121,8 @@ export const inspectable = (a: CatalogAccount) => a.native_protocols.length > 0
 export type State = 'matched' | 'mismatched' | 'low_confidence' | 'insufficient' | 'pending' | 'running' | 'error'
 export const states: readonly State[] = ['mismatched', 'matched', 'low_confidence', 'insufficient', 'pending', 'running', 'error']
 
-/** A round judges only when its top model has at least this calibrated probability (the Ikale site's 75%). */
-export const THRESHOLD = 0.75
-
-/** How the rounds of a verification voted; together they are the rounds run. */
-export interface Votes {
-  matched: number
-  mismatched: number
-  low_confidence: number
-  /** The model the mismatched rounds named most often (a tie to the higher round probability); absent without one. */
-  mismatch_model?: string
-  /** That model's round probability, 0..1. */
-  mismatch_probability?: number
-}
-
-/** Answers one verifier round takes; a round with all of them valid gets a calibrated probability. */
-export const SAMPLES_PER_ROUND = 3
+/** Probes one verification sends, all at once and each once; with all of them valid it gets a calibrated probability. */
+export const PROBES = 3
 
 export interface Candidate {
   model: string
@@ -159,11 +149,10 @@ export interface Result {
   /** 'reference_calibrated': top_probability is a confidence; otherwise there is none. */
   probability_status: ProbabilityStatus
   top_candidates: Candidate[]
+  /** 1 when the answers were ranked. */
   rounds_completed: number
-  /** The most valid answers of one round (of SAMPLES_PER_ROUND). */
+  /** How many of the PROBES answers were valid. */
   valid_samples: number
-  /** null for results stored before 0.3.0. */
-  votes: Votes | null
   /** built_at of the reference data the answers were scored with ('' before 0.3.0). */
   reference_built_at: string
   message: string
@@ -260,8 +249,14 @@ export interface Diagnostic {
   raw_out_of_range_count: number
 }
 
-/** One send of a challenge. */
+/** How a probe ended (0.3.4; older runs have none: attemptOutcome guesses). */
+export type Outcome = 'ok' | 'invalid' | 'timeout' | 'overloaded' | 'error'
+
+/** One probe of a challenge. */
 export interface Attempt {
+  outcome?: Outcome
+  /** How long the probe took (0.3.4). */
+  elapsed_ms?: number
   status?: number
   error_code?: string
   error?: string
@@ -274,21 +269,21 @@ export interface Attempt {
   diagnostic?: Diagnostic
 }
 
+/** One challenge: one probe since 0.3.4 (before, a challenge could be sent again). */
 export interface Sample {
   expected_count: number
   attempts: Attempt[]
-  /** How the round's analysis read the last answer. */
+  /** How the analysis of all the answers read this one. */
   diagnostic?: Diagnostic
 }
 
-export interface RoundTrace {
+/** What a verification sent and got; a run before 0.3.4 has one per round. */
+export interface Trace {
   samples: Sample[]
   /** The detector's decision: scored, partial, unscorable, not_model. */
   analysis?: string
-  vote: 'matched' | 'mismatched' | 'low_confidence'
-  top_model?: string
-  top_probability?: number
   valid_samples: number
+  /** Why a round before 0.3.4 was short. */
   error?: string
 }
 
@@ -305,13 +300,24 @@ export interface HistoryRun {
     top_probability: number
     probability_status: ProbabilityStatus
     top_candidates: Candidate[] | null
-    rounds_completed: number
     valid_samples: number
-    votes: Votes
     message: string
   }
-  rounds: RoundTrace[] | null
+  rounds: Trace[] | null
 }
+
+/** A probe's outcome; a run before 0.3.4 recorded none: an error, else an answer the detector accepted or not. */
+export const attemptOutcome = (a: Attempt): Outcome =>
+  a.outcome ?? (a.error || a.error_code ? 'error' : a.diagnostic && !a.diagnostic.accepted ? 'invalid' : 'ok')
+
+export const outcomeTone = (o: Outcome) => (o === 'ok' ? 'success' : o === 'timeout' || o === 'error' ? 'danger' : 'warning')
+
+/** A duration in seconds with one decimal: "37.2 s" ('' when unknown). */
+export const elapsedText = (ms: number | undefined) => (ms == null ? '' : useMcHost().t('history.seconds', { s: (ms / 1000).toFixed(1) }))
+
+/** The last probe of every challenge of a run, in order (one per challenge since 0.3.4). */
+export const runProbes = (run: HistoryRun): Attempt[] =>
+  (run.rounds ?? []).flatMap(r => r.samples ?? []).flatMap(s => (s.attempts?.length ? [s.attempts[s.attempts.length - 1]] : []))
 
 /** The last verifications of an account (5 per model), newest first per model. */
 export async function fetchHistory(accountId: number, model?: string): Promise<HistoryRun[]> {
@@ -328,7 +334,6 @@ export interface SummaryModel {
   top_probability: number
   probability_status?: ProbabilityStatus
   valid_samples?: number
-  votes?: Votes | null
 }
 
 export interface AccountSummary extends Stats {
@@ -477,27 +482,7 @@ export const calibrated = (r: { probability_status?: string }) => r.probability_
 
 /** A verdict's confidence: its probability in percent, or "confidence unavailable · based on n/3 valid samples". */
 export const confidence = (r: { probability_status?: string; top_probability: number; valid_samples?: number }) =>
-  calibrated(r) ? percent(r.top_probability) : useMcHost().t('status.noConfidence', { n: r.valid_samples ?? 0, total: SAMPLES_PER_ROUND })
-
-/**
- * The vote of the rounds: "matched 2/3" for a matched verdict, "mismatched
- * 2/3" for a mismatched one, else every count ("matched 1 · mismatched 1 ·
- * low confidence 1 of 3 rounds"); '' without votes (before 0.3.0).
- */
-export function votesText(state: string, v: Votes | null | undefined): string {
-  if (!v) return ''
-  const t = useMcHost().t
-  const n = v.matched + v.mismatched + v.low_confidence
-  if (state === 'matched') return t('votes.matched', { m: v.matched, n })
-  if (state === 'mismatched') return t('votes.mismatched', { m: v.mismatched, n })
-  return t('votes.all', { m: v.matched, x: v.mismatched, l: v.low_confidence, n })
-}
-
-/** "Mismatched rounds detected X 91.2%": where the mismatched votes point, '' without one. TopModel stays the mean ranking's top. */
-export function mismatchText(v: Votes | null | undefined): string {
-  if (!v?.mismatch_model) return ''
-  return useMcHost().t('votes.mismatchModel', { model: v.mismatch_model, p: percent(v.mismatch_probability ?? 0) })
-}
+  calibrated(r) ? percent(r.top_probability) : useMcHost().t('status.noConfidence', { n: r.valid_samples ?? 0, total: PROBES })
 
 /** The date of a reference data built_at ("2026-12-14"), or ''. */
 export const referenceDate = (builtAt: string | null | undefined) => (builtAt ?? '').slice(0, 10)
@@ -527,12 +512,13 @@ export const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T
 export const defaultConfig = (): ModelCheckConfig => ({
   enabled: true,
   verifier: 'ikale',
-  rounds: 3,
   schedule_mode: 'off',
   every: '24h',
   cron: '',
   trigger_on_add: false,
   auto_disable_on_mismatch: false,
+  // As before the setting: an automatic disable is verified still, so that the plugin can lift its own.
+  account_statuses: { active: true, disabled: false, auto_disabled: true },
   groups: [],
   accounts: {}
 })
@@ -542,6 +528,7 @@ export const normalizeConfig = (c: Partial<ModelCheckConfig> | null | undefined)
   const out = { ...defaultConfig(), ...(c ?? {}) }
   out.groups = (out.groups ?? []).map(g => ({ ...g, account_ids: g.account_ids ?? [], models: g.models ?? [] }))
   out.accounts = out.accounts ?? {}
+  out.account_statuses = { ...defaultConfig().account_statuses, ...(out.account_statuses ?? {}) }
   return out
 }
 

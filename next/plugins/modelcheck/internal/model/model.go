@@ -34,11 +34,11 @@ func (Config) TableName() string { return Prefix + "configs" }
 const (
 	StateMatched    = "matched"
 	StateMismatched = "mismatched"
-	// StateInsufficient: no round had enough valid answers for a
-	// calibrated probability; nothing is judged (no disable, no clear).
+	// StateInsufficient: too few valid answers for a calibrated
+	// probability; nothing is judged (no disable, no clear).
 	StateInsufficient = "insufficient"
-	// StateLowConfidence: calibrated rounds, but no majority of the rounds
-	// had a top candidate of at least 75%; nothing is judged either.
+	// StateLowConfidence: calibrated, but the top candidate has less than
+	// 75%; nothing is judged either.
 	StateLowConfidence = "low_confidence"
 	StateRunning       = "running"
 	StateError         = "error"
@@ -56,15 +56,17 @@ type Result struct {
 	ProbabilityStatus string          `gorm:"not null;default:''"`
 	TopCandidates     json.RawMessage `gorm:"type:jsonb;not null;default:'[]'::jsonb"`
 	RoundsCompleted   int             `gorm:"type:integer;not null;default:0"`
-	// ValidSamples is the most valid answers of one round (of 3).
+	// ValidSamples is how many of the 3 answers were valid.
 	ValidSamples int `gorm:"type:integer;not null;default:0"`
 	// RoundsPlanned is how many rounds ran, VotesMatched and
-	// VotesMismatched how many of them judged so.
+	// VotesMismatched how many of them judged so (0.3.0–0.3.3; since
+	// 0.3.4 a verification is one round and the votes stay 0).
 	RoundsPlanned   int `gorm:"type:integer;not null;default:0"`
 	VotesMatched    int `gorm:"type:integer;not null;default:0"`
 	VotesMismatched int `gorm:"type:integer;not null;default:0"`
 	// MismatchModel is the model the mismatched rounds named most often,
-	// MismatchProbability its round probability (verifier.Votes).
+	// MismatchProbability its round probability (0.3.0–0.3.3; empty since
+	// 0.3.4, the disable names TopModel).
 	MismatchModel       string  `gorm:"not null;default:''"`
 	MismatchProbability float64 `gorm:"type:double precision;not null;default:0"`
 	ReferenceBuiltAt    string  `gorm:"not null;default:''"`
@@ -76,7 +78,7 @@ type Result struct {
 func (Result) TableName() string { return Prefix + "results" }
 
 // Run is one past verification of an (account, model): its verdict and
-// what its rounds sent and got. The newest few of a pair are kept.
+// what its probes sent and got (Rounds: a list of verifier.Trace). The newest few of a pair are kept.
 type Run struct {
 	ID               int64           `gorm:"primaryKey;index:plg_modelcheck__runs_pair_idx,priority:3"`
 	AccountID        int64           `gorm:"not null;index:plg_modelcheck__runs_pair_idx,priority:1"`

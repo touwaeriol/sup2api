@@ -45,10 +45,12 @@ func ruleAccount(a *pluginv1.InspectableAccount) rules.Account {
 	}
 }
 
-// entry is one account the configuration verifies something on.
+// entry is one account the configuration verifies something on; verified
+// tells whether its status is verified (rules.Config.Verifies).
 type entry struct {
-	account *pluginv1.InspectableAccount
-	target  rules.Target
+	account  *pluginv1.InspectableAccount
+	target   rules.Target
+	verified bool
 }
 
 // plan lists the accounts with a target, by id.
@@ -56,7 +58,7 @@ func plan(cfg rules.Config, cat *catalog) []entry {
 	var out []entry
 	for _, a := range cat.accounts {
 		if t := cfg.Target(ruleAccount(a)); len(t.Models) > 0 {
-			out = append(out, entry{account: a, target: t})
+			out = append(out, entry{account: a, target: t, verified: cfg.Verifies(a.GetStatus())})
 		}
 	}
 	slices.SortFunc(out, func(x, y entry) int { return cmp.Compare(x.account.GetId(), y.account.GetId()) })
@@ -80,26 +82,10 @@ func (e entry) pairs() []pair {
 	return out
 }
 
-// probeable reports whether an account may be probed: one an administrator
-// disabled, or the core put in error, is skipped. An automatic disable is
-// probed still, so that the plugin can lift its own once the account
-// matches again (reconcile).
-func probeable(a *pluginv1.InspectableAccount) bool {
-	s := a.GetStatus()
-	return s != accountDisabled && s != accountError
-}
-
-// Account statuses of the directory (InspectableAccount.status) that are
-// never probed.
-const (
-	accountDisabled = "disabled"
-	accountError    = "error"
-)
-
-// probePairs are the pairs of the entry to queue: none when its account
-// may not be probed.
+// probePairs are the pairs of the entry to queue: none when the
+// configuration does not verify its account's status.
 func (e entry) probePairs() []pair {
-	if !probeable(e.account) {
+	if !e.verified {
 		return nil
 	}
 	return e.pairs()

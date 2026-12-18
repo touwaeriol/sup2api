@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
@@ -13,7 +14,7 @@ func TestDefaultNormalizes(t *testing.T) {
 	if err := c.Normalize(known); err != nil {
 		t.Fatal(err)
 	}
-	if !c.Enabled || c.Verifier != "ikale" || c.Rounds != 3 || c.ScheduleMode != ScheduleOff || c.Every != "24h" ||
+	if !c.Enabled || c.Verifier != "ikale" || *c.AccountStatuses != DefaultAccountStatuses() || c.ScheduleMode != ScheduleOff || c.Every != "24h" ||
 		c.Cron != "" || c.TriggerOnAdd || c.AutoDisableOnMismatch || len(c.Groups) != 0 || len(c.Accounts) != 0 {
 		t.Fatalf("default = %+v", c)
 	}
@@ -24,18 +25,16 @@ func TestNormalizeRefusals(t *testing.T) {
 		mutate func(*Config)
 		want   string
 	}{
-		"verifier":        {func(c *Config) { c.Verifier = "nope" }, "verifier: unknown"},
-		"rounds high":     {func(c *Config) { c.Rounds = 6 }, "rounds"},
-		"rounds negative": {func(c *Config) { c.Rounds = -1 }, "rounds"},
-		"schedule":        {func(c *Config) { c.ScheduleMode = "hourly" }, "schedule_mode"},
-		"every short":     {func(c *Config) { c.ScheduleMode, c.Every = ScheduleEvery, "5m" }, "every: must be at least"},
-		"every garbage":   {func(c *Config) { c.ScheduleMode, c.Every = ScheduleEvery, "daily" }, "every: invalid"},
-		"cron fields":     {func(c *Config) { c.ScheduleMode, c.Cron = ScheduleCron, "0 3 * *" }, "cron: must have 5 fields"},
-		"cron value":      {func(c *Config) { c.ScheduleMode, c.Cron = ScheduleCron, "0 25 * * *" }, "cron:"},
-		"group id":        {func(c *Config) { c.Groups = []GroupRule{{Scope: ScopeAll, Models: []string{"m"}}} }, "groups[0].group_id"},
-		"group models":    {func(c *Config) { c.Groups = []GroupRule{{GroupID: 1, Scope: ScopeAll, Models: []string{" "}}} }, "groups[0].models"},
-		"group scope":     {func(c *Config) { c.Groups = []GroupRule{{GroupID: 1, Scope: "some", Models: []string{"m"}}} }, "groups[0].scope"},
-		"group accounts":  {func(c *Config) { c.Groups = []GroupRule{{GroupID: 1, Scope: ScopeAccounts, Models: []string{"m"}}} }, "groups[0].account_ids"},
+		"verifier":       {func(c *Config) { c.Verifier = "nope" }, "verifier: unknown"},
+		"schedule":       {func(c *Config) { c.ScheduleMode = "hourly" }, "schedule_mode"},
+		"every short":    {func(c *Config) { c.ScheduleMode, c.Every = ScheduleEvery, "5m" }, "every: must be at least"},
+		"every garbage":  {func(c *Config) { c.ScheduleMode, c.Every = ScheduleEvery, "daily" }, "every: invalid"},
+		"cron fields":    {func(c *Config) { c.ScheduleMode, c.Cron = ScheduleCron, "0 3 * *" }, "cron: must have 5 fields"},
+		"cron value":     {func(c *Config) { c.ScheduleMode, c.Cron = ScheduleCron, "0 25 * * *" }, "cron:"},
+		"group id":       {func(c *Config) { c.Groups = []GroupRule{{Scope: ScopeAll, Models: []string{"m"}}} }, "groups[0].group_id"},
+		"group models":   {func(c *Config) { c.Groups = []GroupRule{{GroupID: 1, Scope: ScopeAll, Models: []string{" "}}} }, "groups[0].models"},
+		"group scope":    {func(c *Config) { c.Groups = []GroupRule{{GroupID: 1, Scope: "some", Models: []string{"m"}}} }, "groups[0].scope"},
+		"group accounts": {func(c *Config) { c.Groups = []GroupRule{{GroupID: 1, Scope: ScopeAccounts, Models: []string{"m"}}} }, "groups[0].account_ids"},
 		"group verifier": {func(c *Config) {
 			c.Groups = []GroupRule{{GroupID: 1, Scope: ScopeAll, Models: []string{"m"}, Verifier: "x"}}
 		}, "groups[0].verifier"},
@@ -55,7 +54,6 @@ func TestNormalizeRefusals(t *testing.T) {
 
 func TestNormalizeCleans(t *testing.T) {
 	c := Default()
-	c.Rounds = 0
 	c.ScheduleMode, c.Every = ScheduleEvery, " 12h "
 	c.Groups = []GroupRule{
 		{GroupID: 1, Scope: ScopeAll, AccountIDs: []int64{3}, Models: []string{" gpt-5 ", "GPT-5", "", "o3"}},
@@ -69,8 +67,8 @@ func TestNormalizeCleans(t *testing.T) {
 	if err := c.Normalize(known); err != nil {
 		t.Fatal(err)
 	}
-	if c.Rounds != 3 || c.Every != "12h" {
-		t.Errorf("rounds %d every %q", c.Rounds, c.Every)
+	if c.Every != "12h" {
+		t.Errorf("every %q", c.Every)
 	}
 	if !reflect.DeepEqual(c.Groups[0].Models, []string{"gpt-5", "o3"}) || len(c.Groups[0].AccountIDs) != 0 {
 		t.Errorf("group 0 = %+v", c.Groups[0])
@@ -161,5 +159,52 @@ func TestTarget(t *testing.T) {
 	c.Enabled = false
 	if got := c.Target(acct(10, 1)); len(got.Models) != 0 {
 		t.Errorf("disabled: %v", models(got))
+	}
+}
+
+// TestRoundsIgnored: a document saved before 0.3.4 with "rounds" reads and
+// normalizes as before, and saving it no longer writes the field.
+func TestRoundsIgnored(t *testing.T) {
+	var c Config
+	if err := json.Unmarshal([]byte(`{"enabled":true,"verifier":"ikale","rounds":3,"schedule_mode":"every","every":"6h","groups":[],"accounts":{}}`), &c); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Normalize(known); err != nil || !c.Enabled || c.Every != "6h" {
+		t.Fatalf("config %+v: %v", c, err)
+	}
+	out, err := json.Marshal(c)
+	if err != nil || strings.Contains(string(out), "rounds") {
+		t.Fatalf("saved %s %v", out, err)
+	}
+}
+
+// TestVerifies: each status follows its switch; a status the core does not
+// write is never verified; no switches is the default (active and
+// automatically disabled).
+func TestVerifies(t *testing.T) {
+	statuses := []string{StatusActive, StatusDisabled, StatusAutoDisabled, "error"}
+	for _, c := range []struct {
+		sw   *AccountStatuses
+		want []bool
+	}{
+		{nil, []bool{true, false, true, false}},
+		{&AccountStatuses{Active: true, Disabled: true, AutoDisabled: true}, []bool{true, true, true, false}},
+		{&AccountStatuses{}, []bool{false, false, false, false}},
+		{&AccountStatuses{Disabled: true}, []bool{false, true, false, false}},
+	} {
+		cfg := Config{AccountStatuses: c.sw}
+		for i, s := range statuses {
+			if got := cfg.Verifies(s); got != c.want[i] {
+				t.Errorf("%+v: Verifies(%s) = %v", c.sw, s, got)
+			}
+		}
+	}
+	// A document without the field normalizes to the default and saves it.
+	var c Config
+	if err := json.Unmarshal([]byte(`{"enabled":true,"groups":[],"accounts":{}}`), &c); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Normalize(known); err != nil || c.AccountStatuses == nil || *c.AccountStatuses != DefaultAccountStatuses() {
+		t.Fatalf("normalized %+v %v", c.AccountStatuses, err)
 	}
 }

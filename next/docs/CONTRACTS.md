@@ -11294,12 +11294,14 @@ codex 全部上游请求：
   "enabled": true, "verifier": "ikale", "rounds": 3,
   "schedule_mode": "off | every | cron", "every": "24h", "cron": "0 3 * * *",
   "trigger_on_add": false, "auto_disable_on_mismatch": false,
+  "account_statuses": { "active": true, "disabled": false, "auto_disabled": true },
   "groups": [{ "group_id": 1, "scope": "all | accounts", "account_ids": [], "models": ["gpt-6.3-astra"], "verifier": "" }],
   "accounts": { "109": { "mode": "custom | exempt", "models": ["gpt-6.3-astra"], "verifier": "" } }
 }
 ```
 
-- `rounds`：每轮 3 道挑战题，多轮对各候选的校准概率求平均再排序；控制台提供 3（标准，推荐）与 1（快速），插件接受的其它轮数原样显示。
+- `rounds`：每轮 3 道挑战题，多轮对各候选的校准概率求平均再排序；控制台提供 3（标准，推荐）与 1（快速），插件接受的其它轮数原样显示。**0.3.4 起取消**（§164.14）：读取时忽略，保存时不再写出。
+- `account_statuses`（0.3.4 起，§164.14）：哪些账号状态参与检测，缺省（旧配置没有这个字段）按 `{active: true, disabled: false, auto_disabled: true}` 处理，保存时写出。
 - `every`：Go 时长，至少 10 分钟；控制台提供 6h、12h、24h、168h，其它值原样显示。`cron`：5 段，UTC。
 - 一个账号要检测哪些模型（`rules.Eval`）：**单账号覆盖优先**——`exempt` 什么都不测；`custom` 测它的 `models`；没有覆盖时取命中它的分组规则（`scope: all` 为分组内全部账号，`accounts` 只含 `account_ids`）的模型并集。结果都再与账号的 `inspectable_models`（§163.1 `models` 去掉 `non_inspectable_models`）取交集；`native_protocols` 为空的账号永不纳入。`source` 为 `account`（覆盖）或 `group`（`source_group_ids` 列出命中的分组）。
 - `PUT /accounts/override`：`{account_id, mode: follow | custom | exempt, models?}`，`follow` 删除覆盖；插件在服务端读改写配置（遇到并发修改重试），返回 `{version, updated_at, override}`（`follow` 时 `override` 为 `null`）。
@@ -11308,7 +11310,7 @@ codex 全部上游请求：
 
 - 定时巡检是运行时任务 `periodic_verify`（`host.Tasks().Sync`，§77.8，集群任务，`plugin.modelcheck.periodic_verify` 出现在“系统 → 定时任务”）：`enabled` 关闭或 `schedule_mode: off` 时删除，否则按 `every` / `cron` 注册；插件启动和每次保存配置都同步一次。
 - 手动检测 `POST /run`（`{account_ids?, group_id?, models?, state?}`，各条件取交集，都不给为全部目标）把命中的（账号、模型）先标为 `running`，再入队**一个**批任务 `manual_verify`（`UniqueKey` 固定为 `batch`），立即返回 `{queued}`，不受控制台请求超时影响；不能入队的记为 `error`。`trigger_on_add` 打开时，保存配置后新纳入的（账号、模型）自动入队一次；定时巡检 `periodic_verify` 同样只标 `running` 并入队一个批任务。
-- 批任务（0.2.0 起）：结果表里 `running` 的行就是待检测队列。一次运行每轮读一次配置和账号目录（`ListInspectableAccounts`），把 `running` 的（账号、模型）按账号分组，**每个账号一个 goroutine 同时检测，不限并发度**；同一账号的模型逐个检测（同号并发容易触发上游过载），所以同一账号同一时刻最多 1 个检测；一轮做完再读 `running`，运行期间新点的“立即检测”并入下一轮，直到没有剩余。任务名租约仍让 `manual_verify` 全集群同时只有一个运行，并发在运行内部。
+- 批任务（0.2.0 起）：结果表里 `running` 的行就是待检测队列。一次运行每轮读一次配置和账号目录（`ListInspectableAccounts`），把 `running` 的（账号、模型）按账号分组，**每个账号一个 goroutine 同时检测，不限并发度**；同一账号的模型逐个检测（同号并发容易触发上游过载），所以同一账号同一时刻最多 1 个检测；一轮做完再读 `running`，运行期间新点的“立即检测”并入下一轮，直到没有剩余。（0.3.4 起改为每个（账号、模型）各自一个 goroutine、没有批次屏障，见 §164.14。）任务名租约仍让 `manual_verify` 全集群同时只有一个运行，并发在运行内部。
 - 单个（账号、模型）的上游失败记为 `error`，不影响同批其他对象；只有结论写不进库（或读配置、目录失败）时这个对象保持 `running`，本次运行做完其余对象后返回错误，任务重试只检测剩下的 `running`，不重做已完成的。
 - 运行超时仍是 30 分钟：离截止 10 分钟（0.2.1 起；原为 5 分钟，补发让单次检测可能变长）时不再开始新的检测，等在途的做完后以 `ContinueAfter` 续跑剩余对象。0.1.0 遗留的单对象 `manual_verify` 运行（参数是一个账号和模型）按批任务处理，参数忽略。
 - 每次检测完一个（账号、模型）就写库并广播，其他节点与控制台下次读取即见。
@@ -11378,7 +11380,7 @@ Ikale 只有一轮 3 条回答都有效（数字个数 ≥ max(80, ⌈0.55 × �
 
 清单 `hostCompat` 从 `>=0.3.5 <0.4.0` 改为 `>=0.3.15 <0.4.0`，插件代码不变。原因：`accounts.probe`（§163）从核心 0.3.11 才有，0.3.0 起的判定依赖核心 0.3.15 的完整回答语义（§163.2 的 `finish_reason`、`input_tokens` / `output_tokens`、`timeout_seconds`、`incomplete_answer` / `probe_timeout`），旧下限让插件能装在不支持这些的核心上（AGENTS“开发规则”第 4 条）。核心不早于 0.3.15 时行为与 0.3.0 相同；探测整份读取回答（§163.2 第 7 条，讨论串 #78）是核心一侧的修复，不要求再提高下限。
 
-### 164.12 0.3.2：补发预算按轮计算，单条探测 3 分钟（2026-12-18，讨论串 #80；只改插件，无迁移，可滚动；插件协议（4）、Host API（11）、`hostCompat`（`>=0.3.15 <0.4.0`）不变；取代 §164.10 的单条 600 秒、整次检测共用的 10 分钟补发预算和运行窗口数值）
+### 164.12 0.3.2：补发预算按轮计算，单条探测 3 分钟（2026-12-18，讨论串 #80；只改插件，无迁移，可滚动；插件协议（4）、Host API（11）、`hostCompat`（`>=0.3.15 <0.4.0`）不变；取代 §164.10 的单条 600 秒、整次检测共用的 10 分钟补发预算和运行窗口数值；补发、轮次与运行窗口在 0.3.4 由 §164.14 取代，单条 3 分钟保留）
 
 - **单条探测 3 分钟**（`probeTimeoutMax`）：每条探测的 `timeout_seconds` 最多 180 秒（用户定为 3 分钟，核心上限 900）。补发另外不超过本轮补发预算的剩余，都不晚于任务 deadline 前 30 秒，按整秒向上取整、至少 1 秒（`probeTimeout`，其余同 §164.10）。停不下来的回答在 3 分钟时被截断（`probe_timeout`），按可重试错误补发。
 - **补发预算按轮**（`verifier.Retry.Budget`，`ikale.round`）：以前一次检测只在开始时起一个 10 分钟预算，各轮共用；第 1 轮只要有一题跑满单条时限，预算就用完，后面各轮的过载、截断、数字不够的题一次都不补发，每轮凑不满 3 条有效回答、拿不到校准置信度。现在每轮在 3 道题首发全部结束后起一个自己的预算，**4 分钟**（`verifier.DefaultRetry.Budget`），前面的轮用完了，后面的轮照样补发。每题最多发 3 次、补发前等约 2 s、5 s（±20% 抖动）、按题逐个补发不并发，这些不变；等待结束会超过本轮预算的补发不再开始，补发探测的时限不超过本轮预算的剩余。4 分钟的理由：等过约 2 秒的退避后，仍放得下一次用满单条时限（3 分钟）的补发（停不下来的回答再试一次），剩下约 1 分钟给本轮其他题的快速补发（过载、截断、数字不够通常几秒到几十秒）；又让一轮最长 `3 + 4 = 7` 分钟，5 轮也在 1 小时的任务时限里留出足够的启动窗口。
@@ -11390,6 +11392,24 @@ Ikale 只有一轮 3 条回答都有效（数字个数 ≥ max(80, ⌈0.55 × �
 
 - **行内徽章**（§164.7 `account.list.quota`）：以前只显示整体计数 `✗ 指纹 0/1`，要悬停才看得到每个模型的最高概率模型；现在直接显示 `models[0]` 的结果，如 `✗ gpt-5.6-luna 100.0%`，多模型时后跟整体 `M/T` 小徽章。口径由纯函数 `firstModelBadge`（`ui/native/src/host.ts`）给出，组件只渲染；浮层、键盘与触屏交互不变。
 - **顺序**：`/summary` 的 `models` 按 `rules.Config.Target` 的顺序生成（单账号自定义：覆盖里的模型顺序；跟随分组：配置里分组规则的顺序、规则内模型的顺序，去掉账号不支持的和重复的），确定且稳定，第一个就是规则里配置的第一个（账号支持的）模型；后端不改。
+
+### 164.14 0.3.4：一次检测只发 3 条、同时发出、失败不重发，取消轮次，检测对完全异步（2026-12-18，讨论串 #82；只改插件，无迁移，可滚动；插件协议（4）、Host API（11）、`hostCompat`（`>=0.3.15 <0.4.0`）不变；取代 §164.4 的“同号模型逐个、一轮做完再读 running”、§164.9/§164.10/§164.12 的补发、轮次计票、补发预算与运行窗口，以及 §164.3 的 `rounds`）
+
+起因：线上（server，账号 #150）一次检测要 11～21 分钟：3 轮串行，每轮等 3 条里最慢的一条，补发再逐条串行，回答停不下来的号每次都撞满超时。用户定的新口径：一个账号只发 3 条请求，同时发出，按这 3 条的结论判定；超时直接显示，不浪费时间。
+
+- **一次检测**（`ikale.Verify`）：每个（账号、模型）只生成一组 3 道题（`lmfpd.GenerateChallenges(3)`，`ikale.Challenges`），**同时发出**，每条最多 3 分钟（`probeTimeoutMax`，不晚于任务截止前 30 秒，`probeTimeout`）。**任何失败都不重发**：超时（`probe_timeout`、408、调用超过 deadline）、过载（529、503、429、`server_is_overloaded`、`overloaded_error`、`overloaded`、`rate_limit_*`）、回答无效（检测器不接受，数字不够）、其它错误，都记为这一条的结果。`verifier.Retry`、`verifier.Clock`、`WithProbeLimit`、`Retryable` 都已删除。
+- **判定**（`verifier.Judge`）：有效回答数 n = SDK 排名用到的回答数（`UsedOutputs`）。
+  - n=3：校准排名，第一名置信度 ≥ 0.75 判相符 / 不符（`verifier.Equivalent` 仍生效），低于 0.75 为 `low_confidence`；`top_probability` 是第一名的校准概率（不再是多轮平均）。
+  - 0<n<3：只有排名，记 `insufficient`，候选不带概率，`message` 写 `n/3 valid answers: <失败原因>`。
+  - n=0（3 条都没有回答，或有回答但没有一条有效 / 无法排名）：记 `error`，`message` 列出每条的失败原因，如 `no answer of 3: 2 timed out, 1 overloaded`、`not ranked (unscorable): … (2 invalid answer, 1 failed: probe failed (HTTP 400 …): …)`（`verifier.Failures`，顺序为超时、过载、回答无效、其它错误，其它错误附第一条的详情）。
+- **取消轮次**：配置的 `rounds` 不再生效，旧配置（线上是 `{"rounds":3,...}`）读取时忽略、保存时不再写出（`rules.Config` 没有这个字段）。控制台去掉“采样强度”设置。结果表不迁移：`rounds_planned` 写 1，`rounds_completed` 有排名时写 1、否则 0；`votes_matched`、`votes_mismatched`、`mismatch_model`、`mismatch_probability` 写 0 / 空（不再读）。接口去掉 `votes`（`GET /results` 的结果项、`GET /summary` 的 `models[]`），`rounds_completed` 保留。自动停用原因改为 `modelcheck: fingerprint mismatch on <模型> (detected as <top_model>, <top_probability>%)`。
+- **检测明细**：`plg_modelcheck__runs.rounds` 仍是列表，新检测只有一个元素（`verifier.Trace`：`samples`、`analysis`、`valid_samples`，不再有 `vote`、`top_model`、`top_probability`、`error`）；每道题的 `attempts` 只有一个元素，加 `outcome`（`ok` / `invalid` / `timeout` / `overloaded` / `error`）和 `elapsed_ms`（这条探测的耗时）。`summary` 去掉 `rounds_completed`、`votes`。0.3.0–0.3.3 的明细照旧能展示。
+- **检测对完全异步**（`runManual`）：一次运行不再按批次等待（原来 `runBatch` 用 `wg.Wait` 等一整批账号都结束才读下一批，手动重测要排在后面）。看到一个 `running` 的（账号、模型）就给它开一个 goroutine，互不等待；同一账号的多个模型也同时检测。不加全局并发上限，探测也不占账号并发槽（用户明确要求）。运行期间每 3 秒（`pollInterval`）查一次 `running`，新标的对（手动重测、定时巡检）几秒内启动，已在跑的不重复启动。读 `running` 之前先记下已结束检测的序号（`flight.mark`），在途的对和在这次读取开始之后才结束的对都不会被这次读取再次启动（读取可能还看到它是 `running`）；在读取开始前已经结束、又被重新标成 `running` 的对（运行期间的手动重测）照常再次启动（`TestNoDoubleStart`）；在途的对都结束、也没有新的待测对时运行结束。一批对读一次配置和账号目录，它们同时启动，所以不再需要按 1 分钟重读目录（`catalogMaxAge` 已删）；排队后才被停用的账号照旧跳过。
+- **运行窗口**（`runWindow`）：一次检测最长 3 分钟（3 条同时发），加 1 分钟分析和 30 秒写结果，共 4.5 分钟（原为轮数 × 7 分钟 + 1.5 分钟）。离任务截止（1 小时）不足 4.5 分钟时不再启动新的对，等在途的做完，剩下的 `running` 以 `ContinueAfter` 交给下一次运行；被运行结束截断的检测照旧写明细、保持 `running`。
+- **按账号状态过滤**（`rules.Config.AccountStatuses`，`Verifies`）：配置新增 `account_statuses: {active, disabled, auto_disabled}` 三个开关，分别控制启用、禁用、自动禁用状态的账号是否参与检测。默认 `active` 开、`disabled` 关、`auto_disabled` 开，与 0.3.3 的行为一致（0.2.1 起跳过的是管理员禁用的账号；自动禁用的账号一直照常检测，好让插件在重测相符后解除自己做的停用，用户确认默认保持开）。旧配置没有这个字段时按默认值处理，保存时写出。插件只能看到 `InspectableAccount.status`：核心只写 `active`、`disabled`、`auto_disabled` 三种值，自动禁用（用量达到上限、到点自动启用的 Codex 窗口、插件的指纹不符停用等）都是 `auto_disabled`，到期时间 `auto_disabled_until` 和原因不下发。控制台账号列表把"启用但不可调度"（`schedulable = false`）也显示成自动禁用，但插件拿不到 `schedulable`，这类账号按 `active` 处理。其它取值不参与检测（原来代码里的 `error` 状态核心并不会写，已删）。定时巡检、手动检测、新纳入时的首检都按这个配置过滤，被过滤掉的账号不排队、不发探测；排队后账号状态变成不参与检测的，运行时照旧跳过，记 `error`，原因 `skipped: the account is <状态>`，运行结果里写 `skipped N of accounts whose status is not verified`。控制台在“验证组件与默认策略”里加三个开关。
+- **界面**：历史明细的标题直接列出 3 条探测的状态和耗时（成功、回答无效、超时、过载、出错；超时与出错为 danger 色），展开后按题列出状态、耗时、错误、数字个数、结束原因、tokens 和原文，不再有“第几轮”“发送几次”；结果表、账号浮层不再显示计票和“不符票指向”。账号列表徽章（§164.13）不变。
+- **升级**：旧配置里的 `rounds` 被忽略，不需要改配置；保存一次配置后它从库里消失。旧结果行的计票列保留到下次检测被清零。
+- 测试：`TestVerifyConcurrent`（3 条同时在途，耗时约等于最慢一条，记录每条耗时）、`TestVerifyOutcomes`（n=3 相符 / 不符 / 置信度不足、n=2 样本不足、n=0 列出失败原因；每种情况探测恰好 3 次）、`TestClassify`、`TestFailures`、`TestJudgeCalibrated`、`TestJudgeInsufficient`、`TestRoundsIgnored`、`TestConfigIgnoresRounds`（库里带 `rounds` 的旧配置能读，保存后不再写出）、`TestNoBarrier`（账号 A 的探测阻塞时，后标为 running 的账号 B 被启动并完成）、`TestBatchRunsConcurrently`（同一账号的 3 个模型同时检测）、`TestBatchContinuesNearDeadline`、`TestRunWindow`、`TestVerifies`（三种状态各自开关、未知状态、缺省值）、`TestAccountStatusesFilter`（三种状态各自开和关，手动检测与定时巡检的排队数和探测数）、`TestAccountStatusesDefault`（库里没有这个字段的旧配置按默认过滤并在保存时写出）；界面 `accountTab.spec.ts`（明细标题的 3 条状态与耗时、超时为 danger、旧明细照常显示）、`configTab.spec.ts`（三个开关的默认值与保存，`normalizeConfig` 补默认值）。
 
 ## 165. 计费去热点：取消请求准入预扣，缓存余额准入加透支上限，每个请求一条自动提交的记账语句（2026-12-13，讨论串 #50，用户决定“混合方案，不用定时器”；核心迁移 0134（`users.overdraft_limit`）；改库，按 primary-first 发布；插件协议（4）、Host API（11）不变；改契约：`core.UsageBiller`、`core.APIKeyPrincipal.OverdraftLimit`，计费设置 `max_overdraft_per_user` 开始生效，`PATCH /users/:id` 加 `overdraft_limit`，新环境变量 `SUB2API_BILLING_WORKERS`、`SUB2API_BILLING_QUEUE`）
 

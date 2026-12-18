@@ -1,7 +1,7 @@
 {
   "name": "@sub2api-plugin/modelcheck-ui",
   "private": true,
-  "version": "0.3.3",
+  "version": "0.3.4",
   "type": "module",
   "description": "Native console UI of the model verification plugin (built to dist/entry.js, packed as ui/native/).",
   "scripts": {

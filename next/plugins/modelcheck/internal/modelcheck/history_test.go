@@ -19,9 +19,9 @@ import (
 	"github.com/Sub2API-Devs/sup2api/next/plugins/modelcheck/internal/verifier"
 )
 
-// TestLowConfidenceJudgesNothing: rounds whose top candidate stays under
-// 75% are stored as low_confidence with their vote, counted apart, and
-// neither disable nor clear the account.
+// TestLowConfidenceJudgesNothing: a verdict whose top candidate stays under
+// 75% is stored as low_confidence, counted apart, and neither disables nor
+// clears the account.
 func TestLowConfidenceJudgesNothing(t *testing.T) {
 	e := newEnv(t)
 	e.putConfig(func(c *rules.Config) {
@@ -43,9 +43,9 @@ func TestLowConfidenceJudgesNothing(t *testing.T) {
 		t.Fatalf("results = %+v", r)
 	}
 	it := r.Items[0]
-	if it.Votes == nil || *it.Votes != (verifier.Votes{LowConfidence: 3}) || it.ReferenceBuiltAt != "2026-12-14T11:57:33.071Z" ||
-		it.TopModel != "gpt-5.6-luna" || it.TopProbability != 0.6 || it.ProbabilityStatus != verifier.ProbabilityCalibrated {
-		t.Fatalf("item = %+v votes %+v", it, it.Votes)
+	if it.ReferenceBuiltAt != "2026-12-14T11:57:33.071Z" || it.TopModel != "gpt-5.6-luna" || it.TopProbability != 0.6 ||
+		it.ProbabilityStatus != verifier.ProbabilityCalibrated || it.RoundsCompleted != 1 {
+		t.Fatalf("item = %+v", it)
 	}
 	if states := e.takeStates(); len(states) != 0 {
 		t.Fatalf("states = %v", states)
@@ -54,20 +54,20 @@ func TestLowConfidenceJudgesNothing(t *testing.T) {
 		Accounts map[string]accountSummary `json:"accounts"`
 	}
 	e.do("GET", "/summary", map[string]string{"account_ids": "10"}, nil, http.StatusOK, &sum)
-	if s := sum.Accounts["10"]; s.LowConfidence != 1 || len(s.Models) != 1 || s.Models[0].Votes == nil || s.Models[0].Votes.LowConfidence != 3 {
+	if s := sum.Accounts["10"]; s.LowConfidence != 1 || len(s.Models) != 1 || s.Models[0].State != model.StateLowConfidence {
 		t.Fatalf("summary = %+v", sum.Accounts)
 	}
 }
 
 type historyPage struct {
 	Items []struct {
-		ID               int64                 `json:"id"`
-		Model            string                `json:"model"`
-		State            string                `json:"state"`
-		ReferenceBuiltAt string                `json:"reference_built_at"`
-		CheckedAt        time.Time             `json:"checked_at"`
-		Summary          runSummary            `json:"summary"`
-		Rounds           []verifier.RoundTrace `json:"rounds"`
+		ID               int64            `json:"id"`
+		Model            string           `json:"model"`
+		State            string           `json:"state"`
+		ReferenceBuiltAt string           `json:"reference_built_at"`
+		CheckedAt        time.Time        `json:"checked_at"`
+		Summary          runSummary       `json:"summary"`
+		Rounds           []verifier.Trace `json:"rounds"`
 	} `json:"items"`
 }
 
@@ -76,7 +76,6 @@ type historyPage struct {
 func TestHistoryKeepsFive(t *testing.T) {
 	e := newEnv(t)
 	e.putConfig(func(c *rules.Config) {
-		c.Rounds = 3
 		c.Accounts = map[string]rules.AccountOverride{"10": {Mode: rules.ModeCustom, Models: []string{"gpt-5", "gpt-6.1-sol"}}}
 	})
 	for range runRetention + 2 {
@@ -92,15 +91,15 @@ func TestHistoryKeepsFive(t *testing.T) {
 		t.Fatalf("history: %d runs, %d of gpt-5", len(all.Items), len(one.Items))
 	}
 	for i, it := range one.Items {
-		if it.Model != "gpt-5" || it.State != model.StateMatched || it.ReferenceBuiltAt == "" || len(it.Rounds) != 3 ||
-			it.Summary.Votes != (verifier.Votes{Matched: 3}) || it.Summary.Protocol != "openai.responses" {
+		if it.Model != "gpt-5" || it.State != model.StateMatched || it.ReferenceBuiltAt == "" || len(it.Rounds) != 1 ||
+			it.Summary.ValidSamples != 3 || it.Summary.Protocol != "openai.responses" {
 			t.Fatalf("run %d = %+v", i, it)
 		}
 		if i > 0 && it.ID >= one.Items[i-1].ID {
 			t.Fatalf("not newest first: %d after %d", it.ID, one.Items[i-1].ID)
 		}
-		if it.Rounds[0].Vote != verifier.DecisionMatched || it.Rounds[0].TopModel != "gpt-5" {
-			t.Fatalf("round = %+v", it.Rounds[0])
+		if a := it.Rounds[0].Samples[0].Attempts; len(a) != 1 || a[0].Outcome != verifier.OutcomeOK || a[0].Text != "1 2 3" {
+			t.Fatalf("trace = %+v", it.Rounds[0])
 		}
 	}
 	e.do("GET", "/history", nil, nil, http.StatusBadRequest, nil)
@@ -138,7 +137,7 @@ func TestMigrationAddsVotesAndHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := got[pairKey{1, "gpt-5"}]; r.State != model.StateMatched || r.RoundsPlanned != 0 || r.ReferenceBuiltAt != "" || votesOf(r) != nil {
+	if r := got[pairKey{1, "gpt-5"}]; r.State != model.StateMatched || r.RoundsPlanned != 0 || r.ReferenceBuiltAt != "" {
 		t.Fatalf("after 0003: %+v", r)
 	}
 	run := model.Run{AccountID: 1, Model: "gpt-5", State: model.StateMatched, Summary: json.RawMessage(`{}`), Rounds: json.RawMessage(`[]`),
@@ -151,14 +150,14 @@ func TestMigrationAddsVotesAndHistory(t *testing.T) {
 	}
 }
 
-// TestVerifyCutKeepsRounds: a verification cut by the run's context still
-// keeps the rounds it ran in the history, its state error.
-func TestVerifyCutKeepsRounds(t *testing.T) {
+// TestVerifyCutKeepsProbes: a verification cut by the run's context still
+// keeps its probes in the history, its state error.
+func TestVerifyCutKeepsProbes(t *testing.T) {
 	e := newEnv(t)
 	e.ver.cut = true
-	done := e.p.verify(context.Background(), rules.Config{Rounds: 3}, rules.ModelTarget{Model: "gpt-5", Verifier: "ikale"}, 10)
+	done := e.p.verify(context.Background(), rules.ModelTarget{Model: "gpt-5", Verifier: "ikale"}, 10)
 	if done.result.State != model.StateError || !strings.Contains(done.result.Message, "deadline") || done.run == nil ||
-		done.run.State != model.StateError || !strings.Contains(string(done.run.Rounds), `"vote":"matched"`) {
+		done.run.State != model.StateError || !strings.Contains(string(done.run.Rounds), `"outcome":"ok"`) {
 		t.Fatalf("verification = %+v run %+v", done.result, done.run)
 	}
 }
