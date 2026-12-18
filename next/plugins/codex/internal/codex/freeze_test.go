@@ -180,6 +180,26 @@ func TestFreezeAgent(t *testing.T) {
 	}
 }
 
+// An account storing a former default User-Agent has none of its own: the
+// runtime already sends the current default for it, so the freeze writes that
+// one, and its rollback lets the account follow the default again.
+func TestFreezeAgentReplacesAFormerDefault(t *testing.T) {
+	const ua = "codex-tui/0.178.0 (Debian 13.0.0; x86_64) xterm-256color (codex-tui; 0.178.0)"
+	if len(legacyDefaultUserAgents) == 0 {
+		t.Fatal("no former default User-Agents")
+	}
+	for legacy := range legacyDefaultUserAgents {
+		creds := map[string]any{"user_agent": legacy, "installation_id": installationID(7)}
+		got, changed := FreezeAgent(7, creds, ua)
+		if !reflect.DeepEqual(changed, []string{"user_agent"}) || got["user_agent"] != ua || got[FrozenUserAgentField] != ua {
+			t.Fatalf("freeze of former default %q = %v %v", legacy, got, changed)
+		}
+		if back, _ := UnfreezeAgent(got); back["user_agent"] != nil {
+			t.Fatalf("rollback of former default %q = %v", legacy, back)
+		}
+	}
+}
+
 // GET /agent/default answers the User-Agent of an account without its own:
 // the settings', else the built-in one, as sent.
 func TestDefaultAgentRoute(t *testing.T) {

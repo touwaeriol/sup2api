@@ -306,3 +306,34 @@ func TestSetWebSocket(t *testing.T) {
 		t.Fatal("off")
 	}
 }
+
+// levelRecorder records the level of every record.
+type levelRecorder struct{ levels []slog.Level }
+
+func (r *levelRecorder) Enabled(context.Context, slog.Level) bool { return true }
+func (r *levelRecorder) Handle(_ context.Context, rec slog.Record) error {
+	r.levels = append(r.levels, rec.Level)
+	return nil
+}
+func (r *levelRecorder) WithAttrs([]slog.Attr) slog.Handler { return r }
+func (r *levelRecorder) WithGroup(string) slog.Handler      { return r }
+
+// The helper's warnings reach the core's log at Warn, with or without the
+// binary name before them; the rest of its stderr stays at Debug.
+func TestStderrWarningsAtWarn(t *testing.T) {
+	rec := &levelRecorder{}
+	b := &Bridge{cfg: Config{BinaryName: "sub2api-codex-cli"}, log: slog.New(rec)}
+	for line, want := range map[string]slog.Level{
+		"sub2api-codex-cli: warning: shared state call failed": slog.LevelWarn,
+		"warning: shared state CAS conflicts 3 in 60s":         slog.LevelWarn,
+		"sub2api-codex-cli: listening on /run/codex.sock":      slog.LevelDebug,
+		"other-cli: warning: not this helper's prefix":         slog.LevelDebug,
+		"a line mentioning warning: later":                     slog.LevelDebug,
+	} {
+		rec.levels = nil
+		b.logStderr(line)
+		if len(rec.levels) != 1 || rec.levels[0] != want {
+			t.Errorf("%q logged at %v, want %v", line, rec.levels, want)
+		}
+	}
+}

@@ -35,15 +35,16 @@ func (p *Plugin) handleDefaultAgent(context.Context, *pluginv1.HTTPRequest) (*pl
 	return pluginsdk.DataResponse(DefaultAgent{UserAgent: p.agent(credentials{}).UserAgent}), nil
 }
 
-// FreezeAgent freezes the credentials creds of account id: an empty
-// user_agent becomes ua (also recorded in FrozenUserAgentField), an empty
-// installation_id becomes installationID(id), the value the upstream already
-// receives for it (legacyInstallationID). out is a copy; changed names the
-// fields set, none when there is nothing to freeze, so a second run changes
-// nothing.
+// FreezeAgent freezes the credentials creds of account id: a user_agent
+// that is not the account's own (empty, or a former default the runtime
+// already replaces with the current one: explicitUserAgent) becomes ua (also
+// recorded in FrozenUserAgentField), an empty installation_id becomes
+// installationID(id), the value the upstream already receives for it
+// (legacyInstallationID). out is a copy; changed names the fields set, none
+// when there is nothing to freeze, so a second run changes nothing.
 func FreezeAgent(id int64, creds map[string]any, ua string) (out map[string]any, changed []string) {
 	m := cloneCreds(creds)
-	if m.empty("user_agent") && ua != "" {
+	if !m.ownUserAgent() && ua != "" {
 		m["user_agent"] = ua
 		m[FrozenUserAgentField] = ua
 		changed = append(changed, "user_agent")
@@ -80,6 +81,14 @@ func cloneCreds(creds map[string]any) credMap {
 		return credMap{}
 	}
 	return credMap(maps.Clone(creds))
+}
+
+// ownUserAgent reports whether the stored user_agent is the account's own:
+// not blank and not a former default (explicitUserAgent). A value of another
+// type counts as its own (the freeze leaves it alone).
+func (m credMap) ownUserAgent() bool {
+	v, ok := m.str("user_agent")
+	return !ok || explicitUserAgent(strings.TrimSpace(v)) != ""
 }
 
 // empty reports whether string field k is absent, null or blank; a value of

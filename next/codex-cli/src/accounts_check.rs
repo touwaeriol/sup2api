@@ -55,6 +55,10 @@ struct Entry {
     used: Instant,
     /// The check out now: closed (its sender dropped) once it is done.
     inflight: Option<watch::Receiver<()>>,
+    /// A shared due time (unix ms) this node tried to write but never saw
+    /// the answer for: the store may hold it, so the next claim writes the
+    /// same value and takes finding it as its own.
+    unconfirmed: Option<u64>,
 }
 
 /// What a request does about its account's check.
@@ -101,6 +105,11 @@ fn random_interval() -> Duration {
         Err(_) => span / 2,
     };
     MIN_INTERVAL + Duration::from_millis(r)
+}
+
+/// A shared due time one random interval from now (unix ms).
+fn fresh_due() -> u64 {
+    state_backend::now_ms().saturating_add(random_interval().as_millis() as u64)
 }
 
 /// The check's URL on the upstream's host (`wss` becomes `https`).
@@ -152,18 +161,30 @@ pub fn check_spec(spec: &HttpRequestSpec, user_agent: &str) -> Option<HttpReques
 }
 
 impl AccountsCheck {
-    /// Takes the shared due time of `key` when it has passed: true when this
-    /// node is to send the check, with the due time now in force.
+    /// `claim_shared_at` with a fresh due time.
+    #[cfg(test)]
     async fn claim_shared_via(be: &dyn StateBackend, key: &str) -> StateResult<(bool, Duration)> {
+        Self::claim_shared_at(be, key, fresh_due()).await
+    }
+
+    /// Takes the shared due time of `key` when it has passed, writing
+    /// `next_due` (unix ms): true when this node is to send the check, with
+    /// the due time now in force.
+    async fn claim_shared_at(
+        be: &dyn StateBackend,
+        key: &str,
+        next_due: u64,
+    ) -> StateResult<(bool, Duration)> {
         let now = state_backend::now_ms();
-        let interval = random_interval();
-        let next_due = now.saturating_add(interval.as_millis() as u64);
+        let interval = Duration::from_millis(next_due.saturating_sub(now).max(1));
         let skey = state_backend::scoped_key("ac", key);
+        // Idempotent: the value may be our own claim (a replayed swap).
         state_backend::update(be, &skey, Some(interval), |cur| {
             let due = cur
                 .and_then(|b| std::str::from_utf8(b).ok())
                 .and_then(|s| s.trim().parse::<u64>().ok());
             match due {
+                Some(due) if due == next_due => (Next::Keep, (true, interval)),
                 // Another node's clock may run ahead, or the value be bad:
                 // never wait longer than one interval can be.
                 Some(due) if now < due => (
@@ -179,11 +200,10 @@ impl AccountsCheck {
         .await
     }
 
-    fn set_due(&self, key: &str, due: Instant) {
+    /// Runs `f` on `key`'s entry, if any.
+    fn entry<T>(&self, key: &str, f: impl FnOnce(&mut Entry) -> T) -> Option<T> {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = entries.get_mut(key) {
-            e.due = due;
-        }
+        entries.get_mut(key).map(f)
     }
 
     /// Claims the check for `key` when it is due: records the next due time
@@ -217,22 +237,41 @@ impl AccountsCheck {
             }
         }
         let (tx, rx) = watch::channel(());
+        let unconfirmed = entries.get(key).and_then(|e| e.unconfirmed);
         entries.insert(
             key.to_string(),
             Entry {
                 due: now + random_interval(),
                 used: now,
                 inflight: Some(rx),
+                unconfirmed,
             },
         );
         Claim::Send(tx)
     }
 
     fn done(&self, key: &str) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = entries.get_mut(key) {
-            e.inflight = None;
-        }
+        self.entry(key, |e| e.inflight = None);
+    }
+
+    /// Claims the shared due time for a request that got `Claim::Send`: its
+    /// turn (kept while the check is out) and whether it is to send it.
+    async fn take_turn<'a>(
+        &'a self,
+        be: &dyn StateBackend,
+        key: &'a str,
+        tx: watch::Sender<()>,
+    ) -> StateResult<(SendTurn<'a>, bool)> {
+        let now = state_backend::now_ms();
+        let next_due = self
+            .entry(key, |e| e.unconfirmed)
+            .flatten()
+            .filter(|due| now < *due)
+            .unwrap_or_else(fresh_due);
+        let mut turn = SendTurn::new(self, key, next_due, tx);
+        let (send, wait) = Self::claim_shared_at(be, key, next_due).await?;
+        turn.settle(Instant::now() + wait);
+        Ok((turn, send))
     }
 
     /// When `spec`'s account and egress are due, sends the check (bounded,
@@ -284,17 +323,7 @@ impl AccountsCheck {
                 Ok(())
             }
             Claim::Send(tx) => {
-                let claimed = Self::claim_shared_via(be, &key).await;
-                let (send, wait) = match claimed {
-                    Ok(c) => c,
-                    Err(e) => {
-                        // Not checked: the next request claims again.
-                        self.set_due(&key, Instant::now());
-                        self.done(&key);
-                        return Err(e);
-                    }
-                };
-                self.set_due(&key, Instant::now() + wait);
+                let (_turn, send) = self.take_turn(be, &key, tx).await?;
                 if send {
                     let run = async {
                         if let Ok(resp) = pool.execute(&check, Bytes::new()).await {
@@ -303,11 +332,58 @@ impl AccountsCheck {
                     };
                     let _ = tokio::time::timeout(CHECK_TIMEOUT, run).await;
                 }
-                self.done(&key);
-                drop(tx);
                 Ok(())
             }
         }
+    }
+}
+
+/// A request's turn to send a check (`Claim::Send`). However it ends (done,
+/// failed, or dropped by its request) the waiters are released; until the
+/// shared due time is settled, ending makes the check due again here, so the
+/// next request claims it rather than skipping an interval.
+/// The claim's swap may have run all the same: its due time is kept as
+/// unconfirmed, for the next claim to write again and recognize.
+struct SendTurn<'a> {
+    checks: &'a AccountsCheck,
+    key: &'a str,
+    /// The shared due time this turn writes (unix ms).
+    next_due: u64,
+    settled: bool,
+    _tx: watch::Sender<()>,
+}
+
+impl<'a> SendTurn<'a> {
+    fn new(checks: &'a AccountsCheck, key: &'a str, next_due: u64, tx: watch::Sender<()>) -> Self {
+        Self {
+            checks,
+            key,
+            next_due,
+            settled: false,
+            _tx: tx,
+        }
+    }
+
+    /// The shared due time is known: not due here before `due`.
+    fn settle(&mut self, due: Instant) {
+        self.checks.entry(self.key, |e| {
+            e.due = due;
+            e.unconfirmed = None;
+        });
+        self.settled = true;
+    }
+}
+
+impl Drop for SendTurn<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            let next_due = self.next_due;
+            self.checks.entry(self.key, |e| {
+                e.due = Instant::now();
+                e.unconfirmed = Some(next_due);
+            });
+        }
+        self.checks.done(self.key);
     }
 }
 
@@ -491,6 +567,55 @@ mod tests {
             .await
             .unwrap();
         assert!(!sent && wait == MAX_INTERVAL);
+    }
+
+    /// The store ran our claim and answered with a replay showing our own due
+    /// time: the claim is ours, so this node sends the check (#83 B3).
+    #[tokio::test]
+    async fn a_replayed_claim_is_still_ours() {
+        let be = state_backend::ReplayBackend::new(state_backend::Replay::Resend, 1);
+        let (sent, wait) = AccountsCheck::claim_shared_via(&be, "acct").await.unwrap();
+        assert!(sent, "our own due time is our claim");
+        assert!(wait >= MIN_INTERVAL);
+    }
+
+    /// A request dropped while it claims the shared due time leaves the
+    /// check due on this node: the next request claims it again (#83 B4).
+    #[tokio::test]
+    async fn a_claim_dropped_midway_leaves_the_check_due() {
+        let c = AccountsCheck::default();
+        let pool = CodexHttpPool::with_backend(state_backend::memory());
+        let mut s = spec("https://chatgpt.com/backend-api/codex/responses");
+        let ua = take_wham_ua(&mut s.headers).unwrap();
+        let be = state_backend::ReplayBackend::new(state_backend::Replay::Stall, 1);
+        let req = c.before_upstream_via(&be, &pool, &s, Some(&ua));
+        assert!(tokio::time::timeout(Duration::from_millis(50), req)
+            .await
+            .is_err());
+        let key = AccountsCheck::check_key(&s);
+        assert!(sends(c.claim(&key, Instant::now())), "still due here");
+    }
+
+    /// The claim's swap ran but its request was dropped before the answer:
+    /// the shared due time is now this node's, so the next request here
+    /// takes it as its own claim instead of waiting a whole interval while
+    /// no node sends the check (#85 review).
+    #[tokio::test]
+    async fn a_claim_whose_answer_was_lost_is_still_ours_next_time() {
+        let c = AccountsCheck::default();
+        let be = state_backend::ReplayBackend::new(state_backend::Replay::Hang, 1);
+        let Claim::Send(tx) = c.claim("acct", Instant::now()) else {
+            panic!("due");
+        };
+        let lost = c.take_turn(&be, "acct", tx);
+        assert!(tokio::time::timeout(Duration::from_millis(50), lost)
+            .await
+            .is_err());
+        let Claim::Send(tx) = c.claim("acct", Instant::now()) else {
+            panic!("still due here");
+        };
+        let (_turn, send) = c.take_turn(&be, "acct", tx).await.unwrap();
+        assert!(send, "the due time we wrote is our claim");
     }
 
     #[test]

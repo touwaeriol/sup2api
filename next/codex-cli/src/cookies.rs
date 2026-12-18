@@ -297,6 +297,8 @@ impl ChatGptCookieStore {
     /// unchanged one is not written.
     async fn modify(&self, scope: &str, key: &str, mut f: impl FnMut(&mut Jar)) -> StateResult<()> {
         let be = self.backend(scope);
+        // `f` must be idempotent: the jar it reruns on may already hold its
+        // own earlier write (a replayed swap).
         state_backend::update(be, key, None, |cur| {
             let now = state_backend::now_ms();
             let before = Jar::decode(cur, now);

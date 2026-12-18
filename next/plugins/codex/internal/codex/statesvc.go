@@ -21,7 +21,7 @@ import (
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk"
 )
 
-// The shared state service (docs/PLUGIN-CODEX.md, thread #63 contract B):
+// The shared state service (docs/PLUGIN-CODEX.md §44):
 // sub2api-codex-cli keeps its per-account state (session and turn pools,
 // Cloudflare cookies, turn_state, accounts/check deadlines, WebSocket
 // leases) in the core's plugin KV so that every node sees the same state.
@@ -58,7 +58,7 @@ const (
 	stateUnavailable = "shared state store unavailable"
 )
 
-// stateKeyPrefixes are the key families the helper may use (contract C).
+// stateKeyPrefixes are the key families the helper may use (docs/PLUGIN-CODEX.md §44).
 var stateKeyPrefixes = []string{"pool:", "ck:", "ts:", "ac:", "ws:"}
 
 // casRequest is one compare-and-swap: with expectFound the current value
@@ -92,14 +92,17 @@ type stateStore interface {
 }
 
 // probeStateCAS asks the core once for a compare-and-swap that changes
-// nothing: a core without KVCompareAndSwap (ErrKVCASUnsupported) cannot hold
-// the helper's state, and Init fails. Any other error is the store's of the
-// moment, which every request answers with 503 by itself.
+// nothing: a core without KVCompareAndSwap (ErrKVCASUnsupported) or a plugin
+// without the kv grant (PermissionDenied) cannot hold the helper's state, and
+// Init fails rather than answer every request with 503. Any other error is
+// the store's of the moment, which every request answers with 503 by itself.
 func probeStateCAS(ctx context.Context, kv pluginsdk.KV, log *slog.Logger) error {
 	_, err := hostStateStore{kv: kv}.CompareAndSwap(ctx, stateProbeKey, casRequest{Delete: true})
 	switch {
 	case errors.Is(err, pluginsdk.ErrKVCASUnsupported):
 		return fmt.Errorf("codex: the shared helper state needs the core's KV compare-and-swap: %w", err)
+	case status.Code(err) == codes.PermissionDenied:
+		return fmt.Errorf("codex: the shared helper state needs the kv host permission; grant it to the plugin: %w", err)
 	case err != nil:
 		log.Warn("codex: shared state probe failed", "error", err.Error())
 	}

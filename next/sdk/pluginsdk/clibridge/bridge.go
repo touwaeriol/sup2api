@@ -85,6 +85,17 @@ type readyBanner struct {
 	Version string `json:"version"`
 }
 
+// logStderr forwards one stderr line of the helper: a warning
+// ("warning: ..." or "<BinaryName>: warning: ...") at Warn, so that it shows
+// at the core's usual level, anything else at Debug.
+func (b *Bridge) logStderr(line string) {
+	level := slog.LevelDebug
+	if strings.HasPrefix(strings.TrimPrefix(line, b.cfg.BinaryName+": "), "warning:") {
+		level = slog.LevelWarn
+	}
+	b.log.Log(context.Background(), level, b.cfg.BinaryName, "stderr", line)
+}
+
 // Bridge manages one persistent helper CLI subprocess for the lifetime of a
 // plugin instance. All methods on *Bridge are nil-safe.
 type Bridge struct {
@@ -376,7 +387,7 @@ func (b *Bridge) spawnOnce(ctx context.Context, sockPath string) (readyBanner, e
 				stderrTail.WriteByte('\n')
 			}
 			stderrMu.Unlock()
-			b.log.Debug(b.cfg.BinaryName, "stderr", line)
+			b.logStderr(line)
 		}
 	}()
 

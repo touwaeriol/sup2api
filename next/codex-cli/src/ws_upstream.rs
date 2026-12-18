@@ -8,11 +8,11 @@
 //! to the same tungstenite fork, which writes the five transport headers first
 //! and the rest in `HeaderMap` order (after its `swap_remove`s).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::stream::FuturesUnordered;
@@ -62,11 +62,15 @@ const MAX_WS_CONNS_PER_ACCOUNT: usize = 1024;
 /// WebSocket of a capped account has a lease in `ws:{sha256(account)}`
 /// (lease id -> expiry, unix ms), taken by compare-and-swap before the dial,
 /// renewed while the relay runs and dropped when it ends. A node that dies
-/// leaves leases that expire on their own.
+/// leaves leases that expire on their own; one that shuts down gives its
+/// leases back ([`AccountConns::return_all`]).
 pub(crate) struct AccountConns {
     backend: SharedBackend,
     lease_ttl: Duration,
     renew_every: Duration,
+    /// The leases this node holds (written or being written): store key ->
+    /// lease ids.
+    held: Mutex<HashMap<String, HashSet<String>>>,
 }
 
 /// Leases live this long without renewal.
@@ -105,11 +109,73 @@ pub(crate) struct AccountSlot {
     lease: Option<Lease>,
 }
 
+/// A lease id this node wrote, or is writing, into `key`. It is listed in
+/// `held` until it has been given back, so shutdown also gives back a lease
+/// whose release is still on its way; dropping it gives it back in the
+/// background, so a lease whose swap was never confirmed (the call failed or
+/// the handshake was dropped, while the store may have run it) is not left
+/// to expire.
 struct Lease {
     conns: Arc<AccountConns>,
     key: String,
     id: String,
-    renew: tokio::task::JoinHandle<()>,
+    renew: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Lease {
+    fn new(conns: &Arc<AccountConns>, key: String) -> Self {
+        let id = format!("{:016x}", state_backend::random_u64());
+        conns
+            .held()
+            .entry(key.clone())
+            .or_default()
+            .insert(id.clone());
+        Self {
+            conns: Arc::clone(conns),
+            key,
+            id,
+            renew: None,
+        }
+    }
+
+    /// Stops renewing: true when the lease is still to be given back (it is
+    /// listed: shutdown did not take it).
+    fn stop(&mut self) -> bool {
+        if let Some(renew) = self.renew.take() {
+            renew.abort();
+        }
+        self.conns.holds(&self.key, &self.id)
+    }
+
+    /// The swap did not write the lease: nothing to give back.
+    fn forget(mut self) {
+        self.stop();
+        self.conns.unlist(&self.key, &self.id);
+    }
+
+    async fn release(mut self) {
+        if self.stop() {
+            give_back(&self.conns, &self.key, &self.id).await;
+        }
+    }
+}
+
+/// Removes lease `id` from the store, then from `held`.
+async fn give_back(conns: &AccountConns, key: &str, id: &str) {
+    conns.release(key, &[id]).await;
+    conns.unlist(key, id);
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if !self.stop() {
+            return;
+        }
+        let (conns, key, id) = (self.conns.clone(), self.key.clone(), self.id.clone());
+        state_backend::spawn_background(async move {
+            give_back(&conns, &key, &id).await;
+        });
+    }
 }
 
 impl AccountConns {
@@ -118,7 +184,29 @@ impl AccountConns {
             backend,
             lease_ttl: WS_LEASE_TTL,
             renew_every: WS_LEASE_RENEW,
+            held: Mutex::default(),
         }
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<String, HashSet<String>>> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn holds(&self, key: &str, id: &str) -> bool {
+        self.held().get(key).is_some_and(|ids| ids.contains(id))
+    }
+
+    /// Unlists lease `id` of `key`: true when it was listed.
+    fn unlist(&self, key: &str, id: &str) -> bool {
+        let mut held = self.held();
+        let Some(ids) = held.get_mut(key) else {
+            return false;
+        };
+        let was = ids.remove(id);
+        if ids.is_empty() {
+            held.remove(key);
+        }
+        was
     }
 
     /// Takes a slot for `key` unless `limit` leases are already held across
@@ -150,50 +238,53 @@ impl AccountConns {
         let Some(limit) = limit else {
             return Ok(Some(AccountSlot { lease: None }));
         };
-        let skey = state_backend::scoped_key("ws", key);
-        let id = format!("{:016x}", state_backend::random_u64());
+        // Listed before the swap: an error or a dropped handshake releases
+        // it (the store may have run the swap all the same).
+        let mut lease = Lease::new(self, state_backend::scoped_key("ws", key));
         let ttl = self.lease_ttl;
-        let taken = state_backend::update(be, &skey, Some(ttl), |cur| {
+        // Idempotent: the table may already hold our id (a replayed swap).
+        let taken = state_backend::update(be, &lease.key, Some(ttl), |cur| {
             let now = state_backend::now_ms();
             let mut table = LeaseTable::live(cur, now);
+            if table.0.contains_key(&lease.id) {
+                return (Next::Keep, true);
+            }
             if table.0.len() >= limit {
                 return (Next::Keep, false);
             }
-            table.0.insert(id.clone(), now + ttl.as_millis() as u64);
+            table
+                .0
+                .insert(lease.id.clone(), now + ttl.as_millis() as u64);
             (table.next(), true)
         })
         .await?;
         if !taken {
+            lease.forget();
             return Ok(None);
         }
-        let renew = tokio::spawn(Self::renew_loop(
+        lease.renew = Some(tokio::spawn(Self::renew_loop(
             Arc::clone(self),
-            skey.clone(),
-            id.clone(),
+            lease.key.clone(),
+            lease.id.clone(),
             limit,
-        ));
-        Ok(Some(AccountSlot {
-            lease: Some(Lease {
-                conns: Arc::clone(self),
-                key: skey,
-                id,
-                renew,
-            }),
-        }))
+        )));
+        Ok(Some(AccountSlot { lease: Some(lease) }))
     }
 
-    /// Renews the lease `id` every `renew_every`. A lease that expired
-    /// meanwhile (the store was down longer than its TTL) comes back only
-    /// while the account has room under `limit`: other nodes may have taken
-    /// its slot, and the cap holds over this connection.
+    /// Renews the lease `id` every `renew_every` while this node holds it. A
+    /// lease that expired meanwhile (the store was down longer than its TTL)
+    /// comes back only while the account has room under `limit`: other nodes
+    /// may have taken its slot, and the cap holds over this connection.
     async fn renew_loop(self: Arc<Self>, key: String, id: String, limit: usize) {
         loop {
             tokio::time::sleep(self.renew_every).await;
             let ttl = self.lease_ttl;
+            // Idempotent; a lease given back meanwhile (shutdown) stays out.
             let res = state_backend::update(&*self.backend, &key, Some(ttl), |cur| {
                 let now = state_backend::now_ms();
                 let mut table = LeaseTable::live(cur, now);
-                if !table.0.contains_key(&id) && table.0.len() >= limit {
+                let own = table.0.contains_key(&id);
+                if !self.holds(&key, &id) || (!own && table.0.len() >= limit) {
                     return (Next::Keep, ());
                 }
                 table.0.insert(id.clone(), now + ttl.as_millis() as u64);
@@ -206,10 +297,13 @@ impl AccountConns {
         }
     }
 
-    async fn release(&self, key: &str, id: &str) {
+    /// Removes leases `ids` from `key` in one swap (idempotent).
+    async fn release(&self, key: &str, ids: &[&str]) {
         let res = state_backend::update(&*self.backend, key, Some(self.lease_ttl), |cur| {
             let mut table = LeaseTable::live(cur, state_backend::now_ms());
-            if table.0.remove(id).is_none() {
+            let before = table.0.len();
+            table.0.retain(|id, _| !ids.contains(&id.as_str()));
+            if table.0.len() == before {
                 return (Next::Keep, ());
             }
             (table.next(), ())
@@ -217,6 +311,24 @@ impl AccountConns {
         .await;
         if let Err(e) = res {
             state_backend::warn_limited("websocket lease not updated", &e);
+        }
+    }
+
+    /// Gives back every lease this node holds, one swap per account, all at
+    /// once and within `within` (shutdown: the process exits next, and
+    /// leases not given back expire on their own). Relays still running
+    /// keep their connection but no longer renew or release a lease.
+    pub(crate) async fn return_all(&self, within: Duration) {
+        let held = std::mem::take(&mut *self.held());
+        let returns = held.iter().map(|(key, ids)| {
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            async move { self.release(key, &ids).await }
+        });
+        let all = futures_util::future::join_all(returns);
+        if tokio::time::timeout(within, all).await.is_err() {
+            eprintln!(
+                "sub2api-codex-cli: warning: websocket leases not returned within {within:?}; they expire on their own"
+            );
         }
     }
 
@@ -235,19 +347,7 @@ impl AccountSlot {
     /// Gives the lease back (the relay ended).
     pub(crate) async fn release(mut self) {
         if let Some(lease) = self.lease.take() {
-            lease.renew.abort();
-            lease.conns.release(&lease.key, &lease.id).await;
-        }
-    }
-}
-
-impl Drop for AccountSlot {
-    fn drop(&mut self) {
-        if let Some(lease) = self.lease.take() {
-            lease.renew.abort();
-            state_backend::spawn_background(async move {
-                lease.conns.release(&lease.key, &lease.id).await;
-            });
+            lease.release().await;
         }
     }
 }
@@ -1831,6 +1931,7 @@ mod tests {
                 backend: shared.clone(),
                 lease_ttl: Duration::from_millis(ttl_ms),
                 renew_every: Duration::from_millis(renew_ms),
+                held: Mutex::default(),
             })
         };
         let (n1, n2) = (node(300, 60_000), node(300, 100));
@@ -1872,6 +1973,7 @@ mod tests {
                 backend: shared.clone(),
                 lease_ttl: Duration::from_millis(ttl_ms),
                 renew_every: Duration::from_millis(renew_ms),
+                held: Mutex::default(),
             })
         };
         let (n1, n2) = (node(300, 800), node(60_000, 60_000));
@@ -1896,6 +1998,110 @@ mod tests {
         assert!(back, "a's lease did not come back");
         a.release().await;
         assert_eq!(n2.open("account:9").await, 0);
+    }
+
+    fn replaying(replay: state_backend::Replay, times: usize) -> Arc<AccountConns> {
+        Arc::new(AccountConns::new(Arc::new(
+            state_backend::ReplayBackend::new(replay, times),
+        )))
+    }
+
+    /// Waits (up to 2 s) for `key` to have `want` open leases.
+    async fn settles_at(conns: &AccountConns, key: &str, want: usize) -> bool {
+        for _ in 0..100 {
+            if conns.open(key).await == want {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    /// The store ran the swap that took the last slot, but its answer was a
+    /// replay that conflicts with our own write: the lease is ours, not a
+    /// phantom nobody renews or releases (#83 B3).
+    #[tokio::test]
+    async fn a_replayed_swap_takes_the_lease_it_wrote() {
+        let conns = replaying(state_backend::Replay::Resend, 1);
+        let slot = conns.acquire("account:1", Some(1)).await.unwrap();
+        let slot = slot.expect("the lease we wrote is ours");
+        assert_eq!(conns.open("account:1").await, 1);
+        slot.release().await;
+        assert_eq!(conns.open("account:1").await, 0);
+    }
+
+    /// A lease written by a swap whose answer never came back (an error, or
+    /// the handshake dropped meanwhile) is released, not left to expire.
+    #[tokio::test]
+    async fn an_unconfirmed_lease_is_released() {
+        let lost = replaying(state_backend::Replay::Lose, 1);
+        assert!(lost.acquire("account:1", Some(1)).await.is_err());
+        assert!(
+            settles_at(&lost, "account:1", 0).await,
+            "an error leaves no lease"
+        );
+
+        let hung = replaying(state_backend::Replay::Hang, 1);
+        let dial = hung.acquire("account:1", Some(1));
+        assert!(tokio::time::timeout(Duration::from_millis(50), dial)
+            .await
+            .is_err());
+        assert!(
+            settles_at(&hung, "account:1", 0).await,
+            "a dropped handshake leaves no lease"
+        );
+    }
+
+    /// On shutdown a node gives back the leases it holds (one swap per
+    /// account), leaving the other nodes' alone; its relays ending later
+    /// change nothing.
+    #[tokio::test]
+    async fn shutdown_returns_this_nodes_leases() {
+        let shared = state_backend::memory();
+        let (n1, n2) = (
+            Arc::new(AccountConns::new(shared.clone())),
+            Arc::new(AccountConns::new(shared.clone())),
+        );
+        let mut held = Vec::new();
+        for key in ["account:1", "account:1", "account:2"] {
+            held.push(n1.acquire(key, Some(8)).await.unwrap().unwrap());
+        }
+        let other = n2.acquire("account:1", Some(8)).await.unwrap().unwrap();
+        n1.return_all(Duration::from_secs(2)).await;
+        assert_eq!(n2.open("account:1").await, 1, "node 2's lease stays");
+        assert_eq!(n2.open("account:2").await, 0);
+        for slot in held {
+            slot.release().await;
+        }
+        assert_eq!(n2.open("account:1").await, 1);
+        other.release().await;
+        assert_eq!(n2.open("account:1").await, 0);
+
+        // A hung store does not hold the shutdown past its bound.
+        let stuck = Arc::new(AccountConns::new(Arc::new(
+            state_backend::ReplayBackend::new(state_backend::Replay::Stall, 1).after(1),
+        )));
+        let _slot = stuck.acquire("account:3", Some(8)).await.unwrap().unwrap();
+        let t0 = std::time::Instant::now();
+        stuck.return_all(Duration::from_millis(100)).await;
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    /// A lease dropped just before shutdown (an aborted handshake) whose
+    /// background release has not landed is still given back by return_all,
+    /// so the process exiting does not cut it off.
+    #[tokio::test]
+    async fn shutdown_returns_a_lease_whose_release_is_pending() {
+        // The first swap (the acquire) lands; the second (the background
+        // release) hangs.
+        let conns = Arc::new(AccountConns::new(Arc::new(
+            state_backend::ReplayBackend::new(state_backend::Replay::Stall, 1).after(1),
+        )));
+        let slot = conns.acquire("account:1", Some(8)).await.unwrap().unwrap();
+        drop(slot);
+        tokio::task::yield_now().await;
+        conns.return_all(Duration::from_secs(1)).await;
+        assert_eq!(conns.open("account:1").await, 0);
     }
 
     #[test]

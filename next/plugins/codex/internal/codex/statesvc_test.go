@@ -513,6 +513,11 @@ func TestProbeStateCAS(t *testing.T) {
 	if err := probeStateCAS(ctx, &casKV{err: status.Error(codes.Unavailable, "redis down")}, log); err != nil {
 		t.Fatalf("probe on a failing store = %v, want nil", err)
 	}
+	// Without the kv grant every request would fail: Init fails and says so.
+	if err := probeStateCAS(ctx, &casKV{err: status.Error(codes.PermissionDenied, `plugin codex has no "kv" grant`)}, log); err == nil ||
+		!strings.Contains(err.Error(), "kv host permission") {
+		t.Fatalf("probe without the kv grant = %v, want an error naming the kv permission", err)
+	}
 }
 
 func TestInitWithoutHelperStopsStateService(t *testing.T) {

@@ -85,7 +85,7 @@ export default {
     ua: 'User-Agent 包含',
     emptyAny: '为空表示任意',
     keySources: '会话 key 来源',
-    keySourcesHint: '按顺序取第一个非空值。',
+    keySourcesHint: '按顺序取第一个非空值。取值应为会话粒度（如会话 id）：协议转换时它也是发往上游的缓存 key（prompt_cache_key），按用户或 API Key 取值时，同一用户的所有会话会被当成一个会话（codex 账号上共用同一个会话槽和 prompt_cache_key）。',
     valueRegex: '值正则',
     valueRegexHint: '可选；取第一个捕获组（或整个匹配）作为值',
     passHeaders: '透传请求头',

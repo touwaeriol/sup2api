@@ -239,7 +239,18 @@ async fn run_accept_loop<L: BridgeAccept>(listener: &L, state: Arc<BridgeState>)
         }
     }
     conns.abort_all();
+    // Let the aborted connections drop their handshakes' leases first, so
+    // return_all gives those back too.
+    while conns.join_next().await.is_some() {}
+    // Give this node's WebSocket leases back so a restart does not hold the
+    // accounts' connection caps until the leases expire.
+    state.ws_accounts.return_all(SHUTDOWN_LEASE_RETURN).await;
 }
+
+/// How long shutdown waits for the WebSocket leases to be given back: inside
+/// the 2 s the plugin bridge allows between closing the helper's stdin and
+/// killing it (clibridge terminateProc).
+const SHUTDOWN_LEASE_RETURN: std::time::Duration = std::time::Duration::from_millis(1500);
 
 pub async fn run_serve(target: ServeListenTarget) -> Result<(), String> {
     #[cfg(not(unix))]
@@ -274,6 +285,7 @@ pub async fn run_serve(target: ServeListenTarget) -> Result<(), String> {
         token,
         CodexHttpPool::with_backend(backend),
     ));
+    crate::state_stats::spawn_reporter();
 
     match target {
         ServeListenTarget::Tcp(bind_addr) => serve_tcp(&bind_addr, state).await,

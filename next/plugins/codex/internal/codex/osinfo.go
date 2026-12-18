@@ -6,8 +6,8 @@ import (
 )
 
 // The `({os_type} {os_version}; …)` segment of the official User-Agent comes
-// from the os_info crate (3.14.0 in codex-rs rust-v0.174.0): `os_info::get()`
-// formats `Type` with its Display names and `Version` as
+// from the os_info crate (3.14.0 in the Cargo.lock of codex-rs rust-v0.178.0,
+// as in rust-v0.174.0): `os_info::get()` formats `Type` with its Display names and `Version` as
 // `major.minor.patch` whenever the release string has at most three numeric
 // dot-separated parts (Debian `VERSION_ID="13"` -> `13.0.0`, Ubuntu `24.04`
 // -> `24.4.0`, macOS `15.3` -> `15.3.0`), the raw string otherwise, and

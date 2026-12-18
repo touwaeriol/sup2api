@@ -12,7 +12,6 @@ import (
 
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk/classify"
-	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk/textutil"
 )
 
 // Cooldowns (docs/PLUGIN-CODEX.md §4).
@@ -75,27 +74,6 @@ var policy = classify.Policy{
 // back to HTTP. None of them cools the account down.
 var wsSessionCodes = []string{"previous_response_not_found", "websocket_connection_limit_reached", "websocket_message_too_large"}
 
-// bridgeLocalCapacity starts the X-Sub2api-Bridge-Error of sub2api-codex-cli
-// refusing an upstream WebSocket because its own connection limits (per
-// account, or in all) are reached (CONTRACTS §157.2). The core reports it
-// inside the transport error ("...: local capacity: ..."), so it is looked
-// for anywhere in it.
-const bridgeLocalCapacity = "local capacity: "
-
-// localCapacity is the classification of a handshake the helper refused for
-// its own connection limits: another account, the account not cooled down
-// and its health untouched (local_failure). Cores that recognise the refusal
-// themselves (core.ErrUpstreamTransportLocal) never ask.
-func localCapacity(in *pluginv1.ClassifyErrorRequest) *pluginv1.ClassifyErrorResponse {
-	return &pluginv1.ClassifyErrorResponse{
-		Action:        pluginv1.ClassifyErrorResponse_ACTION_FAILOVER,
-		LocalFailure:  true,
-		Reason:        "sub2api-codex-cli connection limit: " + textutil.Clip(in.GetTransportError(), 200),
-		ClientStatus:  http.StatusServiceUnavailable,
-		ClientMessage: "no upstream connection available, please retry later",
-	}
-}
-
 // markWSSession flags the WebSocket session errors (wsSessionCodes) as
 // local failures: the connection's, not the account's, so neither the
 // administrator's status rules (a 400 or 413 auto-disable rule) nor the
@@ -113,19 +91,18 @@ func markWSSession(resp *pluginv1.ClassifyErrorResponse, in *pluginv1.ClassifyEr
 const sharedStateUnavailable = "codex_shared_state_unavailable"
 
 // isSharedStateUnavailable reports the helper's refusal for its shared
-// state: the 503 answer, or a WebSocket handshake the core reports as a
-// transport error naming it.
+// state inside an open WebSocket: the 503 error event. A refusal before
+// anything went upstream (HTTP, a WebSocket handshake) never gets here: the
+// core recognises it (core.ErrUpstreamTransportLocal, CONTRACTS §157.9), as
+// it does the helper's connection limits.
 func isSharedStateUnavailable(in *pluginv1.ClassifyErrorRequest) bool {
-	if in.GetStatus() == 0 {
-		return strings.Contains(in.GetTransportError(), sharedStateUnavailable)
-	}
 	return in.GetStatus() == http.StatusServiceUnavailable && parseError(in.GetBodyPrefix()).Type == sharedStateUnavailable
 }
 
 // sharedStateFailure classifies the helper's shared state refusal as a
-// platform failure, like localCapacity: the account is not cooled down,
-// not disabled and its health is untouched (local_failure keeps the
-// administrator's status rules and the statistics off it).
+// platform failure: the account is not cooled down, not disabled and its
+// health is untouched (local_failure keeps the administrator's status rules
+// and the statistics off it).
 func sharedStateFailure() *pluginv1.ClassifyErrorResponse {
 	return &pluginv1.ClassifyErrorResponse{
 		Action:          pluginv1.ClassifyErrorResponse_ACTION_FAILOVER,
@@ -151,9 +128,6 @@ func sharedStateFailure() *pluginv1.ClassifyErrorResponse {
 // sampling of the declared headers (CONTRACTS §44.3), not through this
 // answer.
 func (p *Plugin) ClassifyError(_ context.Context, in *pluginv1.ClassifyErrorRequest) (*pluginv1.ClassifyErrorResponse, error) {
-	if in.GetStatus() == 0 && strings.Contains(in.GetTransportError(), bridgeLocalCapacity) {
-		return localCapacity(in), nil
-	}
 	if isSharedStateUnavailable(in) {
 		return sharedStateFailure(), nil
 	}

@@ -30,6 +30,7 @@ use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 
 use crate::cookies::hex_encode;
+use crate::state_stats::{self, Swap, STATS};
 
 /// File name of the plugin's state socket, in the directory of the helper's
 /// own socket.
@@ -155,6 +156,12 @@ pub enum Next {
 /// conflict is another writer landing, so contention always makes progress;
 /// the caller's request bounds the retries (dropping the future stops them),
 /// and a store error ends them at once. `Next::Keep` writes nothing.
+///
+/// A swap's outcome can be unsure: the core's Redis client resends a script
+/// whose reply timed out (the resend then conflicts with our own write), and
+/// a dropped or failed call may still have run. A conflict showing exactly
+/// the value we wrote is taken as our write landing; beyond that `f` must be
+/// idempotent: the value it reruns on may hold its own earlier write.
 pub async fn update<T>(
     be: &dyn StateBackend,
     key: &str,
@@ -185,11 +192,16 @@ pub async fn update_from<T>(
         };
         let req = Cas {
             expect: current.take(),
-            value,
+            value: value.clone(),
             ttl,
         };
         let res = be.cas(key, req).await?;
-        if res.swapped {
+        STATS.swap(Swap::of(
+            res.swapped,
+            value.as_deref(),
+            res.current.as_deref(),
+        ));
+        if res.swapped || res.current == value {
             return Ok(out);
         }
         current = res.current;
@@ -554,8 +566,22 @@ impl RemoteBackend {
         Self { path }
     }
 
-    #[cfg(unix)]
+    /// One statesvc call, timed ([`crate::state_stats`]).
     async fn call<B: Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        op: &'static str,
+        body: &B,
+    ) -> StateResult<R> {
+        let mut timer = state_stats::CallTimer::start();
+        let res = self.exchange(op, body).await;
+        if res.is_err() {
+            timer.failed();
+        }
+        res
+    }
+
+    #[cfg(unix)]
+    async fn exchange<B: Serialize, R: serde::de::DeserializeOwned>(
         &self,
         op: &'static str,
         body: &B,
@@ -603,7 +629,7 @@ impl RemoteBackend {
     }
 
     #[cfg(not(unix))]
-    async fn call<B: Serialize, R: serde::de::DeserializeOwned>(
+    async fn exchange<B: Serialize, R: serde::de::DeserializeOwned>(
         &self,
         op: &'static str,
         _body: &B,
@@ -736,6 +762,137 @@ impl StateBackend for DownBackend {
     }
     fn cas<'a>(&'a self, _: &'a str, _: Cas) -> BoxFuture<'a, StateResult<CasOutcome>> {
         Box::pin(async { Err(StateError("cas: down".into())) })
+    }
+}
+
+/// A backend whose every call waits forever (the store hangs).
+#[cfg(test)]
+pub struct StalledBackend;
+
+#[cfg(test)]
+impl StateBackend for StalledBackend {
+    fn get_many<'a>(&'a self, _: &'a [String]) -> BoxFuture<'a, StateResult<Vec<Option<Vec<u8>>>>> {
+        Box::pin(std::future::pending())
+    }
+    fn set<'a>(
+        &'a self,
+        _: &'a str,
+        _: Vec<u8>,
+        _: Option<Duration>,
+    ) -> BoxFuture<'a, StateResult<()>> {
+        Box::pin(std::future::pending())
+    }
+    fn delete<'a>(&'a self, _: &'a [String]) -> BoxFuture<'a, StateResult<()>> {
+        Box::pin(std::future::pending())
+    }
+    fn cas<'a>(&'a self, _: &'a str, _: Cas) -> BoxFuture<'a, StateResult<CasOutcome>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// How [`ReplayBackend`] answers a swap it has already run.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub enum Replay {
+    /// Runs the same request again and answers with that run (go-redis
+    /// resending the EVALSHA after a read timeout or an EOF).
+    Resend,
+    /// Fails (the reply was lost, or the request was cancelled after the
+    /// store ran it).
+    Lose,
+    /// Never answers (the caller gives up and drops the call).
+    Hang,
+    /// Never answers and never runs it.
+    Stall,
+}
+
+/// A store whose first `times` swaps (after `skip` normal ones) take effect
+/// but are answered as `replay` says; later calls behave normally.
+#[cfg(test)]
+pub struct ReplayBackend {
+    pub inner: MemoryBackend,
+    replay: Replay,
+    /// Swaps still to let through, then swaps still to answer as `replay`.
+    plan: Mutex<(usize, usize)>,
+}
+
+#[cfg(test)]
+impl ReplayBackend {
+    pub fn new(replay: Replay, times: usize) -> Self {
+        Self {
+            inner: MemoryBackend::default(),
+            replay,
+            plan: Mutex::new((0, times)),
+        }
+    }
+
+    /// Lets the first `skip` swaps through untouched.
+    pub fn after(self, skip: usize) -> Self {
+        self.plan.lock().unwrap().0 = skip;
+        self
+    }
+
+    fn take_fault(&self) -> Option<Replay> {
+        let mut plan = self.plan.lock().unwrap();
+        match *plan {
+            (0, 0) => None,
+            (0, ref mut left) => {
+                *left -= 1;
+                Some(self.replay)
+            }
+            (ref mut skip, _) => {
+                *skip -= 1;
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl StateBackend for ReplayBackend {
+    fn get_many<'a>(
+        &'a self,
+        keys: &'a [String],
+    ) -> BoxFuture<'a, StateResult<Vec<Option<Vec<u8>>>>> {
+        self.inner.get_many(keys)
+    }
+    fn set<'a>(
+        &'a self,
+        key: &'a str,
+        value: Vec<u8>,
+        ttl: Option<Duration>,
+    ) -> BoxFuture<'a, StateResult<()>> {
+        self.inner.set(key, value, ttl)
+    }
+    fn delete<'a>(&'a self, keys: &'a [String]) -> BoxFuture<'a, StateResult<()>> {
+        self.inner.delete(keys)
+    }
+    fn cas<'a>(&'a self, key: &'a str, req: Cas) -> BoxFuture<'a, StateResult<CasOutcome>> {
+        Box::pin(async move {
+            let Some(fault) = self.take_fault() else {
+                return Ok(self.inner.cas_now(key, req));
+            };
+            if matches!(fault, Replay::Stall) {
+                return std::future::pending().await;
+            }
+            self.inner.cas_now(key, req.clone());
+            match fault {
+                Replay::Resend => Ok(self.inner.cas_now(key, req)),
+                Replay::Lose => Err(StateError("cas: reply lost".into())),
+                Replay::Hang | Replay::Stall => std::future::pending().await,
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+impl MemoryBackend {
+    /// How long `key` has left to live (None: absent or no TTL).
+    pub fn ttl_left(&self, key: &str) -> Option<Duration> {
+        let now = now_ms();
+        let map = self.lock();
+        let exp = map.get(key).filter(|e| e.live(now))?.expires_ms?;
+        Some(Duration::from_millis(exp - now))
     }
 }
 
@@ -886,6 +1043,61 @@ mod tests {
         assert!(update(&DownBackend, key, None, |_| (Next::Keep, ()))
             .await
             .is_err());
+    }
+
+    /// A swap the store ran but answered as a conflict with our own value (a
+    /// resent EVALSHA) is our write: `f` does not rerun on it.
+    #[tokio::test]
+    async fn update_takes_a_replayed_answer_as_its_own_write() {
+        let be = ReplayBackend::new(Replay::Resend, 2);
+        let mut calls = 0;
+        update(&be, "ac:k", None, |_| {
+            calls += 1;
+            (Next::Put(b"mine".to_vec()), ())
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 1, "f ran once");
+        assert_eq!(get(&be, "ac:k").await.unwrap(), Some(b"mine".to_vec()));
+        let mut calls = 0;
+        update(&be, "ac:k", None, |_| {
+            calls += 1;
+            (Next::Delete, ())
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 1, "a replayed delete is ours too");
+        assert_eq!(get(&be, "ac:k").await.unwrap(), None);
+    }
+
+    /// Conflicts and replayed answers are counted for the periodic report.
+    #[tokio::test]
+    async fn swaps_count_conflicts_and_replays() {
+        let before = STATS.peek();
+        let be = ReplayBackend::new(Replay::Resend, 1);
+        update(&be, "ac:k", None, |_| (Next::Put(b"1".to_vec()), ()))
+            .await
+            .unwrap();
+        let mut first = true;
+        update(&be, "ac:k", None, |cur| {
+            if std::mem::take(&mut first) {
+                be.inner.cas_now(
+                    "ac:k",
+                    Cas {
+                        expect: cur.map(<[u8]>::to_vec),
+                        value: Some(b"other".to_vec()),
+                        ttl: None,
+                    },
+                );
+            }
+            (Next::Put(b"2".to_vec()), ())
+        })
+        .await
+        .unwrap();
+        let after = STATS.peek();
+        assert!(after.replays > before.replays);
+        assert!(after.conflicts > before.conflicts);
+        assert!(after.swaps >= before.swaps + 3);
     }
 
     /// A store that answers after `delay` and whose swaps always conflict

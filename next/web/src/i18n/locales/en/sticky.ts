@@ -85,7 +85,7 @@ export default {
     ua: 'User-Agent contains',
     emptyAny: 'Empty = any',
     keySources: 'Session key sources',
-    keySourcesHint: 'Tried in order; the first non-empty value is used.',
+    keySourcesHint: 'Tried in order; the first non-empty value is used. The value should identify a conversation (such as a session id): a converted request also sends it upstream as the cache key (prompt_cache_key), so a value per user or API key makes all of that user\'s conversations one (on codex accounts: one session slot and one prompt_cache_key).',
     valueRegex: 'Value regex',
     valueRegexHint: 'Optional; the first capture group (or whole match) of the value is used',
     passHeaders: 'Pass headers',

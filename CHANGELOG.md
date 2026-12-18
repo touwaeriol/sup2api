@@ -12,6 +12,16 @@
 
 - **控制台**：系统设置新增“站点配置”页：设置站点名称（最多 64 个字符，留空恢复默认），上传 Logo（PNG、JPEG、WebP、GIF、ICO、SVG，最大 1 MB），可删除 Logo 恢复默认。侧栏左上角、登录页、浏览器标签页标题和 favicon 显示自定义的 Logo 与名称，保存后立即生效；未配置时保持默认（sub2api 与 “S” 图标）。侧栏的版本号照旧显示。只有 `settings:read` 的用户只能查看。
 - **核心**：新模块 `internal/site`，设置存在 `settings` 表的 `site` 行；公开接口 `GET /api/v1/site`、`GET /api/v1/site/logo`（登录前可读），管理接口 `GET|PUT /api/v1/settings/site`、`PUT|DELETE /api/v1/settings/site/logo`（`settings:read` / `settings:manage`）。Logo 类型只按内容识别；SVG 含脚本、事件属性、`javascript:`、`foreignObject`、外部引用等一律拒绝；图片接口带 `nosniff` 与沙箱 CSP。多节点：保存后广播 `config:changed`（`settings.site`），各节点立即重读。保存写审计。见 CONTRACTS §171。
+### codex 0.7.11（讨论串 #85，修复 #83 审查的 S1–S11）：共享状态的健壮性与可观测性（改插件、随包辅助进程和核心 SDK `clibridge`；无迁移，可滚动，插件协议 4、Host API 11 不变，`hostCompat` 仍为 `>=0.3.14 <0.4.0`；辅助进程版本仍是 0.178.0，出站指纹不变）
+
+- **CAS 结果不确定时认出自己的写入**（PLUGIN-CODEX §49.1）：go-redis 超时重发 `EVALSHA`、请求中途取消时，CAS 可能已生效而辅助进程以为没写成。现在“冲突但现值就是自己要写的”算写成功；WebSocket 租约闭包认出自己的 id，租约在 CAS 前登记，调用报错或被丢掉时后台释放；accounts/check 认出自己的到期时间，抢到后没走完就把本节点设回到期，CAS 已执行但应答丢失时下一个请求重写同一个值、认回自己的抢占。所有读→改→写闭包要求幂等。不再留下 90 秒的孤儿 WebSocket 租约，也不再整个周期跳过 accounts/check。
+- **WebSocket 连接内的状态调用跟随核心连接**（§49.2）：等待共享状态期间照常回上游 Ping、转发上游事件，核心一侧关闭或出错时立即结束并丢掉这次调用；期间最多暂存 8 条核心消息，排在后面的关闭仍能识别；只缓存需要观察的上游事件。
+- **正常退出时归还本节点的 WebSocket 租约**（§49.3）：先等已中止的桥连接收尾，再每个账号一次 CAS，并发，总时限 1.5 秒（clibridge 关 stdin 后 2 秒就 SIGKILL）；超时打 `sub2api-codex-cli: warning: websocket leases not returned within 1.5s; they expire on their own`，剩下的靠 90 秒 TTL。插件 `Shutdown` 仍先关辅助进程再关状态服务。
+- **槽位表 TTL** 改为 max(12 小时, 3 × 会话 TTL, 2 × 轮次 TTL)（§49.4），任何路由都不会比表活得久：会话 TTL 配得长的账号空闲后不再冷一次提示缓存；默认配置（240 分钟）仍是 12 小时。
+- **可观测性**（§49.4）：辅助进程每 5 分钟（有调用时）往 stderr 报一行 `sub2api-codex-cli: shared state stats: period_s=300 calls=… failed=… avg_ms=… max_ms=… slow=… swaps=… conflicts=… replays=…`；有 ≥1 秒的慢调用或争用（冲突 ≥20 且 ≥ CAS 总数 1/4）时改为 `sub2api-codex-cli: warning: shared state slow or contended: …`；`replays` 只算“冲突但现值正是自己要写的值”，删除时 key 已不存在只计入 `swaps`。核心 SDK `clibridge` 把辅助进程 stderr 里的 `warning:` 行（可带 `<二进制名>: ` 前缀）按 Warn 记录，线上默认级别就能看到，其余行（含正常计数行）仍是 Debug（grok_build 的辅助进程同样适用，下次打包生效）。
+- **插件**（§49.5）：冻结工具把凭证里存着旧默认 User-Agent（`codex_cli_rs/0.172.0`–`0.174.0`）的账号也冻结（§47.2、§47.4）；清单 `kv` 权限说明补上“跨节点共享辅助进程状态，未授予时所有 Codex 请求失败”，没有 `kv` 授权时 Init 直接失败并写明原因；删除 `ClassifyError` 里走不到的本机拒绝分支（CONTRACTS §157.9）；新增测试比对 `OfficialVersion` 与 `Cargo.toml`、控制台预设、提示文字、清单描述。
+- **文档**：Redis 超时（go-redis 默认 5 秒 × 重试 3 次，约 20 秒）是共享状态事实上的上界，可用 Redis URL 的 `read_timeout` 等参数调，不要开 `ContextTimeoutEnabled`，响应头超时不要短于它（CONTRACTS §157.9、§112.16，PLUGIN-CODEX §48.1）；0.7.10 实际上线时间更正为 2026-12-17 23:50 随核心 0.3.17（§44.2、CONTRACTS §162）；粘性规则的取值应为会话粒度（CONTRACTS §169，控制台规则编辑框的说明同步）。
+- **发布**：要重新编译 `sub2api-codex-cli`（代码变了，版本号不变），不能复用 0.3.17 起的二进制。
 
 ### 商店插件补丁版本：用 x/net v0.64.0 重新打包（GO-2026-7051）（未发布；不随核心内置，核心版本不变）
 

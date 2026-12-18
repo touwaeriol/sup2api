@@ -197,23 +197,21 @@ func TestClassifyError(t *testing.T) {
 		{name: "bad request", status: 400, body: `{"error":{"message":"Unsupported parameter: foo","type":"invalid_request_error","code":"unsupported_parameter"}}`,
 			action: ret, effect: none, code: "unsupported_parameter"},
 		{name: "transport", status: 0, transport: "connection reset", action: fail, effect: cool, clientStatus: 502},
-		// sub2api-codex-cli's own connection limits (CONTRACTS §157.2): another
-		// account, nothing cooled down, not the account's failure.
-		{name: "helper connection limit", status: 0, action: fail, effect: none, clientStatus: 503, local: true,
-			transport: `failed to WebSocket dial: failed to send handshake request: Get "wss://chatgpt.com/backend-api/codex/responses": local capacity: 4 websocket connections of the account open`,
-			reason:    "connection limit"},
+		// The helper's refusals before anything went upstream (its connection
+		// limits, its shared state on a handshake) are the core's to classify
+		// (core.ErrUpstreamTransportLocal, CONTRACTS §157.9): it never asks,
+		// so a transport error naming one is an ordinary one here.
+		{name: "transport naming the helper connection limit", status: 0, action: fail, effect: cool, clientStatus: 502,
+			transport: `failed to WebSocket dial: local capacity: 4 websocket connections of the account open`},
+		{name: "transport naming the helper shared state", status: 0, action: fail, effect: cool, clientStatus: 502,
+			transport: `failed to WebSocket dial: codex_shared_state_unavailable: shared state store unavailable`},
 		// sub2api-codex-cli could not use the shared state store: nothing
 		// went upstream, the account is not to blame.
 		{name: "helper shared state unavailable", status: 503, action: fail, effect: none, clientStatus: 503, local: true,
 			body: `{"error":{"type":"codex_shared_state_unavailable","message":"shared state store unavailable"}}`,
 			code: "codex_shared_state_unavailable", reason: "shared state store unavailable"},
-		{name: "helper shared state unavailable on a WebSocket handshake", status: 0, action: fail, effect: none, clientStatus: 503, local: true,
-			transport: `failed to WebSocket dial: codex_shared_state_unavailable: shared state store unavailable`,
-			code:      "codex_shared_state_unavailable", reason: "shared state store unavailable"},
 		{name: "upstream 503 of another type cools down", status: 503, action: fail, effect: cool,
 			body: `{"error":{"type":"service_unavailable_error","message":"codex_shared_state_unavailable"}}`},
-		{name: "helper global connection limit", status: 0, action: fail, effect: none, clientStatus: 503, local: true,
-			transport: "local capacity: 1024 websocket connections open", reason: "1024"},
 		// The error the ChatGPT backends sent on 2026-11-25: as the core hands
 		// over an early stream error (500) and a stream-only one (502).
 		{name: "overloaded stream error", status: 500, body: overloadedBody,

@@ -119,6 +119,11 @@ fn pop_header_str(header_map: &mut HeaderMap, name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// A session slot lives at most this many session TTLs from its creation.
+const SLOT_HARD_CAP_TTLS: u32 = 3;
+/// A turn's continuation routes live this many turn TTLs.
+const TURN_CONTINUATION_TTLS: u32 = 2;
+
 fn ms(d: Duration) -> u64 {
     d.as_millis() as u64
 }
@@ -531,7 +536,7 @@ impl<'a> SessionSlotPool<'a> {
             if let Some(ts) = uuid_v7_ts_ms(&new_id) {
                 st.last_ts_ms = st.last_ts_ms.max(ts);
             }
-            let hard_deadline = now + ms(self.ttl).saturating_mul(3);
+            let hard_deadline = now + ms(self.ttl.saturating_mul(SLOT_HARD_CAP_TTLS));
             let idle_deadline = now + ms(self.ttl);
             st.slots[idx] = Some(SessionSlot {
                 id: new_id.clone(),
@@ -778,7 +783,7 @@ impl<'a> RootTurnPool<'a> {
         let mut st = lock(&self.state);
         let now = current_unix_ms();
         let step = touch_step(self.ttl);
-        let cont_exp = now + ms(self.ttl).saturating_mul(2);
+        let cont_exp = now + ms(self.ttl.saturating_mul(TURN_CONTINUATION_TTLS));
 
         for slot_opt in &mut st.slots {
             if slot_opt.as_ref().is_some_and(|s| now >= s.expires_at) {
@@ -1059,9 +1064,19 @@ impl Default for SessionPool {
 }
 
 const POOL_TABLE_VERSION: u32 = 2;
-/// Idle accounts' slot table goes after this (longer than any slot lives
-/// without use: 3 x the 240 min default TTL is the hard cap of a slot).
+/// An idle account's slot table goes after this at the least.
 const POOL_STATE_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// How long an idle account's slot table lives: no shorter than any route
+/// pointing into it (a session route lives to its slot's hard cap,
+/// [`SLOT_HARD_CAP_TTLS`] x the session TTL; a turn's continuation routes
+/// [`TURN_CONTINUATION_TTLS`] x the turn TTL), so routes never outlive the
+/// table.
+fn pool_table_ttl(cfg: &SessionPoolConfig) -> Duration {
+    POOL_STATE_TTL
+        .max(cfg.ttl.saturating_mul(SLOT_HARD_CAP_TTLS))
+        .max(cfg.turn_ttl.saturating_mul(TURN_CONTINUATION_TTLS))
+}
 
 /// One account's slot table as stored. A pool whose size or TTL changed
 /// starts over, as the in-process pools keyed by `(scope, size, ttl)` did.
@@ -1214,7 +1229,9 @@ impl SessionPool {
         let table_now = values.next().flatten();
         let loaded: HashMap<String, Option<Vec<u8>>> =
             keys.into_iter().skip(1).zip(values).collect();
-        let ttl = Some(POOL_STATE_TTL);
+        let ttl = Some(pool_table_ttl(cfg));
+        // Idempotent: a table holding our own earlier write (a replayed
+        // swap) resolves to the same slots and changes nothing.
         let (out, writes) = state_backend::update_from(be, &table_key, ttl, table_now, |cur| {
             let table = cur.map(PoolTable::decode).unwrap_or_default();
             let routes = Routes::new(&base, &loaded);
@@ -3072,6 +3089,128 @@ mod tests {
             .collect();
         shared.delete(&lost).await.unwrap();
         assert_eq!(node_turn(&b, &cfg, conv, turn).await, first);
+    }
+
+    /// The slot table lives at least as long as the longest slot it holds
+    /// (3 x the session TTL), and never less than 12 hours.
+    #[tokio::test]
+    async fn the_slot_table_outlives_its_longest_slot() {
+        let table_ttl = |cfg: SessionPoolConfig| async move {
+            let be = Arc::new(state_backend::MemoryBackend::default());
+            let pool = SessionPool::with_backend(be.clone());
+            node_turn(
+                &pool,
+                &cfg,
+                "conv-ttl",
+                "019b0000-0008-7000-8000-0000000000f1",
+            )
+            .await;
+            be.ttl_left(&pool_table_key("account:63|proxy:abc|id:none"))
+                .unwrap()
+        };
+        let hour = Duration::from_secs(3600);
+        let default = table_ttl(SessionPoolConfig::default()).await;
+        assert!(default > 11 * hour && default <= 12 * hour, "{default:?}");
+        let long = SessionPoolConfig {
+            ttl: Duration::from_secs(20 * 3600),
+            ..SessionPoolConfig::default()
+        };
+        let long = table_ttl(long).await;
+        assert!(long > 59 * hour && long <= 60 * hour, "{long:?}");
+        // A turn's continuation routes live 2 x the turn TTL.
+        let turns = SessionPoolConfig {
+            turn_ttl: Duration::from_secs(10 * 3600),
+            ..SessionPoolConfig::default()
+        };
+        let turns = table_ttl(turns).await;
+        assert!(turns > 19 * hour && turns <= 20 * hour, "{turns:?}");
+    }
+
+    /// The table swap lands but the route write after it fails: the request
+    /// fails, and the next one finds the slot the table recorded (no second
+    /// slot, the same ids).
+    #[tokio::test]
+    async fn a_failed_route_write_after_the_table_swap_finds_the_slot_again() {
+        struct NoBatch(SharedBackend);
+        impl StateBackend for NoBatch {
+            fn get_many<'a>(
+                &'a self,
+                keys: &'a [String],
+            ) -> futures_util::future::BoxFuture<'a, StateResult<Vec<Option<Vec<u8>>>>>
+            {
+                self.0.get_many(keys)
+            }
+            fn set<'a>(
+                &'a self,
+                key: &'a str,
+                value: Vec<u8>,
+                ttl: Option<Duration>,
+            ) -> futures_util::future::BoxFuture<'a, StateResult<()>> {
+                self.0.set(key, value, ttl)
+            }
+            fn delete<'a>(
+                &'a self,
+                keys: &'a [String],
+            ) -> futures_util::future::BoxFuture<'a, StateResult<()>> {
+                self.0.delete(keys)
+            }
+            fn cas<'a>(
+                &'a self,
+                key: &'a str,
+                req: state_backend::Cas,
+            ) -> futures_util::future::BoxFuture<'a, StateResult<state_backend::CasOutcome>>
+            {
+                self.0.cas(key, req)
+            }
+            fn set_many<'a>(
+                &'a self,
+                _: &'a [SetItem],
+            ) -> futures_util::future::BoxFuture<'a, StateResult<()>> {
+                Box::pin(async { Err(state_backend::StateError("set_many: down".into())) })
+            }
+        }
+
+        let (good, _, shared) = two_nodes();
+        let broken = SessionPool::with_backend(Arc::new(NoBatch(shared.clone())));
+        let cfg = SessionPoolConfig::default();
+        let scope = "account:63|proxy:abc|id:none";
+        let conv = "019b0000-0000-7000-8000-00000000c0f1";
+        let turn = "019b0000-0009-7000-8000-0000000000f1";
+        let mut h = HeaderMap::new();
+        h.insert("thread-id", HeaderValue::from_static(conv));
+        assert!(broken
+            .rewrite_outbound_request(scope, &cfg, &mut h, None)
+            .await
+            .is_err());
+        let raw = state_backend::get(&*shared, &pool_table_key(scope))
+            .await
+            .unwrap()
+            .expect("the table swap landed");
+        let slots: Vec<String> = PoolTable::decode(&raw)
+            .session
+            .slots
+            .into_iter()
+            .flatten()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(slots.len(), 1);
+
+        let got = node_turn(&good, &cfg, conv, turn).await;
+        assert_eq!(got.0, slots[0], "the recorded slot, not a new one");
+        assert_eq!(node_turn(&good, &cfg, conv, turn).await, got);
+        let raw = state_backend::get(&*shared, &pool_table_key(scope))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            PoolTable::decode(&raw)
+                .session
+                .slots
+                .iter()
+                .flatten()
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
