@@ -112,8 +112,13 @@ jobs:
   gate:
     name: gate
     needs: meta
+    # A ceiling, not a grant: next-ci.yml's jobs keep contents: read. Its
+    # prune-caches job requests actions: write and GitHub rejects the whole
+    # call when a nested job asks for more than the caller allows, even
+    # though that job only runs on develop/main pushes (skipped here).
     permissions:
       contents: read
+      actions: write
     uses: ./.github/workflows/next-ci.yml
     with:
       ref: ${{ needs.meta.outputs.sha }}
@@ -131,6 +136,8 @@ jobs:
         image: postgres:16
         env:
           POSTGRES_PASSWORD: sub2api
+          POSTGRES_USER: postgres
+          POSTGRES_DB: postgres
           PGDATA: /var/lib/postgresql/data/pgdata
         ports:
           - 5432:5432
@@ -280,7 +287,7 @@ jobs:
             -f next/deploy/gateway/Dockerfile next
           docker logout ghcr.io
           digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/image.json")
-          printf '%s\n' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}' || { echo "::error::no image digest"; exit 1; }
+          grep -Eqx 'sha256:[0-9a-f]{64}' <<<"$digest" || { echo "::error::no image digest"; exit 1; }
           echo "image=$repo:$VERSION@$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -365,6 +372,7 @@ jobs:
     needs: [meta, gateway-build, package]
     if: ${{ !cancelled() && needs.package.result == 'success' && needs.meta.outputs.dry_run != 'true' }}
     runs-on: namespace-profile-linux-amd64
+    environment: release
     permissions:
       contents: write
       packages: write

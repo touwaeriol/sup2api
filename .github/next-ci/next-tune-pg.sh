@@ -22,7 +22,7 @@ ALTER SYSTEM SET synchronous_commit = 'off';
 ALTER SYSTEM SET full_page_writes = 'off';
 ALTER SYSTEM SET autovacuum = 'off';
 ALTER SYSTEM SET checkpoint_timeout = '30min';
-ALTER SYSTEM SET max_wal_size = '2GB';
+ALTER SYSTEM SET max_wal_size = '512MB';
 SELECT pg_reload_conf();
 SQL
 

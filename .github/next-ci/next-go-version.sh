@@ -1,10 +1,14 @@
 #!/bin/sh
-# Verifies that the Go toolchain on PATH matches the `go` directive of
-# next/go.work, so the version lives in the repository and not in the workflow.
-# Run from the repository root.
+# next-go-version.sh [<go.work or go.mod>]
+#
+# Verifies that the Go toolchain on PATH satisfies the `go` directive of the
+# given file (default next/go.work), so the version lives in the repository
+# and not in the workflow. For next/go.work it also checks that no next/
+# module requires a newer Go than the workspace; any other file (the legacy
+# backend/go.mod) is checked on its own. Run from the repository root.
 set -eu
 
-work=next/go.work
+work=${1:-next/go.work}
 want=$(awk '$1 == "go" { print $2; exit }' "$work")
 if [ -z "$want" ]; then
   echo "::error::no 'go' directive in $work" >&2
@@ -26,11 +30,12 @@ newer() {
 }
 
 have=$(go env GOVERSION | sed 's/^go//')
-echo "next/go.work wants go $want; toolchain is go $have"
+echo "$work wants go $want; toolchain is go $have"
 if newer "$want" "$have"; then
   echo "::error::go $have does not satisfy the go $want directive of $work" >&2
   exit 1
 fi
+[ "$work" = next/go.work ] || exit 0
 
 # No module may require a newer Go than the workspace: a stray `go 1.28` in
 # one plugin would only surface as a confusing build error later. Older

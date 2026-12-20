@@ -27,6 +27,7 @@ on:
       - 'next/**'
       - '.github/workflows/next-ci.yml'
       - '.github/next-ci/next-*.sh'
+      - '.github/actions/**'
   # .github/workflows/** too: a pull request that changes any workflow runs
   # every CI it might affect.
   pull_request:
@@ -34,6 +35,7 @@ on:
       - 'next/**'
       - '.github/workflows/**'
       - '.github/next-ci/next-*.sh'
+      - '.github/actions/**'
   workflow_dispatch:
   # next-release.yml runs this workflow as its gate on the tagged commit.
   workflow_call:
@@ -64,30 +66,43 @@ env:
   # workspace like the image and like a developer, not through the module cache.
 
 jobs:
-  # Layout (sized to fit the 24 vCPU Namespace concurrency budget: 6 x 4x16 =
-  # 24 vCPU in the first wave, then server and server-race take the slots freed
-  # by rust-release and plugin-ui):
+  # Layout (sized to the 24 vCPU Namespace concurrency budget: the first wave
+  # is 5 x 4 vCPU + web on a 2x4 = 22 vCPU, then server and server-race take
+  # the slots freed by rust-release and plugin-ui):
   #
   #   sdk-tools (includes windows/darwin server cross-build), plugins,
-  #   web, plugin-ui, rust-check (includes grok-cli release + TLS check)
+  #   web (2x4), plugin-ui, rust-check (includes grok-cli release + TLS check)
   #   rust-release (codex-cli only) -> server, server-race (includes gateway)
   #   next-ci-result (2x4): needs all of them; the one check to require.
+  #   prune-caches (2x4, integration pushes only, not a required check).
   #
-  # Go caches are split into two layers and saved on both develop and main
-  # pushes (main is the default branch, so PRs targeting main and release tag
-  # gates read main's caches):
+  # Security Scan runs alongside on the same budget: its `changes` job (2x4,
+  # seconds) decides which scans run, and a commit touching Go code under
+  # next/ adds next-security (4 vCPU). 22 + 4 (+ 2 briefly) exceeds 24, so
+  # such a commit queues one job for a few minutes until rust-release or
+  # plugin-ui frees a slot; a commit that touches no scanned path adds only
+  # the 2 vCPU of `changes`.
+  #
+  # Go caches (.github/actions/setup-next-go, save-next-go) are split into two
+  # layers and saved on both develop and main pushes (main is the default
+  # branch, so PRs targeting main and release tag gates read main's caches):
   #   1. Shared module cache (~/go/pkg/mod), keyed strictly by go.work.sum +
-  #      next/**/go.sum (~280 MiB, written only when sums change).
+  #      next/**/go.sum (~280 MiB, written only when sums change and only by
+  #      sdk-tools, after downloading every workspace module).
   #   2. Per-job build cache (~/.cache/go-build), pruned with
   #      next-trim-gocache.sh before saving so stale artifacts from earlier
-  #      commits never snowball into multi-gigabyte archives.
+  #      commits never snowball into multi-gigabyte archives; prune-caches
+  #      deletes all but the newest two entries per job and branch, so
+  #      develop's entries never push main's out of the 10 GB quota.
 
   # -------------------------------------------------------------- sdk / tools
   sdk-tools:
     name: sdk, tools and e2e
     runs-on: namespace-profile-linux-amd64
     services:
-      postgres:
+      # One PostgreSQL 16 service for every Go job (YAML anchor): data on a
+      # tmpfs, tuned by next-tune-pg.sh.
+      postgres: &pg16-tmpfs
         image: postgres:16
         env:
           POSTGRES_PASSWORD: sub2api
@@ -112,35 +127,10 @@ jobs:
           persist-credentials: false
       - name: Tune PostgreSQL for test throughput
         run: sh .github/next-ci/next-tune-pg.sh
-      - id: setup-go
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      - id: go
+        uses: ./.github/actions/setup-next-go
         with:
-          # Read from the repository, never pinned here.
-          go-version-file: next/go.work
-          check-latest: false
-          cache: false
-      - name: Verify the Go version matches next/go.work
-        run: sh .github/next-ci/next-go-version.sh
-      - name: Restore the Go module cache
-        id: gomod-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/pkg/mod
-          key: next-gomod-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}
-          restore-keys: |
-            next-gomod-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-
-      - name: Restore the Go build cache (sdk-tools)
-        id: gobuild-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/go-build
-          key: next-gobuild-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-sdk-tools-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            next-gobuild-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-sdk-tools-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}-
-            next-gobuild-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-sdk-tools-
-      - name: Mark Go build cache before compilation
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
-        run: sh .github/next-ci/next-trim-gocache.sh mark "$RUNNER_TEMP/gocache.mark"
+          gobuild-job: sdk-tools
       - name: sdk
         run: sh .github/next-ci/next-check-module.sh next/sdk
       - name: gateway/core runtime contract
@@ -198,43 +188,22 @@ jobs:
           done
       - name: go.sum / go.work.sum unchanged
         run: sh .github/next-ci/next-sums-clean.sh
-      - name: Save the Go module cache (integration pushes)
-        if: ${{ !cancelled() && steps.gomod-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/save-next-go
         with:
-          path: ~/go/pkg/mod
-          key: ${{ steps.gomod-cache.outputs.cache-primary-key }}
-      - name: Trim stale Go build cache entries
-        if: success() && steps.gobuild-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
-        run: sh .github/next-ci/next-trim-gocache.sh trim "$RUNNER_TEMP/gocache.mark"
-      - name: Save the Go build cache (sdk-tools)
-        if: success() && steps.gobuild-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/go-build
-          key: ${{ steps.gobuild-cache.outputs.cache-primary-key }}
+          gobuild-job: sdk-tools
+          gobuild-hit: ${{ steps.go.outputs.gobuild-hit }}
+          gobuild-key: ${{ steps.go.outputs.gobuild-key }}
+          mark-file: ${{ steps.go.outputs.mark-file }}
+          save-gomod: 'true'
+          gomod-hit: ${{ steps.go.outputs.gomod-hit }}
+          gomod-key: ${{ steps.go.outputs.gomod-key }}
 
   # ---------------------------------------------------------------- plugins
   plugins:
     name: plugins
     runs-on: namespace-profile-linux-amd64
     services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: sub2api
-          POSTGRES_USER: postgres
-          POSTGRES_DB: postgres
-          PGDATA: /var/lib/postgresql/data/pgdata
-        ports:
-          - 5432:5432
-        options: >-
-          --tmpfs /var/lib/postgresql/data:rw,size=4g
-          --shm-size=512m
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 1s
-          --health-timeout 3s
-          --health-retries 30
+      postgres: *pg16-tmpfs
     env:
       TEST_DATABASE_URL: postgres://postgres:sub2api@127.0.0.1:5432/postgres?sslmode=disable
     steps:
@@ -244,46 +213,20 @@ jobs:
           persist-credentials: false
       - name: Tune PostgreSQL for test throughput
         run: sh .github/next-ci/next-tune-pg.sh
-      - id: setup-go
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      - id: go
+        uses: ./.github/actions/setup-next-go
         with:
-          go-version-file: next/go.work
-          check-latest: false
-          cache: false
-      - name: Verify the Go version matches next/go.work
-        run: sh .github/next-ci/next-go-version.sh
-      - name: Restore the Go module cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/pkg/mod
-          key: next-gomod-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}
-          restore-keys: |
-            next-gomod-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-
-      - name: Restore the Go build cache (plugins)
-        id: gobuild-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/go-build
-          key: next-gobuild-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-plugins-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            next-gobuild-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-plugins-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}-
-            next-gobuild-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-plugins-
-      - name: Mark Go build cache before compilation
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
-        run: sh .github/next-ci/next-trim-gocache.sh mark "$RUNNER_TEMP/gocache.mark"
+          gobuild-job: plugins
       - name: Check every plugin module
         run: sh .github/next-ci/next-check-plugins.sh
       - name: go.sum / go.work.sum unchanged
         run: sh .github/next-ci/next-sums-clean.sh
-      - name: Trim stale Go build cache entries
-        if: success() && steps.gobuild-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
-        run: sh .github/next-ci/next-trim-gocache.sh trim "$RUNNER_TEMP/gocache.mark"
-      - name: Save the Go build cache (plugins)
-        if: success() && steps.gobuild-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/save-next-go
         with:
-          path: ~/.cache/go-build
-          key: ${{ steps.gobuild-cache.outputs.cache-primary-key }}
+          gobuild-job: plugins
+          gobuild-hit: ${{ steps.go.outputs.gobuild-hit }}
+          gobuild-key: ${{ steps.go.outputs.gobuild-key }}
+          mark-file: ${{ steps.go.outputs.mark-file }}
 
   # ------------------------------------------------------------ Rust bridges
   # Only sub2api-codex-cli is needed by server / server-race (codex_wire_test),
@@ -298,8 +241,10 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned by commit, the action cannot read the toolchain from its ref.
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -331,7 +276,9 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
@@ -364,23 +311,8 @@ jobs:
     needs: rust-release
     runs-on: namespace-profile-linux-amd64
     services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: sub2api
-          POSTGRES_USER: postgres
-          POSTGRES_DB: postgres
-          PGDATA: /var/lib/postgresql/data/pgdata
-        ports:
-          - 5432:5432
-        options: >-
-          --tmpfs /var/lib/postgresql/data:rw,size=4g
-          --shm-size=512m
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 1s
-          --health-timeout 3s
-          --health-retries 30
-      redis:
+      postgres: *pg16-tmpfs
+      redis: &redis7
         image: redis:7
         ports:
           - 6379:6379
@@ -399,39 +331,17 @@ jobs:
           persist-credentials: false
       - name: Tune PostgreSQL for test throughput
         run: sh .github/next-ci/next-tune-pg.sh
-      - id: setup-go
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      - id: go
+        uses: ./.github/actions/setup-next-go
         with:
-          go-version-file: next/go.work
-          check-latest: false
-          cache: false
-      - name: Verify the Go version matches next/go.work
-        run: sh .github/next-ci/next-go-version.sh
-      - name: Restore the Go module cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/pkg/mod
-          key: next-gomod-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}
-          restore-keys: |
-            next-gomod-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-
-      - name: Restore the Go build cache (server)
-        id: gobuild-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/go-build
-          key: next-gobuild-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-server-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            next-gobuild-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-server-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}-
-            next-gobuild-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-server-
-      - name: Mark Go build cache before compilation
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
-        run: sh .github/next-ci/next-trim-gocache.sh mark "$RUNNER_TEMP/gocache.mark"
+          gobuild-job: server
       - name: Rust bridge from rust-release
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: next-ci-rust-bridges
           path: ${{ runner.temp }}/rust-bridges
-      - name: Point the tests at sub2api-codex-cli
+      - &codex-cli-env
+        name: Point the tests at sub2api-codex-cli
         run: |
           set -eu
           dir=$RUNNER_TEMP/rust-bridges
@@ -441,35 +351,17 @@ jobs:
             echo "SUB2API_CODEX_CLI=$dir/sub2api-codex-cli"
           } >> "$GITHUB_ENV"
       - name: Database tests really run
-        working-directory: next/server
-        run: |
-          set -eu
-          out=$(go test -count=1 -v -run '^TestCoreMigrationsApplyAndAreIdempotent$' ./internal/store/ 2>&1) || {
-            printf '%s\n' "$out"
-            exit 1
-          }
-          printf '%s\n' "$out"
-          if grep -q -- '--- SKIP' <<<"$out"; then
-            echo "::error::the database tests skipped; the postgres service container did not reach the tests"
-            exit 1
-          fi
-          if ! grep -q -- '--- PASS' <<<"$out"; then
-            echo "::error::TestCoreMigrationsApplyAndAreIdempotent neither passed nor failed; check the test selector"
-            exit 1
-          fi
+        run: sh .github/next-ci/next-assert-db-tests.sh
       - name: server
         run: sh .github/next-ci/next-check-module.sh next/server
       - name: go.sum / go.work.sum unchanged
         run: sh .github/next-ci/next-sums-clean.sh
-      - name: Trim stale Go build cache entries
-        if: success() && steps.gobuild-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
-        run: sh .github/next-ci/next-trim-gocache.sh trim "$RUNNER_TEMP/gocache.mark"
-      - name: Save the Go build cache (server)
-        if: success() && steps.gobuild-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/save-next-go
         with:
-          path: ~/.cache/go-build
-          key: ${{ steps.gobuild-cache.outputs.cache-primary-key }}
+          gobuild-job: server
+          gobuild-hit: ${{ steps.go.outputs.gobuild-hit }}
+          gobuild-key: ${{ steps.go.outputs.gobuild-key }}
+          mark-file: ${{ steps.go.outputs.mark-file }}
 
   # next/gateway module gate plus -race over the update coordination packages,
   # with the same services and DSNs as the server job.
@@ -478,31 +370,8 @@ jobs:
     needs: rust-release
     runs-on: namespace-profile-linux-amd64
     services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_PASSWORD: sub2api
-          POSTGRES_USER: postgres
-          POSTGRES_DB: postgres
-          PGDATA: /var/lib/postgresql/data/pgdata
-        ports:
-          - 5432:5432
-        options: >-
-          --tmpfs /var/lib/postgresql/data:rw,size=4g
-          --shm-size=512m
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 1s
-          --health-timeout 3s
-          --health-retries 30
-      redis:
-        image: redis:7
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 1s
-          --health-timeout 3s
-          --health-retries 30
+      postgres: *pg16-tmpfs
+      redis: *redis7
     env:
       TEST_DATABASE_URL: postgres://postgres:sub2api@127.0.0.1:5432/postgres?sslmode=disable
       TEST_REDIS_URL: redis://127.0.0.1:6379/0
@@ -513,64 +382,18 @@ jobs:
           persist-credentials: false
       - name: Tune PostgreSQL for test throughput
         run: sh .github/next-ci/next-tune-pg.sh
-      - id: setup-go
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      - id: go
+        uses: ./.github/actions/setup-next-go
         with:
-          go-version-file: next/go.work
-          check-latest: false
-          cache: false
-      - name: Verify the Go version matches next/go.work
-        run: sh .github/next-ci/next-go-version.sh
-      - name: Restore the Go module cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/pkg/mod
-          key: next-gomod-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}
-          restore-keys: |
-            next-gomod-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-
-      - name: Restore the Go build cache (server-race)
-        id: gobuild-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/go-build
-          key: next-gobuild-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-server-race-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}-${{ github.sha }}
-          restore-keys: |
-            next-gobuild-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-server-race-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}-
-            next-gobuild-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-server-race-
-      - name: Mark Go build cache before compilation
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
-        run: sh .github/next-ci/next-trim-gocache.sh mark "$RUNNER_TEMP/gocache.mark"
+          gobuild-job: server-race
       - name: Rust bridge from rust-release
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: next-ci-rust-bridges
           path: ${{ runner.temp }}/rust-bridges
-      - name: Point the tests at sub2api-codex-cli
-        run: |
-          set -eu
-          dir=$RUNNER_TEMP/rust-bridges
-          chmod +x "$dir/sub2api-codex-cli"
-          {
-            echo "CODEX_CLI_BIN=$dir/sub2api-codex-cli"
-            echo "SUB2API_CODEX_CLI=$dir/sub2api-codex-cli"
-          } >> "$GITHUB_ENV"
+      - *codex-cli-env
       - name: Database tests really run
-        working-directory: next/server
-        run: |
-          set -eu
-          out=$(go test -count=1 -v -run '^TestCoreMigrationsApplyAndAreIdempotent$' ./internal/store/ 2>&1) || {
-            printf '%s\n' "$out"
-            exit 1
-          }
-          printf '%s\n' "$out"
-          if grep -q -- '--- SKIP' <<<"$out"; then
-            echo "::error::the database tests skipped; the postgres service container did not reach the tests"
-            exit 1
-          fi
-          if ! grep -q -- '--- PASS' <<<"$out"; then
-            echo "::error::TestCoreMigrationsApplyAndAreIdempotent neither passed nor failed; check the test selector"
-            exit 1
-          fi
+        run: sh .github/next-ci/next-assert-db-tests.sh
       - name: update gateway (with PostgreSQL and Redis)
         run: sh .github/next-ci/next-check-module.sh next/gateway
       - name: update coordination race checks
@@ -578,21 +401,20 @@ jobs:
         run: go test -race -count=1 -timeout=10m ./gateway/... ./runtime-contract/... ./server/internal/app/... ./server/internal/background/...
       - name: go.sum / go.work.sum unchanged
         run: sh .github/next-ci/next-sums-clean.sh
-      - name: Trim stale Go build cache entries
-        if: success() && steps.gobuild-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
-        run: sh .github/next-ci/next-trim-gocache.sh trim "$RUNNER_TEMP/gocache.mark"
-      - name: Save the Go build cache (server-race)
-        if: success() && steps.gobuild-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/save-next-go
         with:
-          path: ~/.cache/go-build
-          key: ${{ steps.gobuild-cache.outputs.cache-primary-key }}
+          gobuild-job: server-race
+          gobuild-hit: ${{ steps.go.outputs.gobuild-hit }}
+          gobuild-key: ${{ steps.go.outputs.gobuild-key }}
+          mark-file: ${{ steps.go.outputs.mark-file }}
 
   # -------------------------------------------------------------------- web
   # The console: types and unit tests.
   web:
     name: web console
-    runs-on: namespace-profile-linux-amd64
+    # npm ci + typecheck + unit tests take ~200 s on a 2x4, well inside the
+    # rust-release -> server critical path, so they need no 4 vCPU slot.
+    runs-on: nscloud-ubuntu-24.04-amd64-2x4
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -670,3 +492,44 @@ jobs:
             exit 1
           fi
           echo "all next CI jobs succeeded"
+
+  # ------------------------------------------------------------ cache pruning
+  # Each integration commit saves one next-gobuild-* entry per Go job (keyed
+  # by its sha). Keeps the newest two per job on this branch and deletes the
+  # rest, so the 10 GB repository quota never evicts main's caches. The only
+  # job with actions: write: it checks nothing out and runs no repository
+  # code. Not in next-ci-result's needs: it is skipped on pull requests.
+  prune-caches:
+    name: prune old Go build caches
+    needs: [sdk-tools, plugins, server, server-race]
+    if: ${{ !cancelled() && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') }}
+    runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Delete all but the newest two build caches per job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+        run: |
+          set -u
+          caches=$(gh api --paginate "repos/$REPO/actions/caches?ref=$REF&key=next-gobuild-&per_page=100" \
+            --jq '.actions_caches[] | [.id, .key, .created_at] | @tsv') || {
+            echo "::warning::cannot list the caches of $REF; nothing pruned"
+            exit 0
+          }
+          for job in sdk-tools plugins server server-race; do
+            # Keys are next-gobuild-<os>-<go>-<job>-<sums hash>-<sha>; the
+            # hash and sha contain no '-', so the job is matched exactly.
+            stale=$(awk -F '\t' -v job="$job" '{
+                      n = split($2, p, "-")
+                      k = p[5]; for (i = 6; i <= n - 2; i++) k = k "-" p[i]
+                      if (k == job) print $3 "\t" $1
+                    }' <<<"$caches" | sort -r | tail -n +3 | cut -f 2)
+            for id in $stale; do
+              echo "deleting $job cache $id"
+              gh api -X DELETE "repos/$REPO/actions/caches/$id" >/dev/null || true
+            done
+          done
