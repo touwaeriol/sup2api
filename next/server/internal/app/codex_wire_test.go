@@ -660,15 +660,6 @@ func compileSignedCodexPluginBundle() (pkgName string, pkgZip []byte, trustKey s
 	return pkgName, zipBuf.Bytes(), keyID + "=" + pubB64, nil
 }
 
-func locateOrBuildCodexCLI(t *testing.T, cargoDir string) string {
-	t.Helper()
-	p, err := resolveOrBuildCodexCLI(cargoDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return p
-}
-
 func resolveOrBuildCodexCLI(cargoDir string) (string, error) {
 	if env := strings.TrimSpace(os.Getenv("SUB2API_CODEX_CLI")); env != "" {
 		return env, nil
