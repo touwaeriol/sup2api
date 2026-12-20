@@ -38,8 +38,9 @@ gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
 prev=$(sed -En "s/^${line}-v(${semver})\$/\\1/p" "$tmp/tags" | sort -V | tail -n1)
 if [ -n "$prev" ]; then
   newest=$(printf '%s\n%s\n' "$prev" "$version" | sort -V | tail -n1)
-  [ "$version" != "$prev" ] && [ "$newest" = "$version" ] ||
+  if [ "$version" = "$prev" ] || [ "$newest" != "$version" ]; then
     fail "$tag must be greater than the published $line-v$prev"
+  fi
 fi
 prev_tag=${prev:+$line-v$prev}
 
