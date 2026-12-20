@@ -18,6 +18,7 @@ on:
       - 'Dockerfile.goreleaser'
       - 'Makefile'
       - '.github/release-tools/**'
+      - '.github/next-ci/next-go-version.sh'
       - '.github/workflows/backend-ci.yml'
   # .github/workflows/** too: a pull request that changes any workflow runs
   # every CI it might affect.
@@ -31,6 +32,7 @@ on:
       - 'Dockerfile.goreleaser'
       - 'Makefile'
       - '.github/release-tools/**'
+      - '.github/next-ci/next-go-version.sh'
       - '.github/workflows/**'
   workflow_dispatch:
 
@@ -52,7 +54,9 @@ jobs:
   shell:
     runs-on: namespace-profile-macos-arm64
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - name: Check deployment scripts
         run: |
           /bin/bash -n deploy/apple-container.sh
@@ -65,21 +69,22 @@ jobs:
   test:
     runs-on: namespace-profile-linux-amd64
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - name: Check Docker Compose simple mode environment
         run: /bin/sh deploy/tests/docker-compose-simple-mode-env-test.sh
       - id: setup-go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: backend/go.mod
           check-latest: false
           cache: false
-      - name: Verify Go version
-        run: |
-          grep -q 'go1.27.5' <<<"$(go version)"
+      - name: Verify the Go version matches backend/go.mod
+        run: sh .github/next-ci/next-go-version.sh backend/go.mod
       - name: Restore the Go cache (test)
         id: go-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/go-build
@@ -96,7 +101,7 @@ jobs:
         run: make test-integration
       - name: Save the Go cache (develop pushes only)
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/develop'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/go-build
@@ -113,9 +118,11 @@ jobs:
     name: frontend and release helpers
     runs-on: nscloud-ubuntu-24.04-amd64-2x4
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       # ------------------------------------------------- release helpers
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
       - name: Release helpers
@@ -125,11 +132,11 @@ jobs:
           bash -n .github/release-tools/release-images.sh
       # ------------------------------------------------------- frontend
       - name: Setup pnpm
-        uses: pnpm/action-setup@v6
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 9
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: '20'
           cache: 'pnpm'
@@ -143,19 +150,20 @@ jobs:
   golangci-lint:
     runs-on: namespace-profile-linux-amd64
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - id: setup-go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: backend/go.mod
           check-latest: false
           cache: false
-      - name: Verify Go version
-        run: |
-          grep -q 'go1.27.5' <<<"$(go version)"
+      - name: Verify the Go version matches backend/go.mod
+        run: sh .github/next-ci/next-go-version.sh backend/go.mod
       - name: Restore the Go cache (golangci-lint)
         id: go-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/go-build
@@ -183,14 +191,14 @@ jobs:
           fi
           echo "MemTotal ${total_kib} KiB; GOMEMLIMIT=${limit_mib}MiB"
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
           version: v2.15
           args: --timeout=30m ${{ steps.mem.outputs.args }}
           working-directory: backend
       - name: Save the Go cache (develop pushes only)
         if: success() && github.event_name == 'push' && github.ref == 'refs/heads/develop'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/go-build
