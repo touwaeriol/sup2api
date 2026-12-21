@@ -119,11 +119,13 @@ buildx_helper() {
   echo "==> building $target ($plat)" >&2
   set -- --platform "$plat" --target "$target" \
     --output "type=local,dest=$bins_dir/$(printf '%s' "$plat" | tr / _)"
+  # The GitHub Actions cache only speeds builds up: ignore-error=true keeps a
+  # failing cache backend from failing the release.
   if [ "${BUILDX_GHA_CACHE:-0}" = "1" ]; then
     scope="plugin-helper-${target}-$(printf '%s' "$plat" | tr / -)"
     set -- "$@" \
       --cache-from "type=gha,scope=$scope" \
-      --cache-to "type=gha,mode=max,scope=$scope"
+      --cache-to "type=gha,mode=max,ignore-error=true,scope=$scope"
   fi
   docker buildx build "$@" -f next/Dockerfile next >&2
   printf '%s\n' "$bins_dir"

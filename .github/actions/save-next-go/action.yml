@@ -1,0 +1,64 @@
+name: Save the next/ Go caches
+description: >-
+  On integration pushes (develop, main) saves what setup-next-go restored and
+  missed: the shared module cache (only from the one job that passes
+  save-gomod, after downloading every workspace module, so the immutable key
+  never holds a partial cache) and the job's build cache, trimmed first to
+  the entries this run used. Use as a final step: it only saves after every
+  earlier step succeeded.
+inputs:
+  gobuild-job:
+    description: The gobuild-job given to setup-next-go; empty saves no build cache
+    default: ''
+  gobuild-hit:
+    description: setup-next-go's gobuild-hit
+    default: 'true'
+  gobuild-key:
+    description: setup-next-go's gobuild-key
+    default: ''
+  mark-file:
+    description: setup-next-go's mark-file
+    default: ''
+  save-gomod:
+    description: Whether this job writes the module cache (exactly one job does)
+    default: 'false'
+  gomod-hit:
+    description: setup-next-go's gomod-hit
+    default: 'true'
+  gomod-key:
+    description: setup-next-go's gomod-key
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Download every workspace module
+      id: gomod
+      if: success() && inputs.save-gomod == 'true' && inputs.gomod-hit != 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
+      shell: bash
+      # Downloading records extra hashes in next/go.work.sum: this runs after
+      # the job's go.sum checks, on a runner that is thrown away.
+      run: |
+        set -eu
+        cd next
+        for d in $(go list -f '{{.Dir}}' -m); do
+          (cd "$d" && go mod download)
+        done
+    - name: Save the Go module cache
+      if: success() && steps.gomod.outcome == 'success'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/go/pkg/mod
+        key: ${{ inputs.gomod-key }}
+    - name: Trim stale Go build cache entries
+      id: trim
+      if: success() && inputs.gobuild-job != '' && inputs.gobuild-hit != 'true' && inputs.mark-file != '' && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
+      shell: bash
+      env:
+        MARK_FILE: ${{ inputs.mark-file }}
+      run: sh .github/next-ci/next-trim-gocache.sh trim "$MARK_FILE"
+    - name: Save the Go build cache (${{ inputs.gobuild-job }})
+      if: success() && steps.trim.outcome == 'success'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/go-build
+        key: ${{ inputs.gobuild-key }}

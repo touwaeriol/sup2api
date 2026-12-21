@@ -85,7 +85,7 @@ jobs:
           all='[{"platform":"linux/amd64","key":"linux-amd64","runner":"namespace-profile-linux-amd64"}]'
           append=false
           if [ "$EVENT" = workflow_dispatch ]; then
-            if ! printf '%s' "$INPUT_TAG" | grep -Eq '^plugin-[a-z0-9_]+-v[0-9A-Za-z.+-]+$'; then
+            if ! grep -Eq '^plugin-[a-z0-9_]+-v[0-9A-Za-z.+-]+$' <<<"$INPUT_TAG"; then
               echo "::error::tag $INPUT_TAG is not plugin-<key>-v<version>"; exit 1
             fi
             gh release view "$INPUT_TAG" --json tagName >/dev/null || {
@@ -159,10 +159,10 @@ jobs:
           ver=${rest##*-v}
           assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
           new="$key-$ver-$(printf '%s' "$APPEND_PLATFORM" | tr / -).s2plugin"
-          if printf '%s\n' "$assets" | grep -qxF "$new"; then
+          if grep -qxF "$new" <<<"$assets"; then
             echo "::error::release $TAG already has $new"; exit 1
           fi
-          if ! printf '%s\n' "$assets" | grep -qxF "$key-$ver-shared.tar"; then
+          if ! grep -qxF "$key-$ver-shared.tar" <<<"$assets"; then
             echo "::error::release $TAG has no $key-$ver-shared.tar (published before packages were per platform): it cannot gain a platform"; exit 1
           fi
           mkdir -p out
@@ -170,24 +170,8 @@ jobs:
       - name: Tune PostgreSQL for test throughput
         if: needs.resolve.outputs.append != 'true'
         run: sh .github/next-ci/next-tune-pg.sh
-      - id: setup-go
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
-        if: needs.resolve.outputs.append != 'true'
-        with:
-          go-version-file: next/go.work
-          check-latest: false
-          cache: false
-      - name: Verify the Go version matches next/go.work
-        if: needs.resolve.outputs.append != 'true'
-        run: sh .github/next-ci/next-go-version.sh
-      - name: Restore the Go module cache
-        if: needs.resolve.outputs.append != 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/pkg/mod
-          key: next-gomod-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}
-          restore-keys: |
-            next-gomod-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-
+      - if: needs.resolve.outputs.append != 'true'
+        uses: ./.github/actions/setup-next-go
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         if: needs.resolve.outputs.append != 'true'
         with:
@@ -270,21 +254,14 @@ jobs:
             *) have="linux/$(uname -m)" ;;
           esac
           [ "$have" = "$PLATFORM" ] || { echo "::error::runner is $have, building $PLATFORM"; exit 1; }
-      - id: setup-go
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      # The Go setup action comes from this workflow's commit: an append
+      # checks out an older release tag, which may predate the action.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          go-version-file: next/go.work
-          check-latest: false
-          cache: false
-      - name: Verify the Go version matches next/go.work
-        run: sh .github/next-ci/next-go-version.sh
-      - name: Restore the Go module cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/pkg/mod
-          key: next-gomod-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}
-          restore-keys: |
-            next-gomod-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-
+          sparse-checkout: .github/actions
+          path: .ci
+          persist-credentials: false
+      - uses: ./.ci/.github/actions/setup-next-go
       - id: helper
         name: Check whether any released plugin bundles exec helpers
         run: |
@@ -304,6 +281,11 @@ jobs:
           echo "needed=$needed" >> "$GITHUB_OUTPUT"
       # The runner is the platform built: buildx builds the helper natively,
       # no QEMU, and reuses BuildKit's GitHub Actions cache across releases.
+      # BuildKit's type=gha cache needs ACTIONS_RUNTIME_TOKEN and
+      # ACTIONS_CACHE_URL, which only actions see: this exports them to run
+      # steps.
+      - uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5 # v4.1.0
+        if: steps.helper.outputs.needed == 'true'
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         if: steps.helper.outputs.needed == 'true'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -360,19 +342,14 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.append == 'true' && inputs.tag || github.sha }}
           persist-credentials: false
-      - id: setup-go
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      # The Go setup action comes from this workflow's commit: an append
+      # checks out an older release tag, which may predate the action.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          go-version-file: next/go.work
-          check-latest: false
-          cache: false
-      - name: Restore the Go module cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/go/pkg/mod
-          key: next-gomod-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}
-          restore-keys: |
-            next-gomod-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-
+          sparse-checkout: .github/actions
+          path: .ci
+          persist-credentials: false
+      - uses: ./.ci/.github/actions/setup-next-go
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: packages-*
@@ -409,6 +386,7 @@ jobs:
     needs: [resolve, shared, verify]
     if: needs.resolve.outputs.tags != '[]'
     runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    environment: release
     permissions:
       contents: write
     env:
@@ -428,15 +406,21 @@ jobs:
         with:
           name: shared-packages
           path: out
+      # Rerunnable: an asset a release already has is never uploaded again
+      # (nor overwritten), so a rerun after a partial failure only adds what
+      # is missing and publishes a draft left behind.
       - name: Publish every tag
         run: |
           set -u
           failed=''
-          for TAG in $(printf '%s' "$TAGS" | jq -r '.[]'); do
+          # has <release json> <asset name>: the release has that asset.
+          has() { jq -e --arg n "$2" 'any(.assets[]; .name == $n)' <<<"$1" >/dev/null; }
+          for TAG in $(jq -r '.[]' <<<"$TAGS"); do
             rest=${TAG#plugin-}
             key=${rest%-v*}
             ver=${rest##*-v}
             echo "::group::publish $TAG"
+            info=$(gh release view "$TAG" --json assets,isDraft 2>/dev/null || true)
             if [ "$APPEND" = true ]; then
               set -- out/"$key-$ver"-linux-*.s2plugin
               if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
@@ -445,15 +429,39 @@ jobs:
                 echo "::endgroup::"
                 continue
               fi
-              plat=$(basename "$1" .s2plugin)
+              name=$(basename "$1")
+              plat=${name%.s2plugin}
               plat=${plat#"$key-$ver-"}
-              if gh release upload "$TAG" "$1"; then
-                {
-                  echo "### $TAG: appended $(basename "$1")"
-                  echo "Register: sub2api-plugin registry add-artifact --registry . --plugin $key --tag $TAG --platform $(printf '%s' "$plat" | tr - /)"
-                } >> "$GITHUB_STEP_SUMMARY"
-              else
+              if [ -n "$info" ] && [ "$(jq -r .isDraft <<<"$info")" = false ] && has "$info" "$name"; then
+                echo "$TAG already has $name (rerun): nothing to upload"
+              elif ! gh release upload "$TAG" "$1"; then
                 failed="$failed $TAG"
+                echo "::endgroup::"
+                continue
+              fi
+              {
+                echo "### $TAG: appended $name"
+                echo "Register: sub2api-plugin registry add-artifact --registry . --plugin $key --tag $TAG --platform $(tr - / <<<"$plat")"
+              } >> "$GITHUB_STEP_SUMMARY"
+            elif [ -n "$info" ]; then
+              # An earlier attempt created the release: complete it.
+              missing=''
+              for f in out/"$key-$ver"-linux-*.s2plugin "out/$key-$ver-shared.tar"; do
+                has "$info" "$(basename "$f")" || missing="$missing $f"
+              done
+              ok=true
+              for f in $missing; do
+                gh release upload "$TAG" "$f" || { ok=false; break; }
+              done
+              if [ "$ok" = true ] && [ "$(jq -r .isDraft <<<"$info")" = true ]; then
+                gh release edit "$TAG" --draft=false || ok=false
+              fi
+              if [ "$ok" != true ]; then
+                failed="$failed $TAG"
+              elif [ -z "$missing" ]; then
+                echo "$TAG is already published with every asset (rerun): skipped"
+              else
+                echo "$TAG completed:$missing"
               fi
             else
               notes="插件 $key $ver 的各平台包（未签名；从插件商店安装时按索引里的 sha256 校验），$key-$ver-shared.tar 是各平台包共用的部分（以后追加平台用）。登记：sub2api-plugin registry add-version --registry . --plugin $key --tag $TAG"

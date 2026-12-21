@@ -2,10 +2,20 @@
 # next-trim-gocache.sh <mark|trim> <mark-file>
 #
 # Bounds Go's build cache (GOCACHE) to the entries actually touched during the
-# current CI job. Go updates the mtime of every cache entry it reads or writes,
-# so entries older than a marker created right before building are stale
-# leftovers from earlier commits restored via actions/cache restore-keys.
-# Deleting them before actions/cache/save prevents multi-gigabyte snowballing.
+# current CI job, so stale leftovers from earlier commits restored via
+# actions/cache restore-keys never snowball into multi-gigabyte archives.
+#
+# Go refreshes an entry's mtime when it uses the entry, but only when that
+# mtime is more than an hour old (cmd/go/internal/cache mtimeInterval = 1h).
+# A cache saved less than an hour ago and restored now keeps its saved mtimes
+# on every hit, so `find ! -newer <mark>` would delete entries this build just
+# used. `mark` therefore first moves every entry's mtime two hours back, which
+# makes Go refresh each entry it uses past the marker. It must not go further
+# back: Go's own Cache.Trim deletes entries unused for 5 days (trimLimit), so
+# an epoch mtime would empty the cache on the first build.
+#
+#   mark  backdate the restored entries, then create <mark-file>
+#   trim  delete the entries not used since <mark-file> (run before saving)
 set -eu
 
 cmd=${1:-}
@@ -15,8 +25,18 @@ if [ -z "$cmd" ] || [ -z "$mark" ]; then
   exit 2
 fi
 
+# stamp <epoch seconds>: the time as touch -t wants it (GNU or BSD date).
+stamp() {
+  date -u -d "@$1" +%Y%m%d%H%M.%S 2>/dev/null || date -u -r "$1" +%Y%m%d%H%M.%S
+}
+
 case "$cmd" in
   mark)
+    dir=$(go env GOCACHE 2>/dev/null || true)
+    if [ -n "$dir" ] && [ -d "$dir" ]; then
+      ts=$(stamp $(($(date +%s) - 7200)))
+      TZ=UTC0 find "$dir" -type f ! -name 'trim.txt' ! -name 'README' -exec touch -m -t "$ts" {} +
+    fi
     mkdir -p "$(dirname "$mark")"
     : > "$mark"
     # Ensure subsequent Go cache hits/writes get a strictly newer mtime even on

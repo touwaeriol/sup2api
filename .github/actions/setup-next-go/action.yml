@@ -1,0 +1,78 @@
+name: Set up Go for next/
+description: >-
+  Installs the Go of next/go.work, checks it (next-go-version.sh) and restores
+  the two Go cache layers of the next/ workspace: the shared module cache
+  (~/go/pkg/mod, key next-gomod-*) and, when gobuild-job is set, that job's
+  build cache (~/.cache/go-build, key next-gobuild-*), marking it on
+  integration pushes so save-next-go can trim it before saving.
+inputs:
+  go-version-file:
+    description: The go.work or go.mod whose go directive selects the toolchain
+    default: next/go.work
+  gomod-key-prefix:
+    description: Key prefix of the module cache
+    default: next-gomod
+  gobuild-job:
+    description: Job name of the build cache layer; empty restores no build cache
+    default: ''
+outputs:
+  go-version:
+    description: The installed Go version
+    value: ${{ steps.setup-go.outputs.go-version }}
+  gomod-hit:
+    description: Whether the module cache key matched exactly
+    value: ${{ steps.gomod.outputs.cache-hit }}
+  gomod-key:
+    description: The module cache key
+    value: ${{ steps.gomod.outputs.cache-primary-key }}
+  gobuild-hit:
+    description: Whether the build cache key matched exactly
+    value: ${{ steps.gobuild.outputs.cache-hit }}
+  gobuild-key:
+    description: The build cache key
+    value: ${{ steps.gobuild.outputs.cache-primary-key }}
+  mark-file:
+    description: The build cache marker for next-trim-gocache.sh
+    value: ${{ steps.mark.outputs.file }}
+runs:
+  using: composite
+  steps:
+    - id: setup-go
+      uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      with:
+        # Read from the repository, never pinned in a workflow.
+        go-version-file: ${{ inputs.go-version-file }}
+        check-latest: false
+        cache: false
+    - name: Verify the Go version
+      shell: bash
+      env:
+        GO_VERSION_FILE: ${{ inputs.go-version-file }}
+      run: sh .github/next-ci/next-go-version.sh "$GO_VERSION_FILE"
+    - name: Restore the Go module cache
+      id: gomod
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/go/pkg/mod
+        key: ${{ inputs.gomod-key-prefix }}-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}
+        restore-keys: |
+          ${{ inputs.gomod-key-prefix }}-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-
+    - name: Restore the Go build cache (${{ inputs.gobuild-job }})
+      id: gobuild
+      if: inputs.gobuild-job != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/go-build
+        key: next-gobuild-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ inputs.gobuild-job }}-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}-${{ github.sha }}
+        restore-keys: |
+          next-gobuild-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ inputs.gobuild-job }}-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}-
+          next-gobuild-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ inputs.gobuild-job }}-
+    - name: Mark the Go build cache before compilation
+      id: mark
+      if: inputs.gobuild-job != '' && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main')
+      shell: bash
+      env:
+        MARK_FILE: ${{ runner.temp }}/gocache-${{ inputs.gobuild-job }}.mark
+      run: |
+        sh .github/next-ci/next-trim-gocache.sh mark "$MARK_FILE"
+        echo "file=$MARK_FILE" >> "$GITHUB_OUTPUT"

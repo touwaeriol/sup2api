@@ -18,6 +18,9 @@ on:
       - '.github/audit-exceptions.yml'
       - 'tools/check_pnpm_audit_exceptions.py'
       - '.github/next-ci/next-go-version.sh'
+      - '.github/next-ci/next-parallel.sh'
+      - '.github/next-ci/next-check-govulncheck.sh'
+      - '.github/actions/setup-next-go/**'
       - '.github/workflows/security-scan.yml'
   pull_request:
     paths:
@@ -31,6 +34,9 @@ on:
       - '.github/audit-exceptions.yml'
       - 'tools/check_pnpm_audit_exceptions.py'
       - '.github/next-ci/next-go-version.sh'
+      - '.github/next-ci/next-parallel.sh'
+      - '.github/next-ci/next-check-govulncheck.sh'
+      - '.github/actions/setup-next-go/**'
       - '.github/workflows/**'
   # Weekly full scan, so newly disclosed CVEs in unchanged code (including the
   # frozen legacy backend/ and frontend/) are caught too.
@@ -45,16 +51,26 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # Pinned so a release of the tool changes the scan only through a commit
+  # (and is part of the binary cache key).
+  GOVULNCHECK_VERSION: v1.11.0
+
 jobs:
-  # Legacy backend/ is frozen (AGENTS.md); on push/PR we check changed files
-  # via the GitHub API first so next/-only commits exit in <1s without
-  # checkout or holding a runner slot during next CI. Weekly schedule and
-  # workflow_dispatch always run the full scan.
-  backend-security:
-    runs-on: namespace-profile-linux-amd64
-    timeout-minutes: 15
+  # Which scans this commit needs, from one GitHub API call and without a
+  # checkout, so a scan that has nothing to do holds no runner at all. The
+  # weekly schedule, workflow_dispatch, a branch's first push and any answer
+  # that cannot be trusted (API error, a compare listing truncated at 300
+  # files) run everything.
+  changes:
+    runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    timeout-minutes: 5
+    outputs:
+      backend: ${{ steps.filter.outputs.backend }}
+      next: ${{ steps.filter.outputs.next }}
+      frontend: ${{ steps.filter.outputs.frontend }}
     steps:
-      - name: Check whether legacy backend paths changed
+      - name: Match the changed paths
         id: filter
         env:
           GH_TOKEN: ${{ github.token }}
@@ -64,223 +80,141 @@ jobs:
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
         run: |
-          run=true
-          if [ "$EVENT" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
-            files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files" --jq '.[].filename' || true)
-            if [ -n "$files" ] && ! printf '%s\n' "$files" | grep -Eq '^(backend/|next/protocol-codec/|\.github/workflows/)'; then
-              run=false
+          files='' self=''
+          if [ "$EVENT" = pull_request ] && [ -n "$PR_NUMBER" ]; then
+            files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files" --jq '.[].filename') || files=''
+            self='\.github/workflows/'
+          elif [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            # The count, then the names; the compare API lists at most 300.
+            out=$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" --jq '(.files | length), .files[].filename') || out=''
+            if [ -n "$out" ] && [ "$(head -n 1 <<<"$out")" -lt 300 ]; then
+              files=$(tail -n +2 <<<"$out")
             fi
-          elif [ "$EVENT" = "push" ] && [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
-            files=$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" --jq '.files[].filename' || true)
-            if [ -n "$files" ] && ! printf '%s\n' "$files" | grep -Eq '^(backend/|next/protocol-codec/|\.github/workflows/security-scan\.yml$)'; then
-              run=false
-            fi
+            self='\.github/workflows/security-scan\.yml$'
           fi
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-          echo "backend-security needed: $run"
-      - if: steps.filter.outputs.run == 'true'
-        uses: actions/checkout@v6
+          # match <name> <path regex>: whether the scan runs.
+          match() {
+            run=true
+            if [ -n "$files" ] && ! grep -Eq "^($2|$self)" <<<"$files"; then
+              run=false
+            fi
+            echo "$1=$run" >> "$GITHUB_OUTPUT"
+            echo "$1: $run"
+          }
+          match backend 'backend/|next/protocol-codec/|\.github/next-ci/next-go-version\.sh$'
+          match next 'next/.*\.go$|next/(.*/)?go\.(mod|sum)$|next/go\.work(\.sum)?$|\.github/next-ci/(next-go-version|next-parallel|next-check-govulncheck)\.sh$|\.github/actions/setup-next-go/'
+          match frontend 'frontend/|\.github/audit-exceptions\.yml$|tools/check_pnpm_audit_exceptions\.py$'
+
+  # The frozen legacy backend/ (AGENTS.md).
+  backend-security:
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: namespace-profile-linux-amd64
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - name: Set up Go
-        if: steps.filter.outputs.run == 'true'
         id: setup-go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: backend/go.mod
           check-latest: false
           cache: false
-      - name: Verify Go version
-        if: steps.filter.outputs.run == 'true'
-        run: |
-          grep -q 'go1.27.5' <<<"$(go version)"
+      - name: Verify the Go version matches backend/go.mod
+        run: sh .github/next-ci/next-go-version.sh backend/go.mod
       - name: Restore the Go module cache
-        if: steps.filter.outputs.run == 'true'
         id: go-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/pkg/mod
           key: security-go-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-backend-${{ hashFiles('backend/go.sum') }}
           restore-keys: |
             security-go-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-backend-
+      # next-security saves this binary; both jobs restore it.
+      - name: Restore cached govulncheck binary
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/bin/govulncheck
+          key: security-govulncheck-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ env.GOVULNCHECK_VERSION }}
       - name: Run govulncheck
-        if: steps.filter.outputs.run == 'true'
         working-directory: backend
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          if [ ! -x "$HOME/go/bin/govulncheck" ]; then
+            go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          fi
           govulncheck ./...
       - name: Save the Go module cache (integration pushes)
-        if: ${{ steps.filter.outputs.run == 'true' && success() && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && steps.go-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v6
+        if: ${{ success() && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && steps.go-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/pkg/mod
           key: ${{ steps.go-cache.outputs.cache-primary-key }}
 
-  # govulncheck over every module of the next/ workspace (next/go.work) in a
-  # 4-worker parallel pool so all 4 vCPUs stay busy while keeping per-module
-  # ::group:: logs clean.
+  # govulncheck over every module of the next/ workspace in a 4-worker pool
+  # (next-check-govulncheck.sh). It reads next CI's module cache and never
+  # writes it: next CI's sdk-tools job is its only writer.
   next-security:
+    needs: changes
+    if: needs.changes.outputs.next == 'true'
     runs-on: namespace-profile-linux-amd64
     timeout-minutes: 20
     env:
       GOFLAGS: -buildvcs=false
     steps:
-      - uses: actions/checkout@v6
-      - name: Set up Go
-        id: setup-go
-        uses: actions/setup-go@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          go-version-file: next/go.work
-          check-latest: false
-          cache: false
-      - name: Verify Go version
-        run: |
-          grep -q 'go1.27.5' <<<"$(go version)"
-          sh .github/next-ci/next-go-version.sh
-      - name: Restore the Go module cache
-        id: go-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/go/pkg/mod
-          key: next-gomod-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('next/go.work.sum', 'next/**/go.sum') }}
-          restore-keys: |
-            next-gomod-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-
-            security-go-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}-next-
+          persist-credentials: false
+      - id: go
+        uses: ./.github/actions/setup-next-go
       - name: Restore cached govulncheck binary
         id: tool-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/bin/govulncheck
-          key: security-govulncheck-${{ runner.os }}-${{ steps.setup-go.outputs.go-version }}
+          key: security-govulncheck-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ env.GOVULNCHECK_VERSION }}
       - name: Install govulncheck
-        run: |
-          if [ ! -x "$HOME/go/bin/govulncheck" ]; then
-            go install golang.org/x/vuln/cmd/govulncheck@latest
-          fi
-          govulncheck -version || true
+        if: steps.tool-cache.outputs.cache-hit != 'true'
+        run: go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
       - name: Save govulncheck binary
-        if: ${{ !cancelled() && steps.tool-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') }}
-        uses: actions/cache/save@v6
+        if: ${{ success() && steps.tool-cache.outputs.cache-hit != 'true' && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/bin/govulncheck
           key: ${{ steps.tool-cache.outputs.cache-primary-key }}
       - name: Run govulncheck on every next/ module
-        working-directory: next
-        run: |
-          set -u
-          modules=$(awk '/^use \(/ { inuse = 1; next } inuse && /^\)/ { inuse = 0 } inuse && NF { print $1 } /^use [^(]/ { print $2 }' go.work)
-          if [ -z "$modules" ]; then
-            echo "::error::no modules found in next/go.work"
-            exit 1
-          fi
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT INT TERM
-          total=0
-          for mod in $modules; do
-            total=$((total + 1))
-            printf '%s\n' "$mod" >> "$tmp/list"
-          done
-          worker() {
-            i=1
-            while [ "$i" -le "$total" ]; do
-              if mkdir "$tmp/claim.$i" 2>/dev/null; then
-                mod=$(sed -n "${i}p" "$tmp/list")
-                if (cd "$mod" && govulncheck ./...) >"$tmp/$i.log" 2>&1; then
-                  echo 0 >"$tmp/$i.rc"
-                else
-                  echo 1 >"$tmp/$i.rc"
-                fi
-              fi
-              i=$((i + 1))
-            done
-          }
-          for _ in 1 2 3 4; do
-            worker &
-          done
-          wait
-          failed=''
-          i=1
-          while [ "$i" -le "$total" ]; do
-            mod=$(sed -n "${i}p" "$tmp/list")
-            label="next/${mod#./}"
-            echo "::group::$label"
-            [ -f "$tmp/$i.log" ] && cat "$tmp/$i.log"
-            rc=1
-            [ -f "$tmp/$i.rc" ] && rc=$(cat "$tmp/$i.rc")
-            if [ "$rc" = "0" ]; then
-              echo "$label: ok"
-            else
-              failed="$failed $label"
-            fi
-            echo "::endgroup::"
-            i=$((i + 1))
-          done
-          echo "scanned $total module(s)"
-          if [ -n "$failed" ]; then
-            echo "::error::govulncheck reports vulnerabilities (or failed) in:$failed"
-            exit 1
-          fi
-      - name: Save the Go module cache (integration pushes)
-        if: ${{ !cancelled() && github.event_name == 'push' && (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main') && steps.go-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v6
-        with:
-          path: ~/go/pkg/mod
-          key: ${{ steps.go-cache.outputs.cache-primary-key }}
+        run: sh .github/next-ci/next-check-govulncheck.sh
 
   frontend-security:
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
     runs-on: nscloud-ubuntu-24.04-amd64-2x4
     steps:
-      - name: Check whether legacy frontend paths changed
-        id: filter
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          BEFORE: ${{ github.event.before }}
-          AFTER: ${{ github.sha }}
-        run: |
-          run=true
-          if [ "$EVENT" = "pull_request" ] && [ -n "$PR_NUMBER" ]; then
-            files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files" --jq '.[].filename' || true)
-            if [ -n "$files" ] && ! printf '%s\n' "$files" | grep -Eq '^(frontend/|\.github/audit-exceptions\.yml$|tools/check_pnpm_audit_exceptions\.py$|\.github/workflows/)'; then
-              run=false
-            fi
-          elif [ "$EVENT" = "push" ] && [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
-            files=$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" --jq '.files[].filename' || true)
-            if [ -n "$files" ] && ! printf '%s\n' "$files" | grep -Eq '^(frontend/|\.github/audit-exceptions\.yml$|tools/check_pnpm_audit_exceptions\.py$|\.github/workflows/security-scan\.yml$)'; then
-              run=false
-            fi
-          fi
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-          echo "frontend-security needed: $run"
-      - if: steps.filter.outputs.run == 'true'
-        uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - name: Set up pnpm
-        if: steps.filter.outputs.run == 'true'
-        uses: pnpm/action-setup@v6
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 9
       - name: Set up Node.js
-        if: steps.filter.outputs.run == 'true'
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: '20'
           cache: 'pnpm'
           cache-dependency-path: frontend/pnpm-lock.yaml
       - name: Install dependencies
-        if: steps.filter.outputs.run == 'true'
         working-directory: frontend
         run: pnpm install --frozen-lockfile
       - name: Run pnpm audit
-        if: steps.filter.outputs.run == 'true'
         working-directory: frontend
         run: |
           pnpm audit --prod --audit-level=high --json > audit.json || true
-      - if: steps.filter.outputs.run == 'true'
-        uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
       - name: Check audit exceptions
-        if: steps.filter.outputs.run == 'true'
         run: |
           python tools/check_pnpm_audit_exceptions.py \
             --audit frontend/audit.json \
