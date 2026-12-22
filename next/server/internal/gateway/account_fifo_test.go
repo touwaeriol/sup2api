@@ -173,14 +173,20 @@ func TestFallbackQueueIsFirstComeFirstServed(t *testing.T) {
 	e.assertIdle()
 }
 
-// Accounts others queue for are left alone by a request without a binding;
-// when they are all there is, the request is busy (429), not without an
-// account.
+// Accounts others queue for are tried last by a request without a binding;
+// when they are all there is and those queueing can use the room, the request
+// is busy (429), not without an account, session or not.
 func TestEveryCandidateQueuedForIsBusy(t *testing.T) {
 	e := newEnv(t, withClusterQueue)
+	e.enableSticky(onFailureFailover)
+	e.setSettings(queueSettings(nil), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
 	for _, id := range []int64{1, 2, 3} {
 		e.queueFor(id)
 	}
+	if r := e.messages(withSession(body(testModel, false), "new")); r.status != 429 {
+		t.Fatalf("new session: %d %s", r.status, r.body)
+	}
+	e.record()
 	if r := e.messages(body(testModel, false)); r.status != 429 {
 		t.Fatalf("%d %s", r.status, r.body)
 	}
@@ -231,5 +237,42 @@ func TestQueuedRequestFollowsItsAccount(t *testing.T) {
 			}
 			e.awaitWaiting(t, id, 0)
 		})
+	}
+}
+
+// A request queueing for an account held back only by its model's cap does
+// not keep other models off the account's room: with every other account
+// full, requests of another model, without a session or of a new one, use it.
+func TestQueueHeldByAModelCapLeavesTheAccountToOthers(t *testing.T) {
+	e := newEnv(t, withClusterQueue)
+	e.enableSticky(onFailureFailover)
+	e.setSettings(queueSettings(nil), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
+	e.accounts.set(1, func(acc *core.Account) { acc.MaxConcurrency = 10 })
+	defer e.occupy(2)()
+	defer e.occupy(3)()
+	ctx := t.Context()
+	running, ok, err := e.cslots.Acquire(ctx, "account", 1, 10, "running")
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	defer running()
+	capped, ok, err := e.cslots.Acquire(ctx, core.ModelLimitSlots("opus"), 1, 1, "running")
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	defer capped()
+	waiter := core.AccountClaim{ID: "opus-waiter", AccountID: 1, MaxWaiting: 8,
+		Slots: []core.SlotSpec{{Kind: "account", Limit: 10}, {Kind: core.ModelLimitSlots("opus"), Limit: 1}}}
+	adm, err := e.cqueue.Acquire(ctx, waiter)
+	if err != nil || adm.Ticket == 0 {
+		t.Fatalf("%+v %v", adm, err)
+	}
+	waiter.Ticket = adm.Ticket
+	defer e.cqueue.Leave(waiter)
+	for _, req := range []map[string]any{body(testModel, false), withSession(body(testModel, false), "new")} {
+		if r := e.messages(req); r.status != 200 || e.up.last().key != "acc-1" {
+			t.Fatalf("%d by %s: %s", r.status, e.up.last().key, r.body)
+		}
+		e.record()
 	}
 }

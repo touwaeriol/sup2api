@@ -294,13 +294,17 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 			continue
 		}
 		if queued[ref.ID] > 0 {
-			c.skipAccount(ref.ID, core.SchedQueued, "")
 			waitedFor = append(waitedFor, ref)
 			continue
 		}
 		pool = append(pool, ref)
 	}
+	// Accounts others queue for come last, in their own order: admission
+	// lets the request in only where those queueing cannot use the room,
+	// say held back by their model's cap.
 	c.orderPool(pool)
+	c.orderPool(waitedFor)
+	pool = append(pool, waitedFor...)
 	for i := range pool {
 		ref := pool[i]
 		if !c.usable(ctx, &ref) {
@@ -315,9 +319,8 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 	}
 	// Busy only when an account that could serve the request is full, queued
 	// for or rate limited, not when every one was refused for its conversion.
-	// The fallback queue may join a queue the request left alone above.
 	usable := func(r core.AccountRef) bool { return c.usable(ctx, &r) }
-	pool = slices.DeleteFunc(append(pool, waitedFor...), func(r core.AccountRef) bool { return !usable(r) })
+	pool = slices.DeleteFunc(pool, func(r core.AccountRef) bool { return !usable(r) })
 	if len(pool) == 0 {
 		return nil, nil, slices.ContainsFunc(limited, usable)
 	}
@@ -367,7 +370,7 @@ func (c *call) finishPick(ctx context.Context, ref *core.AccountRef, release fun
 }
 
 // queuedAccounts are the accounts requests queue for, which a request without
-// a binding leaves alone rather than add to their queue while other accounts
+// a binding tries last rather than add to their queue while other accounts
 // have room. With both queues off nobody queues; a bound request, a retry on
 // its account and a token count do not read them; a failed read leaves none
 // out: admission has the last word.

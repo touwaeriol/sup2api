@@ -933,11 +933,12 @@ func (s *wsSession) reuse(ctx context.Context, cl *call) (func(), *gwError) {
 			pendingRelease()
 		}
 	}()
-	// The connection cannot move to another account, so its turns do not
-	// give way to requests queueing for this one.
-	claim := cl.accountClaim(s.ref)
-	claim.IgnoreQueue = true
 	for {
+		// The connection cannot move to another account, so its turns do not
+		// give way to requests queueing for this one. Each try is a new
+		// claim: a released one may still be retried away in the background.
+		claim := cl.accountClaim(s.ref)
+		claim.IgnoreQueue = true
 		release, adm, _ := cl.admit(ctx, claim)
 		ok := adm.Verdict == core.AdmissionGranted
 		if ok {

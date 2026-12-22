@@ -1273,13 +1273,13 @@ export interface GatewaySettings {
   default_hook_timeout_ms: number
   /** Timeout of the per-request platform RPCs before scheduling that are not hooks (ResolveModel, EstimateUsage for the admission estimate), 50–2000 ms (default 300). */
   platform_hotpath_timeout_ms: number
-  /** Requests that may queue for a session's bound account when it is full, 0–10000 (default 3); 0 turns this queue off. */
+  /** Requests that may queue for a session's bound account when it is full, 0–10000 (default 8); 0 turns this queue off. */
   queue_sticky_max_waiting: number
   /** Longest wait in that queue, 0–600 s (default 120). */
   queue_sticky_wait_seconds: number
-  /** Requests that may queue for an account when all candidates are full, 0–10000 (default 100); 0 turns this queue off. */
+  /** Requests that may queue for an account when all candidates are full, 0–10000 (default 0, off); 0 turns this queue off. */
   queue_fallback_max_waiting: number
-  /** Longest wait in that queue, 0–600 s (default 30). */
+  /** Longest wait in that queue, 0–600 s (default 0, off). */
   queue_fallback_wait_seconds: number
   /** Built-in parameter override of Anthropic accounts: max_tokens of a request without one. */
   claude_max_tokens: ClaudeMaxTokensRule

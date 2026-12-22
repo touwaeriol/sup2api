@@ -1,7 +1,9 @@
 package cluster
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"log/slog"
 	"strconv"
 	"sync"
@@ -170,21 +172,28 @@ func (s *Slots) hold(ctx context.Context, ids ...slotID) (context.Context, func(
 			cancel(context.Canceled)
 			rctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			cmds, _ := s.rdb.Pipelined(rctx, func(p redis.Pipeliner) error {
+			cmds, err := s.rdb.Pipelined(rctx, func(p redis.Pipeliner) error {
 				for _, id := range ids {
 					p.ZRem(rctx, id.key, id.member)
 				}
 				return nil
 			})
 			for i, id := range ids {
-				if i >= len(cmds) || cmds[i].Err() != nil {
-					s.log.Warn("slot release failed, will retry", "key", id.key)
+				// A pipeline that failed as a whole may answer fewer commands.
+				cmdErr := cmp.Or(err, errSlotNoAnswer)
+				if i < len(cmds) {
+					cmdErr = cmds[i].Err()
+				}
+				if cmdErr != nil {
+					s.log.Warn("slot release failed, will retry", "key", id.key, "err", cmdErr)
 					s.releaseLater(id)
 				}
 			}
 		})
 	}
 }
+
+var errSlotNoAnswer = errors.New("no answer to the release")
 
 // holds reports whether id is held: released only by its release.
 func (s *Slots) holds(id slotID) bool {

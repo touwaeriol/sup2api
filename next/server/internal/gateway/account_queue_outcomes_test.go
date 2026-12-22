@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/plugin/registry/registrytest"
@@ -200,8 +203,9 @@ func TestQueueOffDoesNotQueue(t *testing.T) {
 	}
 }
 
-// A retry on the account the request was just on, and a WebSocket turn, pass
-// those queueing for it.
+// A retry on the account the request was just on passes those queueing for
+// it; a claim on any other account does not. WebSocket turns:
+// TestWebSocketTurnsIgnoreTheQueue.
 func TestClaimsThatIgnoreTheQueue(t *testing.T) {
 	c := &call{rid: "r"}
 	ref := &core.AccountRef{ID: 4}
@@ -210,4 +214,72 @@ func TestClaimsThatIgnoreTheQueue(t *testing.T) {
 	require.True(t, c.accountClaim(ref).IgnoreQueue)
 	c.failureState.sameID = 5
 	require.False(t, c.accountClaim(ref).IgnoreQueue)
+}
+
+func TestQueuePace(t *testing.T) {
+	failed := errors.New("redis down")
+	cases := []struct {
+		ahead int
+		err   error
+		rnd   float64
+		want  time.Duration
+	}{
+		{0, nil, 0.5, 100 * time.Millisecond},
+		{1, nil, 0.5, 200 * time.Millisecond},
+		{4, nil, 0.5, 500 * time.Millisecond},
+		{40, nil, 0.5, 500 * time.Millisecond},
+		{0, failed, 0.5, 500 * time.Millisecond},
+		{0, nil, 0, 80 * time.Millisecond},
+		{4, nil, 1, 600 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		c := &call{g: &Gateway{randFloat: func() float64 { return tc.rnd }}}
+		if got := c.queuePace(tc.ahead, tc.err); got != tc.want {
+			t.Errorf("ahead %d, err %v, rnd %v: %v, want %v", tc.ahead, tc.err, tc.rnd, got, tc.want)
+		}
+	}
+}
+
+// Redis losing the queue while requests wait does not reorder them: each asks
+// again with its number.
+func TestQueueLostInRedisKeepsTheOrder(t *testing.T) {
+	e := stickyFIFOEnv(t)
+	sessions := []string{"s1", "s2"}
+	for _, s := range sessions {
+		bindSession(t, e, s)
+	}
+	free := e.occupy(1)
+	order := make(chan string, len(sessions))
+	for i, s := range sessions {
+		go func() {
+			if r := e.messages(withSession(body(testModel, false), s)); r.status != 200 {
+				t.Errorf("%s: %d %s", s, r.status, r.body)
+			}
+			order <- s
+		}()
+		e.awaitWaiting(t, "1", i+1)
+	}
+	rows := func() map[string]int64 {
+		out := map[string]int64{}
+		keys, _ := e.mr.HKeys("queue:account:1")
+		for _, k := range keys {
+			out[k] = gjson.Get(e.mr.HGet("queue:account:1", k), "num").Int()
+		}
+		return out
+	}
+	numbers := rows()
+	for _, k := range e.mr.Keys() {
+		if strings.HasPrefix(k, "queue:") {
+			e.mr.Del(k)
+		}
+	}
+	require.Eventually(t, func() bool { return len(rows()) == len(numbers) }, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, numbers, rows(), "asked again with their numbers")
+	free()
+	for _, want := range sessions {
+		if got := <-order; got != want {
+			t.Fatalf("served %s before %s", got, want)
+		}
+	}
+	e.assertIdle()
 }
