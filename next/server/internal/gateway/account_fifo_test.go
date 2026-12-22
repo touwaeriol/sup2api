@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,11 +10,11 @@ import (
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
 )
 
-// withClusterSlots runs the gateway on the cluster's Slots over the env's
-// Redis, so the account queue is the real one; every account takes one
-// request at a time.
-func withClusterSlots(e *env) {
-	e.cslots = cluster.NewSlots(e.rdb, fakeNode{}, cluster.SlotOptions{})
+// withClusterQueue runs the gateway on the cluster's Slots and account queue
+// over the env's Redis; every account takes one request at a time.
+func withClusterQueue(e *env) {
+	slots := cluster.NewSlots(e.rdb, fakeNode{}, cluster.SlotOptions{})
+	e.cslots, e.cqueue = slots, cluster.NewAccountQueue(slots)
 	for _, id := range []int64{1, 2, 3} {
 		e.accounts.set(id, func(acc *core.Account) { acc.MaxConcurrency = 1 })
 	}
@@ -30,46 +31,34 @@ func (e *env) occupy(id int64) func() {
 	return release
 }
 
-func (e *env) awaitWaiting(id int64, n int) {
-	e.t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		got, err := e.cslots.InUse(context.Background(), core.AccountWaitSlots, id)
-		if err == nil && got == n {
-			return
-		}
-		if time.Now().After(deadline) {
-			e.t.Fatalf("account %d has %d waiting, want %d (%v)", id, got, n, err)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
+// assertIdle checks no account is in use or queued for, and no queue record
+// is left.
 func (e *env) assertIdle() {
 	e.t.Helper()
 	ctx := context.Background()
-	for _, kind := range []string{"account", core.AccountWaitSlots} {
-		n, err := e.cslots.InUseMany(ctx, kind, []int64{1, 2, 3})
-		if err != nil {
-			e.t.Fatal(err)
-		}
-		for id, c := range n {
-			if c != 0 {
-				e.t.Fatalf("%s %d still holds %d", kind, id, c)
-			}
+	ids := []int64{1, 2, 3}
+	inUse, err := e.cslots.InUseMany(ctx, "account", ids)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	waiting, err := e.cqueue.Waiting(ctx, ids)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	for _, id := range ids {
+		if inUse[id] != 0 || waiting[id] != 0 {
+			e.t.Fatalf("account %d: %d in use, %d waiting", id, inUse[id], waiting[id])
 		}
 	}
-	if keys := e.mr.Keys(); len(keys) > 0 {
-		for _, k := range keys {
-			if len(k) > 6 && k[:6] == "queue:" {
-				e.t.Fatalf("queue record left: %s", k)
-			}
+	for _, k := range e.mr.Keys() {
+		if strings.HasPrefix(k, "queue:") {
+			e.t.Fatalf("queue record left: %s", k)
 		}
 	}
 }
 
 func stickyFIFOEnv(t *testing.T) *env {
-	e := newEnv(t, withClusterSlots)
+	e := newEnv(t, withClusterQueue)
 	e.enableSticky(onFailureFailover)
 	e.setSettings(queueSettings(func(g *GatewaySettings) { g.QueueStickyWaitSeconds = 10 }), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
 	return e
@@ -94,7 +83,7 @@ func TestQueuedRequestKeepsTheFreedSlot(t *testing.T) {
 			}()
 			done := make(chan result, 1)
 			go func() { done <- e.messages(withSession(body(testModel, false), "s1")) }()
-			e.awaitWaiting(1, 1)
+			e.awaitWaiting(t, "1", 1)
 			time.Sleep(2500 * time.Millisecond) // the old backoff had grown to seconds by now
 			frees[0]()
 			b := body(testModel, false)
@@ -128,7 +117,7 @@ func TestStickyQueueIsFirstComeFirstServed(t *testing.T) {
 			}
 			order <- s
 		}()
-		e.awaitWaiting(1, i+1)
+		e.awaitWaiting(t, "1", i+1)
 		if i == 0 {
 			time.Sleep(2200 * time.Millisecond) // the first in line checks less often under the old backoff
 		}
@@ -145,7 +134,7 @@ func TestStickyQueueIsFirstComeFirstServed(t *testing.T) {
 // With the fallback queue on, requests without a session queue for the least
 // loaded account in arrival order too.
 func TestFallbackQueueIsFirstComeFirstServed(t *testing.T) {
-	e := newEnv(t, withClusterSlots)
+	e := newEnv(t, withClusterQueue)
 	e.setSettings(queueSettings(fallbackQueue), StickySettings{})
 	frees := []func(){e.occupy(1), e.occupy(2), e.occupy(3)}
 	order := make(chan int, 3)
@@ -156,7 +145,7 @@ func TestFallbackQueueIsFirstComeFirstServed(t *testing.T) {
 			}
 			order <- i
 		}()
-		e.awaitWaiting(1, i+1)
+		e.awaitWaiting(t, "1", i+1)
 	}
 	frees[0]()
 	for want := range 3 {
@@ -167,4 +156,64 @@ func TestFallbackQueueIsFirstComeFirstServed(t *testing.T) {
 	frees[1]()
 	frees[2]()
 	e.assertIdle()
+}
+
+// Accounts others queue for are left alone by a request without a binding;
+// when they are all there is, the request is busy (429), not without an
+// account.
+func TestEveryCandidateQueuedForIsBusy(t *testing.T) {
+	e := newEnv(t, withClusterQueue)
+	for _, id := range []int64{1, 2, 3} {
+		waiter := core.AccountClaim{ID: "waiter", AccountID: id, Slots: []core.SlotSpec{{Kind: "account", Limit: 1}}}
+		if _, ok, err := e.cqueue.Join(t.Context(), waiter, 8); err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		defer e.cqueue.Leave(waiter)
+	}
+	if r := e.messages(body(testModel, false)); r.status != 429 {
+		t.Fatalf("%d %s", r.status, r.body)
+	}
+	tr := e.record().Scheduling
+	for _, id := range []int64{1, 2, 3} {
+		if skipOf(tr, id, core.SchedQueued) == nil {
+			t.Fatalf("trace %+v", tr)
+		}
+	}
+	if n := len(e.up.keys()); n != 0 {
+		t.Fatalf("upstream calls %d", n)
+	}
+}
+
+// A queued request reads its account's cap each time it asks: raised, it gets
+// in; the account taken out of service, it stops waiting and the rule
+// applies.
+func TestQueuedRequestFollowsItsAccount(t *testing.T) {
+	t.Run("cap raised", func(t *testing.T) {
+		e := stickyFIFOEnv(t)
+		id, key := bindSession(t, e, "s1")
+		defer e.occupy(1)()
+		done := make(chan result, 1)
+		go func() { done <- e.messages(withSession(body(testModel, false), "s1")) }()
+		e.awaitWaiting(t, id, 1)
+		e.accounts.set(1, func(acc *core.Account) { acc.MaxConcurrency = 2 })
+		if r := <-done; r.status != 200 || e.up.last().key != key {
+			t.Fatalf("%d %s", r.status, r.body)
+		}
+	})
+	t.Run("account disabled", func(t *testing.T) {
+		e := stickyFIFOEnv(t)
+		e.enableSticky(onFailureStick)
+		e.setSettings(queueSettings(func(g *GatewaySettings) { g.QueueStickyWaitSeconds = 10 }), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
+		id, _ := bindSession(t, e, "s1")
+		defer e.occupy(1)()
+		done := make(chan result, 1)
+		started := time.Now()
+		go func() { done <- e.messages(withSession(body(testModel, false), "s1")) }()
+		e.awaitWaiting(t, id, 1)
+		e.accounts.set(1, func(acc *core.Account) { acc.Status = "disabled" })
+		if r := <-done; r.status != 429 || time.Since(started) > 5*time.Second {
+			t.Fatalf("%d after %v: %s", r.status, time.Since(started), r.body)
+		}
+		e.awaitWaiting(t, id, 0)
+	})
 }

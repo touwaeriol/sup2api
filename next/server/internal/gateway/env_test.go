@@ -594,7 +594,7 @@ func (a *fakeAccounts) addTyped(group int64, id int64, priority int, key, plugin
 	a.accounts[id] = &core.Account{
 		AccountRef: core.AccountRef{ID: id, Name: fmt.Sprintf("acc-%d", id), PluginKey: pluginKey,
 			Type: typ, Priority: priority, MaxConcurrency: 5},
-		Status: "active", Credentials: json.RawMessage(fmt.Sprintf(`{"api_key":%q}`, key)), Settings: json.RawMessage(`{}`),
+		Status: "active", Schedulable: true, Credentials: json.RawMessage(fmt.Sprintf(`{"api_key":%q}`, key)), Settings: json.RawMessage(`{}`),
 	}
 	a.groups[group] = append(a.groups[group], id)
 }
@@ -777,7 +777,6 @@ type fakeSlots struct {
 	mu     sync.Mutex
 	inUse  map[string]int
 	limits map[string]int // overrides the requested limit
-	peak   map[string]int // the most ever held through Acquire
 }
 
 func (s *fakeSlots) Acquire(_ context.Context, kind string, id int64, limit int, _ string) (func(), bool, error) {
@@ -791,10 +790,6 @@ func (s *fakeSlots) Acquire(_ context.Context, kind string, id int64, limit int,
 		return nil, false, nil
 	}
 	s.inUse[k]++
-	if s.peak == nil {
-		s.peak = map[string]int{}
-	}
-	s.peak[k] = max(s.peak[k], s.inUse[k])
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -819,6 +814,85 @@ func (s *fakeSlots) InUseMany(_ context.Context, kind string, ids []int64) (map[
 		result[id] = s.inUse[kind+":"+itoa(id)]
 	}
 	return result, nil
+}
+
+// fakeQueue admits through fakeSlots, one slot after the other, and keeps its
+// waiters in no order: the order is the cluster's (account_fifo_test.go runs
+// the real queue).
+type fakeQueue struct {
+	slots   *fakeSlots
+	mu      sync.Mutex
+	waiting map[int64]map[string]bool
+	joined  int // places ever given
+}
+
+func (q *fakeQueue) Acquire(ctx context.Context, claim core.AccountClaim) (core.Admission, error) {
+	release := func() {}
+	for _, spec := range claim.Slots {
+		r, ok, _ := q.slots.Acquire(ctx, spec.Kind, claim.AccountID, spec.Limit, claim.ID)
+		if !ok {
+			release()
+			return core.Admission{}, nil
+		}
+		prev := release
+		release = func() { r(); prev() }
+	}
+	q.Leave(claim) // as the real queue does on a grant
+	return core.Admission{Verdict: core.AdmissionGranted, Lease: ctx, Release: release}, nil
+}
+
+func (q *fakeQueue) Join(_ context.Context, claim core.AccountClaim, maxWaiting int) (int64, bool, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	w := q.waiting[claim.AccountID]
+	if len(w) >= maxWaiting {
+		return 0, false, nil
+	}
+	if w == nil {
+		w = map[string]bool{}
+		q.waiting[claim.AccountID] = w
+	}
+	w[claim.ID] = true
+	q.joined++
+	return int64(q.joined), true, nil
+}
+
+func (q *fakeQueue) Leave(claim core.AccountClaim) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.waiting[claim.AccountID], claim.ID)
+}
+
+func (q *fakeQueue) Queued(context.Context) (map[int64]bool, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	out := map[int64]bool{}
+	for id, w := range q.waiting {
+		if len(w) > 0 {
+			out[id] = true
+		}
+	}
+	return out, nil
+}
+
+func (q *fakeQueue) Waiting(_ context.Context, ids []int64) (map[int64]int, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	out := map[int64]int{}
+	for _, id := range ids {
+		out[id] = len(q.waiting[id])
+	}
+	return out, nil
+}
+
+// fill puts n placeholder waiters on account id, replacing those there.
+func (q *fakeQueue) fill(id int64, n int) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.waiting[id] = map[string]bool{}
+	for i := range n {
+		q.waiting[id]["placeholder-"+itoa(int64(i))] = true
+	}
 }
 
 type fakeProxies struct{}
@@ -1191,7 +1265,9 @@ type env struct {
 	plat      *fakePlatform
 	accounts  *fakeAccounts
 	slots     *fakeSlots
-	cslots    core.Slots // the cluster's Slots on mr (withClusterSlots), else slots
+	queue     *fakeQueue
+	cslots    core.Slots        // the cluster's Slots on mr (withClusterSlots), else slots
+	cqueue    core.AccountQueue // the cluster's queue over cslots, else queue
 	settler   *fakeSettler
 	pricer    *fakePricer
 	balance   *fakeBalance
@@ -1249,6 +1325,7 @@ func newEnv(t *testing.T, opts ...envOpt) *env {
 	e.accounts.add(testGroup, 2, 50, "acc-2")
 	e.accounts.add(testGroup, 3, 10, "acc-3")
 	e.slots = &fakeSlots{inUse: map[string]int{}, limits: map[string]int{}}
+	e.queue = &fakeQueue{slots: e.slots, waiting: map[int64]map[string]bool{}}
 	e.settler = &fakeSettler{ch: make(chan *core.UsageRecord, 64)}
 	e.pricer = &fakePricer{rules: map[string]*core.PriceRule{
 		testModel: {ID: 9, Model: testModel, Mode: "visual", Expression: "p*3", ExprHash: "h"},
@@ -1263,7 +1340,7 @@ func newEnv(t *testing.T, opts ...envOpt) *env {
 	}
 	e.gw = New(Deps{
 		Redis: e.rdb, Registry: e.reg, Node: fakeNode{}, Auth: e.auth, Pricer: e.pricer, Balance: e.balance,
-		Slots: cmp.Or[core.Slots](e.cslots, e.slots), Accounts: e.accounts, Settler: e.settler,
+		Slots: cmp.Or[core.Slots](e.cslots, e.slots), Queue: cmp.Or[core.AccountQueue](e.cqueue, e.queue), Accounts: e.accounts, Settler: e.settler,
 		KeyWindows: ratelimit.NewMinute(e.rdb, "apikey"),
 		Config:     &config.Config{AllowPrivateUpstream: true}, Converters: e.conv,
 		Environment: fakeEnvironment{global: e.envGlobal},

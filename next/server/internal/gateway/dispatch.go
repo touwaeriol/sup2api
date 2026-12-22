@@ -16,6 +16,7 @@ import (
 	"time"
 
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 
@@ -265,7 +266,8 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 	// wants a tier it zeroed entirely split evenly gives each account 1.
 	over := c.rankOverrides(ctx, cands)
 	c.readBalance(ctx, cands)
-	var pool, limited []core.AccountRef
+	queued := c.queuedAccounts(ctx)
+	var pool, limited, waitedFor []core.AccountRef
 	for i := range cands {
 		if excluded[cands[i].ID] {
 			continue
@@ -287,6 +289,11 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 			limited = append(limited, ref)
 			continue
 		}
+		if queued[ref.ID] {
+			c.skipAccount(ref.ID, core.SchedQueued, "")
+			waitedFor = append(waitedFor, ref)
+			continue
+		}
 		pool = append(pool, ref)
 	}
 	c.orderPool(pool)
@@ -296,16 +303,18 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 			c.skipAccount(ref.ID, core.SchedConversionRefused, "")
 			continue
 		}
-		release, res := c.acquireAccount(ctx, &ref)
-		if res == core.Taken {
+		release, v := c.acquireAccount(ctx, &ref)
+		if v == core.AdmissionGranted {
 			return c.finishPick(ctx, &ref, release, cands, excluded)
 		}
-		c.skipAccount(ref.ID, skipReasonOf(res), "")
+		c.skipAccount(ref.ID, skipReason(v), "")
 	}
-	// Busy only when an account that could serve the request is full or
-	// rate limited, not when every one was refused for its conversion.
+	// Busy only when an account that could serve the request is full, queued
+	// for or rate limited, not when every one was refused for its conversion.
+	// The fallback queue may join a queue the request left alone above.
 	usable := func(r core.AccountRef) bool { return c.usable(ctx, &r) }
-	if pool = slices.DeleteFunc(pool, func(r core.AccountRef) bool { return !usable(r) }); len(pool) == 0 {
+	pool = slices.DeleteFunc(append(pool, waitedFor...), func(r core.AccountRef) bool { return !usable(r) })
+	if len(pool) == 0 {
 		return nil, nil, slices.ContainsFunc(limited, usable)
 	}
 	if ref := c.queueTarget(ctx, pool); ref != nil {
@@ -351,6 +360,22 @@ func (c *call) finishPick(ctx context.Context, ref *core.AccountRef, release fun
 	return ref, release, false
 }
 
+// queuedAccounts are the accounts requests queue for, which a request without
+// a binding leaves alone rather than add to their queue while other accounts
+// have room. A bound request, a retry on its account and a token count do not
+// read them; a failed read leaves none out: admission has the last word.
+func (c *call) queuedAccounts(ctx context.Context) map[int64]bool {
+	if c.tokenCounting() || c.failureState.sameID != 0 || (c.sticky != nil && c.sticky.bound != 0) {
+		return nil
+	}
+	queued, err := c.g.d.Queue.Queued(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "gateway: read account queues", "err", err)
+		return nil
+	}
+	return queued
+}
+
 // tryStickyBinding honours this request's sticky binding once. ok reports
 // that a sticky binding was handled (hit or missed); ref is non-nil only on a
 // hit. A bound account that is absent from the schedulable set for this
@@ -380,8 +405,8 @@ func (c *call) tryStickyBinding(ctx context.Context, cands []core.AccountRef, ex
 			s.refused = s.rule.OnFailure == onFailureStick
 			return nil, nil, true
 		}
-		release, res := c.acquireAccount(ctx, bound)
-		if res == core.Taken {
+		release, v := c.acquireAccount(ctx, bound)
+		if v == core.AdmissionGranted {
 			s.hit = true
 			return bound, release, true
 		}
@@ -390,7 +415,7 @@ func (c *call) tryStickyBinding(ctx context.Context, cands []core.AccountRef, ex
 			s.hit = true
 			return bound, release, true
 		}
-		c.skipAccount(bound.ID, skipReasonOf(res), "")
+		c.skipAccount(bound.ID, skipReason(v), "")
 		// A request that queued for its account and could not get in (the
 		// queue was full, or the wait ran out) answers 429 whatever the
 		// rule: the session stays where its prompt cache is (2026-12-22).
@@ -468,43 +493,50 @@ func (c *call) tokenCounting() bool {
 // the account's, that of the model list holding the model (CONTRACTS §68),
 // and the model's own, uncapped, which only counts it for the per-model
 // breakdown of GET /accounts/:id/rate-models.
-func (c *call) accountSlots(ref *core.AccountRef) core.AccountSlots {
-	req := core.AccountSlots{AccountID: ref.ID, RequestID: c.rid, Slots: []core.SlotSpec{{Kind: "account", Limit: ref.MaxConcurrency}}}
+func (c *call) accountSlots(ref *core.AccountRef) []core.SlotSpec {
+	out := []core.SlotSpec{{Kind: "account", Limit: ref.MaxConcurrency}}
 	if l := ref.ModelLimitFor(c.model); l != nil {
-		req.Slots = append(req.Slots, core.SlotSpec{Kind: core.ModelLimitSlots(l.Key()), Limit: l.MaxConcurrency})
+		out = append(out, core.SlotSpec{Kind: core.ModelLimitSlots(l.Key()), Limit: l.MaxConcurrency})
 	}
 	if c.model != "" {
-		req.Slots = append(req.Slots, core.SlotSpec{Kind: core.ModelSlots(c.model)})
+		out = append(out, core.SlotSpec{Kind: core.ModelSlots(c.model)})
 	}
-	return req
+	return out
 }
 
-// acquireAccount takes every slot of accountSlots, or none: one being full,
-// or the room being due to requests queueing for the account, makes it busy.
-func (c *call) acquireAccount(ctx context.Context, ref *core.AccountRef) (func(), core.TakeResult) {
-	return c.takeAccount(ctx, c.accountSlots(ref))
+// accountClaim is a new claim to ref's slots. A retry on the account the
+// request was just on had its turn: it does not queue behind others.
+func (c *call) accountClaim(ref *core.AccountRef) core.AccountClaim {
+	return core.AccountClaim{ID: c.rid + ":" + uuid.NewString(), AccountID: ref.ID, Slots: c.accountSlots(ref),
+		Continues: c.failureState.sameID == ref.ID}
 }
 
-// takeAccount takes req's slots and keeps the context of their lease.
-func (c *call) takeAccount(ctx context.Context, req core.AccountSlots) (func(), core.TakeResult) {
+// acquireAccount takes ref's slots unless one is full or the room belongs to
+// requests queueing for it.
+func (c *call) acquireAccount(ctx context.Context, ref *core.AccountRef) (func(), core.AdmissionVerdict) {
+	return c.admit(ctx, c.accountClaim(ref))
+}
+
+// admit asks for claim's slots and keeps the context of their lease.
+func (c *call) admit(ctx context.Context, claim core.AccountClaim) (func(), core.AdmissionVerdict) {
 	if c.tokenCounting() {
 		c.slotCtx = ctx
-		return func() {}, core.Taken
+		return func() {}, core.AdmissionGranted
 	}
-	leaseCtx, release, res, err := core.TakeAccount(ctx, c.g.d.Slots, req)
+	adm, err := c.g.d.Queue.Acquire(ctx, claim)
 	if err != nil {
-		slog.WarnContext(ctx, "gateway: acquire account slots", "account", req.AccountID, "err", err)
-		return nil, core.TakeFull
+		slog.WarnContext(ctx, "gateway: acquire account slots", "account", claim.AccountID, "err", err)
 	}
-	if res == core.Taken {
-		c.slotCtx = leaseCtx
+	if adm.Verdict != core.AdmissionGranted {
+		return nil, adm.Verdict
 	}
-	return release, res
+	c.slotCtx = adm.Lease
+	return adm.Release, adm.Verdict
 }
 
-// skipReasonOf is the scheduling trace's reason for an account not taken.
-func skipReasonOf(res core.TakeResult) string {
-	if res == core.TakeQueued {
+// skipReason is the scheduling trace's reason for an account not admitted.
+func skipReason(v core.AdmissionVerdict) string {
+	if v == core.AdmissionQueued {
 		return core.SchedQueued
 	}
 	return core.SchedConcurrencyFull

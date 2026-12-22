@@ -40,7 +40,8 @@ type Deps struct {
 	// nil = no such setting (tests).
 	NetworkAccess core.PluginNetworkAccess
 	Events        core.EventPublisher
-	Slots         core.Slots // optional: in_use column is 0 without it
+	Slots         core.Slots        // optional: in_use column is 0 without it
+	Queue         core.AccountQueue // optional: waiting column is 0 without it
 	// Limiter reports rpm/tpm usage (rate_usage column); optional.
 	Limiter core.AccountLimiter
 	Stats   *Stats

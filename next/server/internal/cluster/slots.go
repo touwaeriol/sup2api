@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
@@ -129,10 +130,13 @@ func (s *Slots) Acquire(ctx context.Context, kind string, id int64, limit int, r
 }
 
 func (s *Slots) AcquireLease(ctx context.Context, kind string, id int64, limit int, requestID string) (context.Context, func(), bool, error) {
+	if requestID == "" {
+		requestID = uuid.NewString()
+	}
 	key := SlotKey(kind, id)
 	// Each acquisition has its own identity: releasing an earlier attempt
 	// can never remove a later lease of the same request and account.
-	member := s.member(requestID)
+	member := s.node.BootID() + ":" + requestID + ":" + uuid.NewString()
 	n, err := acquireScript.Run(ctx, s.rdb, []string{key},
 		sharedClockOverride(s.opts.Now), s.opts.TTL.Milliseconds(), limit, member,
 	).Int()
@@ -152,15 +156,19 @@ func (s *Slots) hold(ctx context.Context, ids ...slotID) (context.Context, func(
 	leaseCtx, cancel := context.WithCancelCause(ctx)
 	s.mu.Lock()
 	for _, id := range ids {
+		// A try whose answer was lost left it to be released.
+		delete(s.unreleased, id)
 		s.held[id] = struct{}{}
 	}
 	s.mu.Unlock()
 	var once sync.Once
 	return leaseCtx, func() {
 		once.Do(func() {
+			s.mu.Lock()
 			for _, id := range ids {
-				s.unhold(id)
+				delete(s.held, id)
 			}
+			s.mu.Unlock()
 			cancel(context.Canceled)
 			rctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -180,18 +188,13 @@ func (s *Slots) hold(ctx context.Context, ids ...slotID) (context.Context, func(
 	}
 }
 
-// unhold stops refreshing id.
-func (s *Slots) unhold(id slotID) {
+// releaseLater has the refresh loop remove ids, whose removal failed or whose
+// taking is unknown, until they expire by themselves.
+func (s *Slots) releaseLater(ids ...slotID) {
 	s.mu.Lock()
-	delete(s.held, id)
-	s.mu.Unlock()
-}
-
-// releaseLater has the refresh loop remove id, whose removal failed, until it
-// expires by itself.
-func (s *Slots) releaseLater(id slotID) {
-	s.mu.Lock()
-	s.unreleased[id] = time.Now().Add(s.opts.TTL)
+	for _, id := range ids {
+		s.unreleased[id] = time.Now().Add(s.opts.TTL)
+	}
 	s.mu.Unlock()
 }
 

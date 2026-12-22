@@ -252,7 +252,7 @@ func (b *boot) buildGateway() {
 	b.stopper.add("observations", observations.Close)
 	b.gw = gateway.New(gateway.Deps{
 		DB: b.db, Redis: b.rdb, Bus: b.cl.Bus, Node: b.cl.Registry, Registry: b.reg, Events: b.events,
-		Auth: b.keys, Pricer: b.bill, Balance: b.bill, Slots: b.cl.Slots,
+		Auth: b.keys, Pricer: b.bill, Balance: b.bill, Slots: b.cl.Slots, Queue: b.cl.Queue,
 		Environment: b.env,
 		Accounts:    b.acc, NetworkAccess: b.egress, Settler: b.settler, Observations: observations, Tasks: b.settler, Limiter: b.limiter, KeyWindows: b.keys.Windows, KeyUsage: b.keys, Models: b.grp, Quota: b.acc, Recovery: b.acc, Config: b.cfg, Converters: b.convChoices,
 		Draining: b.gate.isDraining,

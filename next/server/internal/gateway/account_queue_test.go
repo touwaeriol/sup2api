@@ -21,23 +21,6 @@ func (e *env) setSlots(key string, inUse, limit int) {
 	}
 }
 
-func (e *env) slotCount(key string) int {
-	e.slots.mu.Lock()
-	defer e.slots.mu.Unlock()
-	return e.slots.inUse[key]
-}
-
-func (e *env) awaitSlots(t *testing.T, key string, n int) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for e.slotCount(key) != n {
-		if time.Now().After(deadline) {
-			t.Fatalf("%s stayed at %d, want %d", key, e.slotCount(key), n)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
 // bindSession serves one request of the session and returns the id and key of
 // the account it was bound to.
 func bindSession(t *testing.T, e *env, session string) (string, string) {
@@ -69,12 +52,30 @@ func fallbackQueue(g *GatewaySettings) {
 // queue.
 func (e *env) assertNeverQueued(t *testing.T) {
 	t.Helper()
-	e.slots.mu.Lock()
-	defer e.slots.mu.Unlock()
-	for k, n := range e.slots.peak {
-		if strings.HasPrefix(k, core.AccountWaitSlots+":") && n != 0 {
-			t.Fatalf("%s reached %d", k, n)
+	e.queue.mu.Lock()
+	defer e.queue.mu.Unlock()
+	if e.queue.joined != 0 {
+		t.Fatalf("%d places taken", e.queue.joined)
+	}
+}
+
+// setWaiting puts n requests in the queue of account id.
+func (e *env) setWaiting(id string, n int) { e.queue.fill(int64FromString(e.t, id), n) }
+
+// awaitWaiting waits until n requests queue for account id.
+func (e *env) awaitWaiting(t *testing.T, id string, n int) {
+	t.Helper()
+	acc := int64FromString(t, id)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got, err := e.gw.d.Queue.Waiting(context.Background(), []int64{acc})
+		if err == nil && got[acc] == n {
+			return
 		}
+		if time.Now().After(deadline) {
+			t.Fatalf("account %s has %v waiting, want %d (%v)", id, got, n, err)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -117,7 +118,7 @@ func TestDefaultAllFullAnswers429WithoutQueueing(t *testing.T) {
 		fillAll(e, 1, 1)
 		done := make(chan result, 1)
 		go func() { done <- e.messages(withSession(body(testModel, false), "s1")) }()
-		e.awaitSlots(t, core.AccountWaitSlots+":"+id, 1)
+		e.awaitWaiting(t, id, 1)
 		e.setSlots("account:"+id, 0, 0)
 		r := <-done
 		if r.status != 200 {
@@ -126,7 +127,7 @@ func TestDefaultAllFullAnswers429WithoutQueueing(t *testing.T) {
 		if k := e.up.keys(); len(k) != 2 || k[1] != key {
 			t.Fatalf("served by %v, want %s", k, key)
 		}
-		e.awaitSlots(t, core.AccountWaitSlots+":"+id, 0)
+		e.awaitWaiting(t, id, 0)
 	})
 	t.Run("bound session, its queue full", func(t *testing.T) {
 		e := newEnv(t)
@@ -134,7 +135,7 @@ func TestDefaultAllFullAnswers429WithoutQueueing(t *testing.T) {
 		e.setSettings(queueSettings(nil), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
 		id, _ := bindSession(t, e, "s1")
 		fillAll(e, 1, 1)
-		e.setSlots(core.AccountWaitSlots+":"+id, defaultGatewaySettings().QueueStickyMaxWaiting, 0)
+		e.setWaiting(id, defaultGatewaySettings().QueueStickyMaxWaiting)
 		started := time.Now()
 		if r := e.messages(withSession(body(testModel, false), "s1")); r.status != 429 || time.Since(started) > 2*time.Second {
 			t.Fatalf("%d after %v: %s", r.status, time.Since(started), r.body)
@@ -154,7 +155,7 @@ func TestStickyRequestWaitsForItsAccount(t *testing.T) {
 	e.setSlots("account:"+id, 1, 1)
 	done := make(chan result, 1)
 	go func() { done <- e.messages(withSession(body(testModel, false), "s1")) }()
-	e.awaitSlots(t, core.AccountWaitSlots+":"+id, 1)
+	e.awaitWaiting(t, id, 1)
 	if len(e.up.keys()) != 1 {
 		t.Fatal("request went upstream while queueing")
 	}
@@ -166,7 +167,7 @@ func TestStickyRequestWaitsForItsAccount(t *testing.T) {
 	if k := e.up.keys(); k[len(k)-1] != key {
 		t.Fatalf("served by %v, want %s", k, key)
 	}
-	e.awaitSlots(t, core.AccountWaitSlots+":"+id, 0)
+	e.awaitWaiting(t, id, 0)
 }
 
 // A bound request that queued for its account and could not get in answers
@@ -185,9 +186,9 @@ func TestStickyQueueGivesUpWith429(t *testing.T) {
 				e.setSettings(queueSettings(mutate), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
 				id, key := bindSession(t, e, "s1")
 				e.setSlots("account:"+id, 1, 1)
-				e.setSlots(core.AccountWaitSlots+":"+id, 1, 0)
+				e.setWaiting(id, 1)
 				if name == "wait ran out" {
-					e.setSlots(core.AccountWaitSlots+":"+id, 0, 0)
+					e.setWaiting(id, 0)
 				}
 				if r := e.messages(withSession(body(testModel, false), "s1")); r.status != 429 {
 					t.Fatalf("%d %s", r.status, r.body)
@@ -195,7 +196,7 @@ func TestStickyQueueGivesUpWith429(t *testing.T) {
 				if k := e.up.keys(); len(k) != 1 {
 					t.Fatalf("upstream calls %v", k)
 				}
-				e.awaitSlots(t, core.AccountWaitSlots+":"+id, map[string]int{"queue full": 1}[name])
+				e.awaitWaiting(t, id, map[string]int{"queue full": 1}[name])
 				e.setSlots("account:"+id, 0, 0)
 				if r := e.messages(withSession(body(testModel, false), "s1")); r.status != 200 {
 					t.Fatalf("next request: %d %s", r.status, r.body)
@@ -258,11 +259,11 @@ func TestAllFullQueuesOnTheLeastLoaded(t *testing.T) {
 		e.setSlots("account:"+itoa(id), c, 0)
 	}
 	// Account 1 and 3 have someone waiting; all are at their cap.
-	e.setSlots(core.AccountWaitSlots+":1", 1, 0)
-	e.setSlots(core.AccountWaitSlots+":3", 1, 0)
+	e.setWaiting("1", 1)
+	e.setWaiting("3", 1)
 	done := make(chan result, 1)
 	go func() { done <- e.messages(body(testModel, false)) }()
-	e.awaitSlots(t, core.AccountWaitSlots+":2", 1)
+	e.awaitWaiting(t, "2", 1)
 	e.setSlots("account:2", 0, 0)
 	r := <-done
 	if r.status != 200 {
@@ -271,7 +272,7 @@ func TestAllFullQueuesOnTheLeastLoaded(t *testing.T) {
 	if k := e.up.keys(); len(k) != 1 || k[0] != "acc-2" {
 		t.Fatalf("served by %v", k)
 	}
-	e.awaitSlots(t, core.AccountWaitSlots+":2", 0)
+	e.awaitWaiting(t, "2", 0)
 }
 
 func TestAllFullGivesUp(t *testing.T) {
@@ -289,7 +290,7 @@ func TestAllFullGivesUp(t *testing.T) {
 		e.setSettings(queueSettings(func(g *GatewaySettings) { fallbackQueue(g); g.QueueFallbackMaxWaiting = 1 }), StickySettings{})
 		fillAll(e, 1, 1)
 		for _, id := range []string{"1", "2", "3"} {
-			e.setSlots(core.AccountWaitSlots+":"+id, 1, 0)
+			e.setWaiting(id, 1)
 		}
 		started := time.Now()
 		if r := e.messages(body(testModel, false)); r.status != 429 || time.Since(started) > 2*time.Second {
@@ -332,10 +333,10 @@ func TestLeavingTheQueueWhenTheClientGoes(t *testing.T) {
 		_, w := c.waitForAccount(ctx, &core.AccountRef{ID: 7, MaxConcurrency: 1}, 3, time.Minute)
 		done <- w == waitGranted
 	}()
-	e.awaitSlots(t, core.AccountWaitSlots+":7", 1)
+	e.awaitWaiting(t, "7", 1)
 	cancel()
 	if <-done {
 		t.Fatal("acquired after the client left")
 	}
-	e.awaitSlots(t, core.AccountWaitSlots+":7", 0)
+	e.awaitWaiting(t, "7", 0)
 }

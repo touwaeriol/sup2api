@@ -84,18 +84,17 @@ func TestStickySessionStaysTogether(t *testing.T) {
 	})
 
 	t.Run("a new request does not take an account being queued for", func(t *testing.T) {
-		e := newEnv(t, withClusterSlots)
+		e := newEnv(t, withClusterQueue)
 		e.enableSticky(onFailureFailover)
 		e.accounts.set(1, func(acc *core.Account) { acc.Priority = 99 })
 		e.accounts.set(2, func(acc *core.Account) { acc.Priority = 98 })
 		e.accounts.set(3, func(acc *core.Account) { acc.Priority = 97 })
 		// Someone queues for account 1, which has room for it.
-		ticket, ok, err := core.JoinAccountQueue(t.Context(), e.cslots,
-			core.AccountSlots{AccountID: 1, RequestID: "waiter", Slots: []core.SlotSpec{{Kind: "account", Limit: 1}}}, 8)
-		if err != nil || !ok {
+		waiter := core.AccountClaim{ID: "waiter", AccountID: 1, Slots: []core.SlotSpec{{Kind: "account", Limit: 1}}}
+		if _, ok, err := e.cqueue.Join(t.Context(), waiter, 8); err != nil || !ok {
 			t.Fatal(ok, err)
 		}
-		defer ticket.Leave()
+		defer e.cqueue.Leave(waiter)
 		// Account 2 is full; the trace tells the two apart.
 		defer e.occupy(2)()
 		for _, req := range []map[string]any{sess, body(testModel, false)} {

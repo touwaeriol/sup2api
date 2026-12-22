@@ -935,11 +935,11 @@ func (s *wsSession) reuse(ctx context.Context, cl *call) (func(), *gwError) {
 	}()
 	// The connection cannot move to another account, so its turns do not
 	// give way to requests queueing for this one.
-	req := cl.accountSlots(s.ref)
-	req.Barge = true
+	claim := cl.accountClaim(s.ref)
+	claim.Continues = true
 	for {
-		release, res := cl.takeAccount(ctx, req)
-		ok := res == core.Taken
+		release, v := cl.admit(ctx, claim)
+		ok := v == core.AdmissionGranted
 		if ok {
 			pendingRelease = release
 			if s.g.d.Limiter != nil {
