@@ -121,22 +121,30 @@ export default {
       platform_call_timeout_ms: '平台调用超时',
       default_hook_timeout_ms: '钩子默认超时',
       platform_hotpath_timeout_ms: '平台热路径超时',
-      queue_sticky_max_waiting: '粘性账号最多排队数',
-      queue_sticky_wait_seconds: '粘性账号最长等待',
-      queue_fallback_max_waiting: '全部账号满时每账号最多排队数',
-      queue_fallback_wait_seconds: '全部账号满时最长等待',
+      queue_sticky_max_waiting: '最多排队数',
+      queue_sticky_wait_seconds: '最长等待',
+      queue_fallback_max_waiting: '最多排队数',
+      queue_fallback_wait_seconds: '最长等待',
       max_request_body_mb: '请求体上限',
       media_download_max_mb: '媒体下载上限',
       plugin_answer_idle_timeout_ms: '插件回答空闲时限',
       converter_call_timeout_ms: '转换调用时限',
       claude_max_tokens: 'Claude 默认 max_tokens（内置参数覆盖）'
     },
+    queue: {
+      title: '排队',
+      hint: '账号并发满时，请求可以排队等空位，按到达顺序拿到，各节点一致。每组的两项任一为 0 时，该组不排队。',
+      sticky: {
+        title: '粘性请求',
+        hint: '已绑定账号的请求等它的绑定账号，不换号以保住提示缓存。排队名额已满或等满最长等待，直接返回 429，不换号。'
+      },
+      fallback: {
+        title: '非粘性请求',
+        hint: '没有绑定账号的请求。默认 0：账号全满时立即返回 429；两项都大于 0 才排队，排在负载最低的账号上。'
+      }
+    },
     hints: {
       max_attempts: '每个请求最多尝试的账号数（含首次，用于失败切换）。',
-      queue_sticky_max_waiting: '会话绑定的账号并发满时，每个账号最多几个请求排队等它，先来先得，不换号以保住提示缓存。排队已满时直接返回 429。0 表示不排队。',
-      queue_sticky_wait_seconds: '等绑定账号的最长时间，超时后返回 429，不换号，绑定不变。0 表示不排队。',
-      queue_fallback_max_waiting: '所有候选账号都满时，没有绑定账号的请求在每个账号上最多几个排队。默认 0，不排队，直接返回 429；与最长等待都大于 0 时才排队。',
-      queue_fallback_wait_seconds: '所有候选账号都满时的最长等待，超时返回 429。默认 0，不排队；与每账号最多排队数都大于 0 时才排队。',
       platform_call_timeout_ms:
         '两种单次调用的超时：插件对上游失败做错误分类；网关为请求读取“客户端中途断开时”的计费策略，超时读不到按准入估算计费。插件转发请求时自身的处理不限时间。',
       default_hook_timeout_ms: 'manifest 未设置超时的钩子使用此值。',
