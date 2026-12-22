@@ -1191,6 +1191,7 @@ type env struct {
 	plat      *fakePlatform
 	accounts  *fakeAccounts
 	slots     *fakeSlots
+	cslots    core.Slots // the cluster's Slots on mr (withClusterSlots), else slots
 	settler   *fakeSettler
 	pricer    *fakePricer
 	balance   *fakeBalance
@@ -1262,7 +1263,7 @@ func newEnv(t *testing.T, opts ...envOpt) *env {
 	}
 	e.gw = New(Deps{
 		Redis: e.rdb, Registry: e.reg, Node: fakeNode{}, Auth: e.auth, Pricer: e.pricer, Balance: e.balance,
-		Slots: e.slots, Accounts: e.accounts, Settler: e.settler,
+		Slots: cmp.Or[core.Slots](e.cslots, e.slots), Accounts: e.accounts, Settler: e.settler,
 		KeyWindows: ratelimit.NewMinute(e.rdb, "apikey"),
 		Config:     &config.Config{AllowPrivateUpstream: true}, Converters: e.conv,
 		Environment: fakeEnvironment{global: e.envGlobal},

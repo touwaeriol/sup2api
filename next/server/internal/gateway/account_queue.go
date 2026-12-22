@@ -9,12 +9,12 @@ import (
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
 )
 
-// Retry pace of a queueing request, as in the old gateway: frequent at first,
-// never in step with the others.
+// Pace of a queueing request asking for its account: the first in line about
+// every 100ms, each place behind it 100ms later, up to 500ms, never in step
+// with the others.
 const (
-	queueInitialBackoff = 100 * time.Millisecond
-	queueBackoffFactor  = 1.5
-	queueMaxBackoff     = 2 * time.Second
+	queuePollStep = 100 * time.Millisecond
+	queuePollMax  = 500 * time.Millisecond
 )
 
 // queueable says whether this request may wait for an account. A WebSocket
@@ -24,59 +24,78 @@ func (c *call) queueable() bool {
 	return !c.ep.WebSocket() && !strings.EqualFold(c.ep.Billing, "free") && !c.g.draining()
 }
 
-// nextQueueBackoff grows the wait by half with ±20 % jitter, within bounds.
-func (c *call) nextQueueBackoff(current time.Duration) time.Duration {
-	next := min(time.Duration(float64(current)*queueBackoffFactor), queueMaxBackoff)
-	jittered := time.Duration(float64(next) * (0.8 + c.g.randFloat()*0.4))
-	return max(min(jittered, queueMaxBackoff), queueInitialBackoff)
+// queuePoll is how long a request with ahead others before it waits before
+// asking again, with ±20 % jitter.
+func (c *call) queuePoll(ahead int) time.Duration {
+	d := min(time.Duration(ahead+1)*queuePollStep, queuePollMax)
+	return time.Duration(float64(d) * (0.8 + c.g.randFloat()*0.4))
 }
 
-// waitForAccount queues for ref's slot while the queue has room and until
-// timeout (docs/GATEWAY-CONCURRENCY-DESIGN.md §3). A request in the queue holds
-// a slot of kind AccountWaitSlots, so the count survives neither its release
-// nor its node's death.
-func (c *call) waitForAccount(ctx context.Context, ref *core.AccountRef, maxWaiting int, timeout time.Duration) (func(), bool) {
+// waitOutcome is how waiting for an account ended.
+type waitOutcome int
+
+const (
+	// waitSkipped: the request did not queue (queueing off, a WebSocket
+	// turn, a draining node, Redis failing), or left without an answer
+	// (the client went, the node began draining, the account began cooling
+	// down); the caller goes on as without a queue.
+	waitSkipped waitOutcome = iota
+	// waitGranted: the request holds the account's slots.
+	waitGranted
+	// waitGaveUp: the queue was full, or the wait ran out.
+	waitGaveUp
+)
+
+// waitForAccount queues for ref's slots while the queue has room and until
+// timeout (docs/GATEWAY-CONCURRENCY-DESIGN.md §3). The queue hands the slots
+// out in arrival order across nodes (core.AccountQueue); the request holds a
+// slot of kind AccountWaitSlots while it waits, so the count survives neither
+// its release nor its node's death.
+func (c *call) waitForAccount(ctx context.Context, ref *core.AccountRef, maxWaiting int, timeout time.Duration) (func(), waitOutcome) {
 	if maxWaiting <= 0 || timeout <= 0 || c.queueWaited || !c.queueable() {
-		return nil, false
+		return nil, waitSkipped
 	}
-	_, leave, ok, err := core.AcquireSlot(ctx, c.g.d.Slots, core.AccountWaitSlots, ref.ID, maxWaiting, c.rid)
+	ticket, ok, err := core.JoinAccountQueue(ctx, c.g.d.Slots, c.accountSlots(ref), maxWaiting)
 	if err != nil {
 		slog.WarnContext(ctx, "gateway: join account queue", "account", ref.ID, "err", err)
-		return nil, false
+		return nil, waitSkipped
 	}
 	if !ok {
-		return nil, false
+		return nil, waitGaveUp
 	}
-	defer leave()
+	defer ticket.Leave()
 	started := c.g.now()
 	expired := time.NewTimer(timeout)
 	defer expired.Stop()
-	backoff := queueInitialBackoff
-	retry := time.NewTimer(backoff)
+	retry := time.NewTimer(c.queuePoll(0))
 	defer retry.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return nil, false
+			return nil, waitSkipped
 		case <-expired.C:
 			c.queueWaited = true
-			return nil, false
+			return nil, waitGaveUp
 		case <-retry.C:
 		}
 		if c.g.draining() {
-			return nil, false
+			return nil, waitSkipped
 		}
-		if release, ok := c.acquireAccount(ctx, ref); ok {
+		leaseCtx, release, res, ahead, err := ticket.Take(ctx)
+		if err != nil {
+			slog.WarnContext(ctx, "gateway: take queued account", "account", ref.ID, "err", err)
+		}
+		if res == core.Taken {
 			// It may have started cooling down during the wait.
 			if cooling, err := c.g.d.Accounts.IsCoolingDown(ctx, ref.ID); err == nil && cooling {
 				release()
-				return nil, false
+				return nil, waitSkipped
 			}
+			c.slotCtx = leaseCtx
 			slog.InfoContext(ctx, "gateway: queued for account", "request_id", c.rid, "account", ref.ID, "waited_ms", c.g.now().Sub(started).Milliseconds())
-			return release, true
+			return release, waitGranted
 		}
-		backoff = c.nextQueueBackoff(backoff)
-		retry.Reset(backoff)
+		retry.Reset(c.queuePoll(ahead))
 	}
 }
 

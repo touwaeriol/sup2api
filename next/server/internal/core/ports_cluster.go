@@ -256,3 +256,99 @@ func AcquireSlot(ctx context.Context, slots Slots, kind string, id int64, limit 
 	release, ok, err := slots.Acquire(ctx, kind, id, limit, requestID)
 	return ctx, release, ok, err
 }
+
+// SlotSpec is one concurrency slot a request takes on an account.
+type SlotSpec struct {
+	Kind  string
+	Limit int // <= 0 = uncapped
+}
+
+// AccountSlots are the slots one request takes on an account, all or none.
+// Slots[0] is the account's own ("account"); the others are those of its
+// model (the model list's cap, the per-model count).
+type AccountSlots struct {
+	AccountID int64
+	RequestID string
+	Slots     []SlotSpec
+	// Barge takes the slots whoever queues for the account: a later turn of
+	// an open WebSocket connection, which cannot move to another account.
+	Barge bool
+}
+
+// TakeResult is the outcome of taking an account's slots.
+type TakeResult int
+
+const (
+	Taken      TakeResult = iota
+	TakeFull              // one of the slots is at its cap
+	TakeQueued            // there is room, but it belongs to requests queueing before this one
+)
+
+// AccountQueue hands out an account's slots in the order requests arrive,
+// across nodes (docs/GATEWAY-CONCURRENCY-DESIGN.md §3.6).
+type AccountQueue interface {
+	Slots
+	// TakeAccount takes req's slots unless one is full or requests queueing
+	// for the account could take them now.
+	TakeAccount(ctx context.Context, req AccountSlots) (context.Context, func(), TakeResult, error)
+	// JoinAccountQueue puts req at the end of the account's queue; ok is false
+	// when maxWaiting requests already wait there.
+	JoinAccountQueue(ctx context.Context, req AccountSlots, maxWaiting int) (t QueueTicket, ok bool, err error)
+}
+
+// QueueTicket is a request's place in an account's queue.
+type QueueTicket interface {
+	// Take takes the request's slots when no one ahead could take them;
+	// taking them leaves the queue. ahead counts the requests still ahead.
+	Take(ctx context.Context) (leaseCtx context.Context, release func(), res TakeResult, ahead int, err error)
+	// Leave gives up the place; it may be called again, or after Take.
+	Leave()
+}
+
+// TakeAccount takes req's slots through the account queue when slots has one;
+// simple test limiters take them one by one, with no queue.
+func TakeAccount(ctx context.Context, slots Slots, req AccountSlots) (context.Context, func(), TakeResult, error) {
+	if q, ok := slots.(AccountQueue); ok {
+		return q.TakeAccount(ctx, req)
+	}
+	release := func() {}
+	for _, spec := range req.Slots {
+		leaseCtx, releaseSlot, ok, err := AcquireSlot(ctx, slots, spec.Kind, req.AccountID, spec.Limit, req.RequestID)
+		if err != nil || !ok {
+			release()
+			return ctx, nil, TakeFull, err
+		}
+		releaseOuter := release
+		ctx, release = leaseCtx, func() { releaseSlot(); releaseOuter() }
+	}
+	return ctx, release, Taken, nil
+}
+
+// JoinAccountQueue joins the account queue when slots has one; a simple test
+// limiter only counts the waiting request (AccountWaitSlots), in no order.
+func JoinAccountQueue(ctx context.Context, slots Slots, req AccountSlots, maxWaiting int) (QueueTicket, bool, error) {
+	if q, ok := slots.(AccountQueue); ok {
+		return q.JoinAccountQueue(ctx, req, maxWaiting)
+	}
+	_, leave, ok, err := AcquireSlot(ctx, slots, AccountWaitSlots, req.AccountID, maxWaiting, req.RequestID)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	return &countedTicket{slots: slots, req: req, leave: leave}, true, nil
+}
+
+type countedTicket struct {
+	slots Slots
+	req   AccountSlots
+	leave func()
+}
+
+func (t *countedTicket) Take(ctx context.Context) (context.Context, func(), TakeResult, int, error) {
+	leaseCtx, release, res, err := TakeAccount(ctx, t.slots, t.req)
+	if res == Taken {
+		t.leave()
+	}
+	return leaseCtx, release, res, 0, err
+}
+
+func (t *countedTicket) Leave() { t.leave() }

@@ -49,7 +49,10 @@ type GatewaySettings struct {
 	// either number turns that queue off. The fallback queue is off by
 	// default (user decision 2026-12-22): a request without a bound account
 	// gets 429 at once when every candidate is full; only a bound sticky
-	// request waits.
+	// request waits. Waiters are served first come first served across nodes;
+	// a sticky request that finds the queue full or waits out
+	// QueueStickyWaitSeconds gets 429, keeping its binding, whatever the
+	// rule's on_failure.
 	QueueStickyMaxWaiting   int `json:"queue_sticky_max_waiting"`
 	QueueStickyWaitSeconds  int `json:"queue_sticky_wait_seconds"`
 	QueueFallbackMaxWaiting int `json:"queue_fallback_max_waiting"`

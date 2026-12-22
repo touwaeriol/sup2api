@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
@@ -130,13 +129,10 @@ func (s *Slots) Acquire(ctx context.Context, kind string, id int64, limit int, r
 }
 
 func (s *Slots) AcquireLease(ctx context.Context, kind string, id int64, limit int, requestID string) (context.Context, func(), bool, error) {
-	if requestID == "" {
-		requestID = uuid.NewString()
-	}
 	key := SlotKey(kind, id)
 	// Each acquisition has its own identity: releasing an earlier attempt
 	// can never remove a later lease of the same request and account.
-	member := s.node.BootID() + ":" + requestID + ":" + uuid.NewString()
+	member := s.member(requestID)
 	n, err := acquireScript.Run(ctx, s.rdb, []string{key},
 		sharedClockOverride(s.opts.Now), s.opts.TTL.Milliseconds(), limit, member,
 	).Int()
@@ -146,28 +142,57 @@ func (s *Slots) AcquireLease(ctx context.Context, kind string, id int64, limit i
 	if n != 1 {
 		return ctx, func() {}, false, nil
 	}
+	leaseCtx, release := s.hold(ctx, slotID{key, member})
+	return leaseCtx, release, true, nil
+}
+
+// hold keeps the slots just added refreshed until the returned release, which
+// removes them; the context ends with the release.
+func (s *Slots) hold(ctx context.Context, ids ...slotID) (context.Context, func()) {
 	leaseCtx, cancel := context.WithCancelCause(ctx)
-	ident := slotID{key, member}
 	s.mu.Lock()
-	s.held[ident] = struct{}{}
+	for _, id := range ids {
+		s.held[id] = struct{}{}
+	}
 	s.mu.Unlock()
 	var once sync.Once
 	return leaseCtx, func() {
 		once.Do(func() {
-			s.mu.Lock()
-			delete(s.held, ident)
-			s.mu.Unlock()
+			for _, id := range ids {
+				s.unhold(id)
+			}
 			cancel(context.Canceled)
 			rctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			if err := s.rdb.ZRem(rctx, key, member).Err(); err != nil {
-				s.log.Warn("slot release failed, will retry", "key", key, "err", err)
-				s.mu.Lock()
-				s.unreleased[ident] = time.Now().Add(s.opts.TTL)
-				s.mu.Unlock()
+			cmds, _ := s.rdb.Pipelined(rctx, func(p redis.Pipeliner) error {
+				for _, id := range ids {
+					p.ZRem(rctx, id.key, id.member)
+				}
+				return nil
+			})
+			for i, id := range ids {
+				if i >= len(cmds) || cmds[i].Err() != nil {
+					s.log.Warn("slot release failed, will retry", "key", id.key)
+					s.releaseLater(id)
+				}
 			}
 		})
-	}, true, nil
+	}
+}
+
+// unhold stops refreshing id.
+func (s *Slots) unhold(id slotID) {
+	s.mu.Lock()
+	delete(s.held, id)
+	s.mu.Unlock()
+}
+
+// releaseLater has the refresh loop remove id, whose removal failed, until it
+// expires by itself.
+func (s *Slots) releaseLater(id slotID) {
+	s.mu.Lock()
+	s.unreleased[id] = time.Now().Add(s.opts.TTL)
+	s.mu.Unlock()
 }
 
 // InUse counts unexpired slots of (kind, id).

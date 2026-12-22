@@ -134,8 +134,8 @@ export default {
     },
     hints: {
       max_attempts: 'Accounts tried per request, including the first attempt (failover).',
-      queue_sticky_max_waiting: 'How many requests per account may wait for a session\'s bound account when it is full, staying on it to keep the prompt cache. 0 turns this queue off.',
-      queue_sticky_wait_seconds: 'Longest wait for the bound account; after it the sticky rule switches account or answers 429. 0 turns this queue off.',
+      queue_sticky_max_waiting: 'How many requests per account may wait for a session\'s bound account when it is full, first come first served, staying on it to keep the prompt cache. When the queue is full the request gets 429. 0 turns this queue off.',
+      queue_sticky_wait_seconds: 'Longest wait for the bound account; after it the request gets 429, staying bound to the account. 0 turns this queue off.',
       queue_fallback_max_waiting: 'How many requests without a bound account may queue per account when every candidate is full. Default 0: no queue, 429 at once; it queues only when this and the longest wait are both above 0.',
       queue_fallback_wait_seconds: 'Longest wait when every candidate is full; after it the request gets 429. Default 0: no queue; it queues only when this and the max queued per account are both above 0.',
       platform_call_timeout_ms:

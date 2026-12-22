@@ -477,7 +477,7 @@ func (c *call) preferredAccount(ctx context.Context, cands []core.AccountRef, ex
 		if !c.routed(ref) || !c.usable(ctx, ref) {
 			return nil, nil
 		}
-		if release, ok := c.acquireAccount(ctx, ref); ok {
+		if release, res := c.acquireAccount(ctx, ref); res == core.Taken {
 			return ref, release
 		}
 		return nil, nil

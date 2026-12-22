@@ -169,36 +169,42 @@ func TestStickyRequestWaitsForItsAccount(t *testing.T) {
 	e.awaitSlots(t, core.AccountWaitSlots+":"+id, 0)
 }
 
-func TestStickyQueueTimeoutMovesOn(t *testing.T) {
-	e := newEnv(t)
-	e.enableSticky(onFailureFailover)
-	e.setSettings(queueSettings(func(g *GatewaySettings) { g.QueueStickyWaitSeconds = 1 }), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
-	id, key := bindSession(t, e, "s1")
-	e.setSlots("account:"+id, 1, 1)
-	started := time.Now()
-	r := e.messages(withSession(body(testModel, false), "s1"))
-	if r.status != 200 || time.Since(started) < time.Second {
-		t.Fatalf("%d after %v: %s", r.status, time.Since(started), r.body)
+// A bound request that queued for its account and could not get in answers
+// 429 under either rule, sends nothing upstream and keeps the binding: once
+// the account has room, the session's next request goes to it.
+func TestStickyQueueGivesUpWith429(t *testing.T) {
+	cases := map[string]func(*GatewaySettings){
+		"wait ran out": func(g *GatewaySettings) { g.QueueStickyWaitSeconds = 1 },
+		"queue full":   func(g *GatewaySettings) { g.QueueStickyMaxWaiting = 1 },
 	}
-	if k := e.up.keys(); k[len(k)-1] == key {
-		t.Fatalf("served by the full account: %v", k)
-	}
-}
-
-func TestStickyQueueFullMovesOnAtOnce(t *testing.T) {
-	e := newEnv(t)
-	e.enableSticky(onFailureFailover)
-	e.setSettings(queueSettings(func(g *GatewaySettings) { g.QueueStickyMaxWaiting = 1 }), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
-	id, key := bindSession(t, e, "s1")
-	e.setSlots("account:"+id, 1, 1)
-	e.setSlots(core.AccountWaitSlots+":"+id, 1, 0)
-	started := time.Now()
-	r := e.messages(withSession(body(testModel, false), "s1"))
-	if r.status != 200 || time.Since(started) > 2*time.Second {
-		t.Fatalf("%d after %v: %s", r.status, time.Since(started), r.body)
-	}
-	if k := e.up.keys(); k[len(k)-1] == key {
-		t.Fatalf("served by the full account: %v", k)
+	for name, mutate := range cases {
+		for _, rule := range []string{onFailureFailover, onFailureStick} {
+			t.Run(name+"/"+rule, func(t *testing.T) {
+				e := newEnv(t)
+				e.enableSticky(rule)
+				e.setSettings(queueSettings(mutate), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
+				id, key := bindSession(t, e, "s1")
+				e.setSlots("account:"+id, 1, 1)
+				e.setSlots(core.AccountWaitSlots+":"+id, 1, 0)
+				if name == "wait ran out" {
+					e.setSlots(core.AccountWaitSlots+":"+id, 0, 0)
+				}
+				if r := e.messages(withSession(body(testModel, false), "s1")); r.status != 429 {
+					t.Fatalf("%d %s", r.status, r.body)
+				}
+				if k := e.up.keys(); len(k) != 1 {
+					t.Fatalf("upstream calls %v", k)
+				}
+				e.awaitSlots(t, core.AccountWaitSlots+":"+id, map[string]int{"queue full": 1}[name])
+				e.setSlots("account:"+id, 0, 0)
+				if r := e.messages(withSession(body(testModel, false), "s1")); r.status != 200 {
+					t.Fatalf("next request: %d %s", r.status, r.body)
+				}
+				if k := e.up.keys(); len(k) != 2 || k[1] != key {
+					t.Fatalf("served by %v, want %s", k, key)
+				}
+			})
+		}
 	}
 }
 
@@ -323,8 +329,8 @@ func TestLeavingTheQueueWhenTheClientGoes(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan bool, 1)
 	go func() {
-		_, ok := c.waitForAccount(ctx, &core.AccountRef{ID: 7, MaxConcurrency: 1}, 3, time.Minute)
-		done <- ok
+		_, w := c.waitForAccount(ctx, &core.AccountRef{ID: 7, MaxConcurrency: 1}, 3, time.Minute)
+		done <- w == waitGranted
 	}()
 	e.awaitSlots(t, core.AccountWaitSlots+":7", 1)
 	cancel()

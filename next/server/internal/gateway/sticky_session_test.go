@@ -84,12 +84,18 @@ func TestStickySessionStaysTogether(t *testing.T) {
 	})
 
 	t.Run("a new session is not bound to an account being queued for", func(t *testing.T) {
-		e := newEnv(t)
+		e := newEnv(t, withClusterSlots)
 		e.enableSticky(onFailureFailover)
 		e.accounts.set(1, func(acc *core.Account) { acc.Priority = 99 })
 		e.accounts.set(2, func(acc *core.Account) { acc.Priority = 98 })
 		e.accounts.set(3, func(acc *core.Account) { acc.Priority = 97 })
-		e.setSlots(core.AccountWaitSlots+":1", 1, 0)
+		// Someone queues for account 1, which has room for it.
+		ticket, ok, err := core.JoinAccountQueue(t.Context(), e.cslots,
+			core.AccountSlots{AccountID: 1, RequestID: "waiter", Slots: []core.SlotSpec{{Kind: "account", Limit: 1}}}, 8)
+		if err != nil || !ok {
+			t.Fatal(ok, err)
+		}
+		defer ticket.Leave()
 		if r := e.messages(sess); r.status != 200 {
 			t.Fatalf("%d %s", r.status, r.body)
 		}

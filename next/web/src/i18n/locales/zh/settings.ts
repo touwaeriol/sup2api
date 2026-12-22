@@ -133,8 +133,8 @@ export default {
     },
     hints: {
       max_attempts: '每个请求最多尝试的账号数（含首次，用于失败切换）。',
-      queue_sticky_max_waiting: '会话绑定的账号并发满时，每个账号最多几个请求排队等它，不换号以保住提示缓存。0 表示不排队。',
-      queue_sticky_wait_seconds: '等绑定账号的最长时间，超时后按粘性规则换号或返回 429。0 表示不排队。',
+      queue_sticky_max_waiting: '会话绑定的账号并发满时，每个账号最多几个请求排队等它，先来先得，不换号以保住提示缓存。排队已满时直接返回 429。0 表示不排队。',
+      queue_sticky_wait_seconds: '等绑定账号的最长时间，超时后返回 429，不换号，绑定不变。0 表示不排队。',
       queue_fallback_max_waiting: '所有候选账号都满时，没有绑定账号的请求在每个账号上最多几个排队。默认 0，不排队，直接返回 429；与最长等待都大于 0 时才排队。',
       queue_fallback_wait_seconds: '所有候选账号都满时的最长等待，超时返回 429。默认 0，不排队；与每账号最多排队数都大于 0 时才排队。',
       platform_call_timeout_ms:
