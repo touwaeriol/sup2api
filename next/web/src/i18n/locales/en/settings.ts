@@ -136,8 +136,8 @@ export default {
       max_attempts: 'Accounts tried per request, including the first attempt (failover).',
       queue_sticky_max_waiting: 'How many requests per account may wait for a session\'s bound account when it is full, staying on it to keep the prompt cache. 0 turns this queue off.',
       queue_sticky_wait_seconds: 'Longest wait for the bound account; after it the sticky rule switches account or answers 429. 0 turns this queue off.',
-      queue_fallback_max_waiting: 'How many requests per account may queue when every candidate is full. 0 answers 429 at once.',
-      queue_fallback_wait_seconds: 'Longest wait when every candidate is full; after it the request gets 429. 0 turns this queue off.',
+      queue_fallback_max_waiting: 'How many requests without a bound account may queue per account when every candidate is full. Default 0: no queue, 429 at once; it queues only when this and the longest wait are both above 0.',
+      queue_fallback_wait_seconds: 'Longest wait when every candidate is full; after it the request gets 429. Default 0: no queue; it queues only when this and the max queued per account are both above 0.',
       platform_call_timeout_ms:
         'Timeout of two kinds of single call: a plugin classifying a failed upstream request, and the gateway reading the billing policy "When the client disconnects mid-response" for a request (if it cannot be read in time, the request is billed the admission estimate). A plugin\'s own processing while forwarding a request has no time limit.',
       default_hook_timeout_ms: 'Used by hooks whose manifest sets no timeout.',

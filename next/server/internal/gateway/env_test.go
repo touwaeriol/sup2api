@@ -777,6 +777,7 @@ type fakeSlots struct {
 	mu     sync.Mutex
 	inUse  map[string]int
 	limits map[string]int // overrides the requested limit
+	peak   map[string]int // the most ever held through Acquire
 }
 
 func (s *fakeSlots) Acquire(_ context.Context, kind string, id int64, limit int, _ string) (func(), bool, error) {
@@ -790,6 +791,10 @@ func (s *fakeSlots) Acquire(_ context.Context, kind string, id int64, limit int,
 		return nil, false, nil
 	}
 	s.inUse[k]++
+	if s.peak == nil {
+		s.peak = map[string]int{}
+	}
+	s.peak[k] = max(s.peak[k], s.inUse[k])
 	var once sync.Once
 	return func() {
 		once.Do(func() {

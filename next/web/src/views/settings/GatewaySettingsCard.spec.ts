@@ -16,10 +16,10 @@ const saved = {
   platform_call_timeout_ms: 2000,
   default_hook_timeout_ms: 300,
   platform_hotpath_timeout_ms: 300,
-  queue_sticky_max_waiting: 3,
+  queue_sticky_max_waiting: 8,
   queue_sticky_wait_seconds: 120,
-  queue_fallback_max_waiting: 100,
-  queue_fallback_wait_seconds: 30,
+  queue_fallback_max_waiting: 0,
+  queue_fallback_wait_seconds: 0,
   claude_max_tokens: { enabled: true, models: { default: 16000, 'claude-x': 4096 } },
   media_download_max_mb: 32,
   max_request_body_mb: 256

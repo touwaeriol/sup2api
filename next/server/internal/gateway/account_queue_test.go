@@ -59,6 +59,93 @@ func queueSettings(mutate func(*GatewaySettings)) GatewaySettings {
 	return gw
 }
 
+// fallbackQueue turns on the all-full queue, off by default, with its former
+// defaults.
+func fallbackQueue(g *GatewaySettings) {
+	g.QueueFallbackMaxWaiting, g.QueueFallbackWaitSecond = 100, 30
+}
+
+// assertNeverQueued fails if any request ever took a place in an account's
+// queue.
+func (e *env) assertNeverQueued(t *testing.T) {
+	t.Helper()
+	e.slots.mu.Lock()
+	defer e.slots.mu.Unlock()
+	for k, n := range e.slots.peak {
+		if strings.HasPrefix(k, core.AccountWaitSlots+":") && n != 0 {
+			t.Fatalf("%s reached %d", k, n)
+		}
+	}
+}
+
+// With the default settings, a request that has no bound account gets 429 at
+// once when every account is full, session or not; a bound sticky request
+// still waits for its account.
+func TestDefaultAllFullAnswers429WithoutQueueing(t *testing.T) {
+	t.Run("no session", func(t *testing.T) {
+		e := newEnv(t)
+		e.setSettings(queueSettings(nil), StickySettings{})
+		fillAll(e, 1, 1)
+		started := time.Now()
+		if r := e.messages(body(testModel, false)); r.status != 429 || time.Since(started) > 2*time.Second {
+			t.Fatalf("%d after %v: %s", r.status, time.Since(started), r.body)
+		}
+		e.assertNeverQueued(t)
+		if n := len(e.up.keys()); n != 0 {
+			t.Fatalf("upstream calls %d", n)
+		}
+	})
+	t.Run("unbound session", func(t *testing.T) {
+		e := newEnv(t)
+		e.enableSticky(onFailureFailover)
+		e.setSettings(queueSettings(nil), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
+		fillAll(e, 1, 1)
+		started := time.Now()
+		if r := e.messages(withSession(body(testModel, false), "new")); r.status != 429 || time.Since(started) > 2*time.Second {
+			t.Fatalf("%d after %v: %s", r.status, time.Since(started), r.body)
+		}
+		e.assertNeverQueued(t)
+		if n := len(e.up.keys()); n != 0 {
+			t.Fatalf("upstream calls %d", n)
+		}
+	})
+	t.Run("bound session waits", func(t *testing.T) {
+		e := newEnv(t)
+		e.enableSticky(onFailureFailover)
+		e.setSettings(queueSettings(nil), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
+		id, key := bindSession(t, e, "s1")
+		fillAll(e, 1, 1)
+		done := make(chan result, 1)
+		go func() { done <- e.messages(withSession(body(testModel, false), "s1")) }()
+		e.awaitSlots(t, core.AccountWaitSlots+":"+id, 1)
+		e.setSlots("account:"+id, 0, 0)
+		r := <-done
+		if r.status != 200 {
+			t.Fatalf("%d %s", r.status, r.body)
+		}
+		if k := e.up.keys(); len(k) != 2 || k[1] != key {
+			t.Fatalf("served by %v, want %s", k, key)
+		}
+		e.awaitSlots(t, core.AccountWaitSlots+":"+id, 0)
+	})
+	t.Run("bound session, its queue full", func(t *testing.T) {
+		e := newEnv(t)
+		e.enableSticky(onFailureFailover)
+		e.setSettings(queueSettings(nil), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
+		id, _ := bindSession(t, e, "s1")
+		fillAll(e, 1, 1)
+		e.setSlots(core.AccountWaitSlots+":"+id, defaultGatewaySettings().QueueStickyMaxWaiting, 0)
+		started := time.Now()
+		if r := e.messages(withSession(body(testModel, false), "s1")); r.status != 429 || time.Since(started) > 2*time.Second {
+			t.Fatalf("%d after %v: %s", r.status, time.Since(started), r.body)
+		}
+		e.assertNeverQueued(t)
+		if n := len(e.up.keys()); n != 1 {
+			t.Fatalf("upstream calls %d", n)
+		}
+	})
+}
+
 func TestStickyRequestWaitsForItsAccount(t *testing.T) {
 	e := newEnv(t)
 	e.enableSticky(onFailureFailover)
@@ -159,7 +246,7 @@ func fillAll(e *env, inUse, limit int) {
 
 func TestAllFullQueuesOnTheLeastLoaded(t *testing.T) {
 	e := newEnv(t)
-	e.setSettings(queueSettings(nil), StickySettings{})
+	e.setSettings(queueSettings(fallbackQueue), StickySettings{})
 	for id, c := range map[int64]int{1: 2, 2: 1, 3: 2} {
 		e.accounts.set(id, func(acc *core.Account) { acc.MaxConcurrency, acc.Priority = c, 99 })
 		e.setSlots("account:"+itoa(id), c, 0)
@@ -184,7 +271,7 @@ func TestAllFullQueuesOnTheLeastLoaded(t *testing.T) {
 func TestAllFullGivesUp(t *testing.T) {
 	t.Run("after the wait", func(t *testing.T) {
 		e := newEnv(t)
-		e.setSettings(queueSettings(func(g *GatewaySettings) { g.QueueFallbackWaitSecond = 1 }), StickySettings{})
+		e.setSettings(queueSettings(func(g *GatewaySettings) { fallbackQueue(g); g.QueueFallbackWaitSecond = 1 }), StickySettings{})
 		fillAll(e, 1, 1)
 		started := time.Now()
 		if r := e.messages(body(testModel, false)); r.status != 429 || time.Since(started) < time.Second {
@@ -193,7 +280,7 @@ func TestAllFullGivesUp(t *testing.T) {
 	})
 	t.Run("queue full", func(t *testing.T) {
 		e := newEnv(t)
-		e.setSettings(queueSettings(func(g *GatewaySettings) { g.QueueFallbackMaxWaiting = 1 }), StickySettings{})
+		e.setSettings(queueSettings(func(g *GatewaySettings) { fallbackQueue(g); g.QueueFallbackMaxWaiting = 1 }), StickySettings{})
 		fillAll(e, 1, 1)
 		for _, id := range []string{"1", "2", "3"} {
 			e.setSlots(core.AccountWaitSlots+":"+id, 1, 0)
@@ -218,7 +305,7 @@ func TestRateLimitedAccountsDoNotQueue(t *testing.T) {
 	lim := newFakeLimiter()
 	e := newEnv(t)
 	e.gw.d.Limiter = lim
-	e.setSettings(queueSettings(nil), StickySettings{})
+	e.setSettings(queueSettings(fallbackQueue), StickySettings{})
 	for _, id := range []int64{1, 2, 3} {
 		e.accounts.set(id, func(acc *core.Account) { acc.RPMLimit = 1 })
 		lim.exhausted[id] = true
