@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"slices"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,13 +39,13 @@ func (q *countedQueue) Acquire(ctx context.Context, c core.AccountClaim) (core.A
 	return q.AccountQueue.Acquire(ctx, c)
 }
 
-func (q *countedQueue) Queued(ctx context.Context) (map[int64]bool, error) {
+func (q *countedQueue) Waiting(ctx context.Context) (map[int64]int, error) {
 	q.lists.Add(1)
-	return q.AccountQueue.Queued(ctx)
+	return q.AccountQueue.Waiting(ctx)
 }
 
-// TestPickScale measures one request picking among 1000 accounts of one
-// priority, each taking one request at a time: its latency through the
+// TestPickScale measures one request picking among 1000 accounts (or
+// SUB2API_PICK_SCALE_ACCOUNTS) of one priority, each taking one request at a time: its latency through the
 // gateway (local HTTP and upstream included) and the account queue's work, in
 // four states of the accounts. It only reports. Off by default:
 //
@@ -57,7 +58,11 @@ func TestPickScale(t *testing.T) {
 	if os.Getenv("SUB2API_PICK_SCALE") == "" {
 		t.Skip("set SUB2API_PICK_SCALE=1 to measure")
 	}
-	const accounts, requests = 1000, 200
+	const requests = 200
+	accounts := int64(1000)
+	if n, err := strconv.ParseInt(os.Getenv("SUB2API_PICK_SCALE_ACCOUNTS"), 10, 64); err == nil && n > 3 {
+		accounts = n
+	}
 	rdb := scaleRedis(t)
 	trips := &roundTrips{}
 	rdb.AddHook(trips)
@@ -74,7 +79,7 @@ func TestPickScale(t *testing.T) {
 			e.accounts.set(id, func(acc *core.Account) { acc.Priority, acc.MaxConcurrency = 50, 1 })
 		}
 	})
-	ids := make([]int64, accounts)
+	ids := make([]int64, int(accounts))
 	for i := range ids {
 		ids[i] = int64(i + 1)
 	}
@@ -93,12 +98,15 @@ func TestPickScale(t *testing.T) {
 	}
 	var waiters []core.AccountClaim
 	// The first accounts in the pick's order, so that leaving them out shows.
+	// Each is free again once its waiter is in line.
 	queueFor := func(n int) {
 		for _, id := range ids[:n] {
-			c := core.AccountClaim{ID: fmt.Sprint("waiter-", id), AccountID: id, Slots: []core.SlotSpec{{Kind: "account", Limit: 1}}}
-			if _, ok, err := queue.Join(ctx, c, 8); err != nil || !ok {
-				t.Fatal(ok, err)
+			release, _, _ := slots.Acquire(ctx, "account", id, 1, "outside")
+			c := core.AccountClaim{ID: fmt.Sprint("waiter-", id), AccountID: id, Slots: []core.SlotSpec{{Kind: "account", Limit: 1}}, MaxWaiting: 8}
+			if adm, err := queue.Acquire(ctx, c); err != nil || adm.Ticket == 0 {
+				t.Fatal(adm, err)
 			}
+			release()
 			waiters = append(waiters, c)
 		}
 	}
@@ -117,8 +125,8 @@ func TestPickScale(t *testing.T) {
 	}{
 		{"all idle", func() {}},
 		{"10 queued for", func() { queueFor(10) }},
-		{"95% full", func() { occupy(950) }},
-		{"all full", func() { occupy(accounts) }},
+		{"95% full", func() { occupy(int(accounts) * 95 / 100) }},
+		{"all full", func() { occupy(int(accounts)) }},
 	}
 	t.Logf("%d accounts, %d requests per case, Redis %s", accounts, requests, rdb.Options().Addr)
 	t.Logf("%-14s %8s %8s %8s %10s %10s %10s", "case", "p50", "p95", "mean", "acquires", "lists", "redis rt")
