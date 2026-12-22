@@ -2,9 +2,13 @@ package gateway
 
 import (
 	"context"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/tidwall/gjson"
 
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/cluster"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
@@ -44,6 +48,28 @@ func (e *env) queueFor(id int64) {
 	}
 	waiter.Ticket = adm.Ticket
 	e.t.Cleanup(func() { e.cqueue.Leave(waiter) })
+}
+
+// tagged is b with its message text set to tag, which the upstream records.
+func tagged(b map[string]any, tag string) map[string]any {
+	b["messages"] = []any{map[string]any{"role": "user", "content": tag}}
+	return b
+}
+
+// arrivals are the tags among tags in the order their requests reached the
+// upstream. An account taking one request at a time is held by the request
+// there, so this is the order the queue granted it in; the order the clients
+// got their answers is not: the slot goes back before the answer is read.
+func (u *upstream) arrivals(tags ...string) []string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	var out []string
+	for _, c := range u.calls {
+		if tag := gjson.GetBytes(c.body, "messages.0.content").String(); slices.Contains(tags, tag) {
+			out = append(out, tag)
+		}
+	}
+	return out
 }
 
 // assertIdle checks no account is in use or queued for, and no queue record
@@ -124,24 +150,22 @@ func TestStickyQueueIsFirstComeFirstServed(t *testing.T) {
 		bindSession(t, e, s)
 	}
 	free := e.occupy(1)
-	order := make(chan string, len(sessions))
+	var wg sync.WaitGroup
 	for i, s := range sessions {
-		go func() {
-			if r := e.messages(withSession(body(testModel, false), s)); r.status != 200 {
+		wg.Go(func() {
+			if r := e.messages(tagged(withSession(body(testModel, false), s), s)); r.status != 200 {
 				t.Errorf("%s: %d %s", s, r.status, r.body)
 			}
-			order <- s
-		}()
+		})
 		e.awaitWaiting(t, "1", i+1)
 		if i == 0 {
 			time.Sleep(2200 * time.Millisecond) // the first in line checks less often under the old backoff
 		}
 	}
 	free()
-	for _, want := range sessions {
-		if got := <-order; got != want {
-			t.Fatalf("served %s before %s", got, want)
-		}
+	wg.Wait()
+	if got := e.up.arrivals(sessions...); !slices.Equal(got, sessions) {
+		t.Fatalf("served in order %v, want %v", got, sessions)
 	}
 	e.assertIdle()
 }
@@ -152,21 +176,20 @@ func TestFallbackQueueIsFirstComeFirstServed(t *testing.T) {
 	e := newEnv(t, withClusterQueue)
 	e.setSettings(queueSettings(fallbackQueue), StickySettings{})
 	frees := []func(){e.occupy(1), e.occupy(2), e.occupy(3)}
-	order := make(chan int, 3)
-	for i := range 3 {
-		go func() {
-			if r := e.messages(body(testModel, false)); r.status != 200 {
-				t.Errorf("request %d: %d %s", i, r.status, r.body)
+	tags := []string{"r0", "r1", "r2"}
+	var wg sync.WaitGroup
+	for i, tag := range tags {
+		wg.Go(func() {
+			if r := e.messages(tagged(body(testModel, false), tag)); r.status != 200 {
+				t.Errorf("%s: %d %s", tag, r.status, r.body)
 			}
-			order <- i
-		}()
+		})
 		e.awaitWaiting(t, "1", i+1)
 	}
 	frees[0]()
-	for want := range 3 {
-		if got := <-order; got != want {
-			t.Fatalf("served request %d before %d", got, want)
-		}
+	wg.Wait()
+	if got := e.up.arrivals(tags...); !slices.Equal(got, tags) {
+		t.Fatalf("served in order %v, want %v", got, tags)
 	}
 	frees[1]()
 	frees[2]()
