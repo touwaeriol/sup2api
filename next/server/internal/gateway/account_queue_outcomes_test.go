@@ -142,6 +142,9 @@ func TestClientGoneWhileQueueingEndsTheRequest(t *testing.T) {
 	cancel()
 	<-done
 	e.awaitWaiting(t, id, 0)
+	if rec := e.record(); rec.Success || rec.ErrorType != errTypeClientCanceled || rec.StatusCode != statusClientClosed {
+		t.Fatalf("recorded %v %q %d, want a canceled request", rec.Success, rec.ErrorType, rec.StatusCode)
+	}
 	for _, other := range []string{"1", "2", "3"} {
 		if n := e.asked(other); other != id && n > 0 {
 			t.Fatalf("account %s asked %d times after the client left", other, n)

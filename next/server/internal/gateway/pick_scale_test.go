@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -132,7 +133,7 @@ func TestPickScale(t *testing.T) {
 		{"all full", func() { occupy(int(accounts)) }},
 	}
 	t.Logf("%d accounts, %d requests per case, Redis %s", accounts, requests, rdb.Options().Addr)
-	t.Logf("%-14s %8s %8s %8s %10s %10s %10s", "case", "p50", "p95", "mean", "acquires", "lists", "redis rt")
+	t.Logf("%-14s %8s %8s %8s %10s %10s %10s %12s", "case", "p50", "p95", "mean", "acquires", "lists", "redis rt", "script us/req")
 	for _, tc := range cases {
 		tc.setup()
 		// The waiters do not ask again: the case ends before they go stale.
@@ -140,6 +141,7 @@ func TestPickScale(t *testing.T) {
 		trips.n.Store(0)
 		queue.acquires.Store(0)
 		queue.lists.Store(0)
+		usec := redisUsec(t, rdb)
 		for range requests {
 			started := time.Now()
 			r := e.messages(body(testModel, false))
@@ -155,8 +157,9 @@ func TestPickScale(t *testing.T) {
 			sum += d
 		}
 		per := func(n int64) string { return fmt.Sprintf("%.1f", float64(n)/requests) }
-		t.Logf("%-14s %8s %8s %8s %10s %10s %10s", tc.name, took[len(took)/2].Round(time.Microsecond), took[len(took)*95/100].Round(time.Microsecond),
-			(sum / requests).Round(time.Microsecond), per(queue.acquires.Load()), per(queue.lists.Load()), per(trips.n.Load()))
+		t.Logf("%-14s %8s %8s %8s %10s %10s %10s %12.0f", tc.name, took[len(took)/2].Round(time.Microsecond), took[len(took)*95/100].Round(time.Microsecond),
+			(sum / requests).Round(time.Microsecond), per(queue.acquires.Load()), per(queue.lists.Load()), per(trips.n.Load()),
+			(redisUsec(t, rdb)-usec)/requests)
 		reset()
 	}
 }
@@ -186,4 +189,28 @@ func scaleRedis(t *testing.T) *redis.Client {
 	clear()
 	t.Cleanup(func() { clear(); _ = rdb.Close() })
 	return rdb
+}
+
+// redisUsec is the time the server spent in scripts so far (INFO
+// commandstats; the commands a script calls count inside it); miniredis
+// reports none.
+func redisUsec(t *testing.T, rdb *redis.Client) float64 {
+	info, err := rdb.Info(context.Background(), "commandstats").Result()
+	if err != nil {
+		return 0
+	}
+	total := 0.0
+	for line := range strings.SplitSeq(info, "\r\n") {
+		_, stats, ok := strings.Cut(line, ":")
+		if !ok || (!strings.HasPrefix(line, "cmdstat_evalsha:") && !strings.HasPrefix(line, "cmdstat_eval:")) {
+			continue
+		}
+		for field := range strings.SplitSeq(stats, ",") {
+			if v, ok := strings.CutPrefix(field, "usec="); ok {
+				n, _ := strconv.ParseFloat(v, 64)
+				total += n
+			}
+		}
+	}
+	return total
 }

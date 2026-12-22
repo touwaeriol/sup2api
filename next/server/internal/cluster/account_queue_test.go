@@ -379,6 +379,21 @@ func TestAccountQueueLostAnswer(t *testing.T) {
 	}
 	e.assertEmpty()
 
+	// A lost grant that filled the account: asking again finds it held, not
+	// full; a waiter's, once held, leaves the queue.
+	lose(func() { _, _ = e.a.Acquire(ctx, claim("only", 1, "")) })
+	e.acquire(e.a, claim("only", 1, ""), core.AdmissionGranted).Release()
+	e.assertEmpty()
+	busy0 := e.acquire(e.a, claim("busy0", 1, ""), core.AdmissionGranted)
+	w := e.join(e.a, claim("w", 1, ""))
+	busy0.Release()
+	lose(func() { _, _ = e.a.Acquire(ctx, w) })
+	e.acquire(e.a, w, core.AdmissionGranted).Release()
+	if n := e.waiting(e.a); n != 0 {
+		t.Fatalf("a held waiter still queues: %d", n)
+	}
+	e.assertEmpty()
+
 	// A lost join: asking again keeps the one place.
 	busy := e.acquire(e.a, claim("busy", 1, ""), core.AdmissionGranted)
 	j := claim("j", 1, "")

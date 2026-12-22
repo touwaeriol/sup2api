@@ -95,11 +95,11 @@ func (c *call) dispatch(ctx context.Context) {
 		ref, release, busy := c.pick(ctx, available, excluded)
 		if ref == nil {
 			c.endFailurePolicy("no_eligible_account")
-			if last == nil {
-				if ctx.Err() != nil {
-					// The client left while queueing for an account.
-					last = canceledErr()
-				} else if busy {
+			if ctx.Err() != nil {
+				// The client left, say while queueing for an account.
+				last = canceledErr()
+			} else if last == nil {
+				if busy {
 					last = fromCore(core.ErrRateLimited.WithMessage("all accounts are busy or rate limited, please retry later"), errTypeNoAccount)
 				} else if e := c.unsupportedConversion(); e != nil {
 					// Every candidate was of a type the request does not
@@ -180,10 +180,11 @@ func (c *call) dispatch(ctx context.Context) {
 		}
 	}
 	if last == nil || (last.RecordType != errTypeUpstream && last.RecordType != errTypeInvalidRequest && last.RecordType != errTypeModelAvailability &&
-		last.Status != http.StatusTooManyRequests && last.Code != codeConverterFailed) {
+		last.RecordType != errTypeClientCanceled && last.Status != http.StatusTooManyRequests && last.Code != codeConverterFailed) {
 		// Only upstream answers (and requests no upstream protocol can
-		// express, or a plugin's converter failed on) are worth relaying;
-		// plugin or account problems surface as "no available account".
+		// express, or a plugin's converter failed on) are worth relaying, and
+		// a client that left is recorded as such; plugin or account problems
+		// surface as "no available account".
 		last = fromCore(core.ErrNoAvailableAccount, errTypeNoAccount)
 	}
 	if lastAccount != 0 && c.rec.AccountID == nil {

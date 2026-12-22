@@ -63,12 +63,6 @@ end
 // finding the account full or queued for.
 var acquireQueueScript = redis.NewScript(accountQueueLua + `
 local ttl, num, ignore, maxWaiting = tonumber(ARGV[5]), tonumber(ARGV[6]), ARGV[7] == '1', tonumber(ARGV[8])
--- A try whose answer was lost may hold the slots already.
-local held = redis.call('ZSCORE', KEYS[3], me)
-if held and tonumber(held) > now then return {2, 0, 0} end
-local rows = places()
--- So may a join: the row keeps the number.
-if num == 0 and rows[me] then num = rows[me].num end
 local caps, limit = {}, {}
 for i = 4, #KEYS do
   local l = tonumber(ARGV[i + 6])
@@ -76,10 +70,6 @@ for i = 4, #KEYS do
     caps[#caps + 1] = {KEYS[i], l}
     limit[KEYS[i]] = l
   end
-end
-if num > 0 then
-  rows[me] = {num = num, seen = now, caps = caps}
-  put(rows[me])
 end
 local used = {}
 local function free(k, l)
@@ -89,6 +79,30 @@ local function free(k, l)
     used[k] = redis.call('ZCARD', k)
   end
   return l - used[k]
+end
+-- Any answer but a grant first checks whether a try whose answer was lost
+-- holds the slots already; a grant takes them again, which changes nothing.
+local function refuse(verdict, ticket, ahead)
+  local held = redis.call('ZSCORE', KEYS[3], me)
+  if held and tonumber(held) > now then
+    if ticket > 0 then leave() end
+    return {2, 0, ahead}
+  end
+  return {verdict, ticket, ahead}
+end
+local account = free(KEYS[3], tonumber(ARGV[9]))
+local room = account > 0
+for k, l in pairs(limit) do
+  if free(k, l) <= 0 then room = false end
+end
+-- Full for a claim that does not queue: the queue changes nothing.
+if not room and num == 0 and (ignore or maxWaiting <= 0) then return refuse(0, 0, 0) end
+local rows = places()
+-- A join whose answer was lost: the row keeps the number.
+if num == 0 and rows[me] then num = rows[me].num end
+if num > 0 then
+  rows[me] = {num = num, seen = now, caps = caps}
+  put(rows[me])
 end
 -- Ahead: rows before mine (all, when not queueing) that could take a slot now,
 -- by this claim's limit where they share a slot. One held back by its own
@@ -108,11 +122,6 @@ for id, r in pairs(rows) do
     end
   end
 end
-local account = free(KEYS[3], tonumber(ARGV[9]))
-local room = account > 0
-for k, l in pairs(limit) do
-  if free(k, l) <= 0 then room = false end
-end
 -- As many as there is room for pass: two freed slots serve the first two.
 local clear = ignore or ahead < account
 for k, c in pairs(same) do
@@ -130,8 +139,8 @@ if num == 0 and not ignore and n < maxWaiting then
   num = math.max(now, tail + 1)
   put({num = num, seen = now, caps = caps})
 end
-if room then return {1, num, ahead} end
-return {0, num, ahead}`)
+if room then return refuse(1, num, ahead) end
+return refuse(0, num, ahead)`)
 
 // leaveQueueScript removes the claim's row and the slots a lost answer may
 // have taken.
