@@ -79,6 +79,9 @@ func TestPickScale(t *testing.T) {
 			e.accounts.set(id, func(acc *core.Account) { acc.Priority, acc.MaxConcurrency = 50, 1 })
 		}
 	})
+	// The shipped defaults: the sticky queue on, so unbound requests read the
+	// list of queued accounts.
+	e.setSettings(queueSettings(nil), StickySettings{})
 	ids := make([]int64, int(accounts))
 	for i := range ids {
 		ids[i] = int64(i + 1)
