@@ -133,6 +133,8 @@
 | `chain/fixture.sh` | 分组、用户、Key（SQL），账号（控制台 API），场景成员关系；可重复执行 |
 | `chain/run.sh <标签> <场景> <RPM>` | 跑一级：爬坡、保持、采样、pprof、等积压清空、对账；`mock` 场景绕过核心直接打 mock |
 | `chain/probe.sh <场景>` | 空闲时逐类请求测 Valkey 的 CPU 和命令数（有绑定、无会话、会话首个请求） |
+| `chain/compare.sh <构建1> <构建2> <后缀> "a 1000" ...` | 两个构建逐级交替跑同样的步骤，结果在 `$LT_HOME/out-<构建>/` |
+| `chain/prefill.sh <空位数>` | 用占位成员填满场景 `a` 的账号槽位，只留几个空位（`run.sh` 的 `PREFILL`）：不用上万个真实请求就能测“5000 个账号几乎全满” |
 | `chain/report.py <levels.jsonl>...` | 把一个或几个构建的结果打成一张 Markdown 表 |
 
 场景（账号并发上限默认 4）：
@@ -163,10 +165,10 @@ bash stack.sh down
 对比另一个构建（改动所在的检出在 `/path/to/other`，脚本和 mock 仍用这一份）：
 
 ```sh
-export CORE_BUILD=fix
-bash build.sh fix /path/to/other/next && bash stack.sh up && bash stack.sh nodes && bash fixture.sh
-OUT=$LT_HOME/out-fix bash run.sh a-2500 a 2500
-python3 report.py $LT_HOME/out/levels.jsonl $LT_HOME/out-fix/levels.jsonl
+bash build.sh fix /path/to/other/next
+for b in base fix; do CORE_BUILD=$b bash stack.sh up; CORE_BUILD=$b bash stack.sh nodes; CORE_BUILD=$b bash fixture.sh; done
+bash compare.sh base fix r1 "a 2500" "b 50000" "c 16000"
+python3 report.py $LT_HOME/out-base/levels.jsonl $LT_HOME/out-fix/levels.jsonl
 ```
 
 怎么读结果：
@@ -176,5 +178,11 @@ python3 report.py $LT_HOME/out/levels.jsonl $LT_HOME/out-fix/levels.jsonl
 - “未发出”是 k6 没有空闲 VU 而放弃的请求（`MAX_VUS`，默认 8 秒的量；预分配的不够、正在补时也会少量出现），说明目标到达率没有达到。
 - “别的任务”是同机其他进程占的核数，不为零时这一级的结果要重跑确认。
 - 每级的原始数据在 `$LT_HOME/out/<标签>/`：`k6.json`、`samples.jsonl`（每秒各进程 CPU/内存、Valkey、PostgreSQL、mock 在途）、`cpu1.pb.gz`（`go tool pprof $LT_HOME/build/<名字>/sub2api <文件>`）、`valkey_commandstats.txt`、`valkey_slowlog.txt`、`pg_statements.txt`、`reconcile.txt`、`node_warnings.txt`。
+
+排队与故障（都是 `run.sh` 的环境变量）：
+
+- `CHAOS=term|kill`：保持阶段第 `CHAOS_AT`（默认 20）秒对核心 2 发信号，`chaos.txt` 每秒记下两个节点各占多少槽位、超限的账号数、排队人数。连接被拒或“node is draining”的请求由 k6 改发另一个核心（`rerouted`）；`kill` 后多等 45 秒让死节点的槽位被回收。`kill -9` 时已答复客户端、但还没写入数据库的用量（批量间隔 200ms）会丢，对账会显示“有差异”。
+- `PREFILL=<空位数>`：先填满场景 `a`。`probe.sh full` 测全部占满时拒绝一个请求的成本。
+- `waits.txt`：每次排队的结局、等待时间分布、没排队就被 429 的请求耗时、被多个账号服务过的会话数（请求的 `X-Request-Id` 带会话号，记在 `usage_logs.client_request_id`）。对账还要求没有剩下的 `queue:*`。
 
 没有覆盖：网关外壳（`sub2api-gateway`）、插件沙箱、核心到 PostgreSQL/Valkey 的网络延迟（要加时见第 2 节的 toxiproxy，把 `PGURL` 指过去）、上游错误与换号、大请求体、WebSocket。

@@ -48,8 +48,11 @@ def level(d, label, scenario, build):
         checks = [l.split("|") for l in read("reconcile.txt").splitlines()]
         r["reconcile"] = {c[0]: c[1] for c in checks if len(c) == 3}
         r["slots_left"] = len(read("slots_left.txt").split())
+        r["queue_left"] = len(read("queue_left.txt").split())
+        r["waits"] = [l.split("|", 1)[1] if l.startswith("wait|") else l for l in read("waits.txt").splitlines()]
+        r["rerouted"] = k.get("rerouted", 0)
         r["drain_s"] = int(read("drain_s.txt") or -1)
-        r["checks_ok"] = len(checks) >= 7 and all(len(c) == 3 and c[2] in ("t", "info") for c in checks) and r["slots_left"] == 0 and r["mock"]["accounts_over_cap"] == 0
+        r["checks_ok"] = len(checks) >= 7 and all(len(c) == 3 and c[2] in ("t", "info") for c in checks) and r["slots_left"] == 0 and r["queue_left"] == 0 and r["mock"]["accounts_over_cap"] == 0
     return r
 
 

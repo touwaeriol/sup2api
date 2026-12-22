@@ -77,6 +77,7 @@ const addedFirst = new Trend('hold_added_first_byte_ms', true)
 const addedTotal = new Trend('hold_added_total_ms', true)
 const addedSticky = new Trend('hold_added_first_byte_turn2_ms', true)
 const addedFresh = new Trend('hold_added_first_byte_unbound_ms', true)
+const rerouted = new Counter('rerouted')
 const startEpoch = new Gauge('start_epoch_ms') // when the ramp began, for chain/report.py
 const errorMs = new Trend('hold_error_ms', true)
 
@@ -90,7 +91,7 @@ function sessionOf(n) {
   const slot = n % OPEN
   const visit = Math.floor(n / OPEN)
   const age = visit + (slot % TURNS)
-  return { id: slot + '-' + Math.floor(age / TURNS), user: slot, first: visit === 0 || age % TURNS === 0 }
+  return { visit, id: slot + '-' + Math.floor(age / TURNS), user: slot, first: visit === 0 || age % TURNS === 0 }
 }
 
 const pad = (n) => String(n).padStart(37, '0') // 40 characters with lt<scenario>, as the core generates them
@@ -111,15 +112,25 @@ export default function () {
   if (session) metadata.user_id = 'user_lt_account__session_' + exec.scenario.startTime + '-' + session.id
   const key = 'sk-s2a-lt' + SCENARIO + pad(user + 1)
   const body = JSON.stringify({ model: MODEL, stream, max_tokens: 64, metadata, messages: [{ role: 'user', content: n + ' ' + PROMPT }] })
+  // Recorded as usage_logs.client_request_id: waits.sql follows a session by it.
+  const rid = session ? 's' + session.id + '.' + session.visit : 'n' + n
   const at = Date.now() - exec.scenario.startTime
   const hold = at >= RAMP * 1000 && at < (RAMP + HOLD) * 1000
   started.add(1)
   if (n === 0) startEpoch.add(exec.scenario.startTime)
   if (hold) holdStarted.add(1)
-  const res = http.post(NODES[Math.floor(Math.random() * NODES.length)] + '/v1/messages', body, {
-    headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+  const send = (node) => http.post(NODES[node] + '/v1/messages', body, {
+    headers: { 'content-type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01', 'x-request-id': rid },
     responseType: 'text', timeout: TIMEOUT + 's'
   })
+  const node = Math.floor(Math.random() * NODES.length)
+  let res = send(node)
+  // A node that is gone (connection refused) or draining takes nothing: go to
+  // the next one, as a load balancer does. A request cut short is not repeated.
+  if (NODES.length > 1 && (res.error_code === 1212 || (res.status === 503 && String(res.body || '').includes('node is draining')))) {
+    rerouted.add(1)
+    res = send((node + 1) % NODES.length)
+  }
   ;(status[res.status] || statusOther).add(1)
   const ok = res.status === 200 && String(res.body || '').includes(stream ? 'event: message_stop' : '"stop_reason"')
   const end = Date.now() - exec.scenario.startTime
