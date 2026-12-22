@@ -304,6 +304,9 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 	// say held back by their model's cap.
 	c.orderPool(pool)
 	c.orderPool(waitedFor)
+	if c.balance != nil {
+		c.balance.recorded = true // failover orders again without recording
+	}
 	pool = append(pool, waitedFor...)
 	for i := range pool {
 		ref := pool[i]
@@ -349,9 +352,6 @@ func (c *call) orderPool(pool []core.AccountRef) {
 		}
 		weightedOrder(pool[i:j], c.tierWeights(pool[i:j]), c.g.randFloat)
 		i = j
-	}
-	if c.balance != nil {
-		c.balance.recorded = true // failover orders again without recording
 	}
 }
 

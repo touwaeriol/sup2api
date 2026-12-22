@@ -102,16 +102,16 @@
 | 键 | 内容 |
 |---|---|
 | `queue:account:{id}` | HASH，每个排队者一行：号、最近来问的时间、它模型的有上限槽位和上限 |
-| `queue:accounts` | ZSET，有人排队的账号和最近来问的时间，供选号前排除 |
+| `queue:accounts` | ZSET，有人排队的账号和最近来问的时间，选号时把这些账号排到最后 |
 
 号取 Redis 当前时间与队尾号 + 1 中较大的，所以 Redis 清空后，老排队者带原号重新登记，仍排在新来的前面。
 
 **脚本**（`cluster/account_queue.go`）：
 - **占位**（入队也在这一步，接口只有 `Acquire`、`Leave`、`Waiting`）：同一占位已占着槽位（上次的回复丢了）就返回"拿到"；清掉作废的行；带号的排队者更新自己的行和名单（没带号但队里有自己的行，取回原号）；前面 = 号更小、且自己模型上限此刻有空位的人；账号和我的模型上限都有空位，并且不看队伍，或前面人数 < 账号空位且同模型人数 < 模型空位，就占住全部槽位，排队者离队，返回"拿到"；否则，请求带了人数上限（`MaxWaiting`）、没有号、队伍不到上限时发号入队；返回"满"或"有人在排"，带上号和前面的人数。没拿到号即为队满。
 - **离队**（`Leave`）：删掉自己的行，并从各槽位键删掉自己的成员（回复丢失时可能已占下）；队伍空了就从名单去掉。同一占位已拿到（本节点登记为持有）时直接返回，槽位只由释放归还；离队失败才交给槽位的释放重试。占位出错又不再重试的一律离队。
-- **查排队**（`Waiting`）：读名单，返回每个有人排队的账号的人数；选号前排除、兜底排队选目标和账号页都用它。
+- **查排队**（`Waiting`）：读名单，返回每个有人排队的账号的人数；选号时把名单账号排到最后、兜底排队选目标和账号页都用它。
 
-**分层**：接口在 `core/ports_cluster.go`（`AccountClaim`、`Admission`、`AccountQueue`）；`cluster/account_queue.go` 只管键和脚本，槽位的登记、续期、释放重试复用 `Slots`；`gateway/account_queue.go` 只管等多久、多久问一次和结局（`waitGranted` 发送；`waitFull`、`waitTimedOut`、`waitDraining` 429；`waitUnavailable` 本次请求排除该账号、按原规则换号；`waitSkipped` 没去排队，按原规则；`waitCanceled` 客户端断开，请求结束）；`gateway/dispatch.go` 只管排除名单里的账号、按结果发送、429 或换号。
+**分层**：接口在 `core/ports_cluster.go`（`AccountClaim`、`Admission`、`AccountQueue`）；`cluster/account_queue.go` 只管键和脚本，槽位的登记、续期、释放重试复用 `Slots`；`gateway/account_queue.go` 只管等多久、多久问一次和结局（`waitGranted` 发送；`waitFull`、`waitTimedOut`、`waitDraining` 429；`waitUnavailable` 本次请求排除该账号、按原规则换号；`waitSkipped` 没去排队，按原规则；`waitCanceled` 客户端断开，请求结束）；`gateway/dispatch.go` 只管把名单里的账号排到最后、按结果发送、429 或换号。
 
 **放在选号的多级过滤里**：停用 → 冷却 → 协议与模型 → 插件可用性 → 限流 → **有人排队的账号（只对没有绑定的请求，读一次名单）** → 占位脚本。名单里的账号不参加正常挑选，按原优先级排在所有别的账号之后再试，由占位脚本决定：前面的人能用这个空位就拿不到（不插队）；前面的人被自己的模型上限卡住、账号其实有空位，就可以用（不白白 429）。读名单失败就照常挑选。所有候选都拿不到时返回 429。兜底排队的目标也从这些候选里选。
 
@@ -121,7 +121,7 @@
 
 | 调用 | 是否看队伍 |
 |---|---|
-| `dispatch.go` 选号（含新会话、无会话请求、新的 WebSocket 连接） | 看：没有绑定的请求先排除名单里的账号，再由占位脚本把关 |
+| `dispatch.go` 选号（含新会话、无会话请求、新的 WebSocket 连接） | 看：没有绑定的请求最后才试名单里的账号，由占位脚本把关 |
 | `dispatch.go` 粘性绑定 | 看：占不到就排到队尾；队满或超时 429，绑定不变 |
 | `websocket_bridge.go` 经 HTTP 转发的 WebSocket 的上一轮账号 | 看，占不到就走普通选号 |
 | `dispatch.go` 已绑定会话的 WebSocket 请求（首轮和桥接轮） | 不看（`IgnoreQueue`），也不排队 |
