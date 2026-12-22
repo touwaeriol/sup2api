@@ -16,10 +16,10 @@ const saved = {
   platform_call_timeout_ms: 2000,
   default_hook_timeout_ms: 300,
   platform_hotpath_timeout_ms: 300,
-  queue_sticky_max_waiting: 3,
+  queue_sticky_max_waiting: 8,
   queue_sticky_wait_seconds: 120,
-  queue_fallback_max_waiting: 100,
-  queue_fallback_wait_seconds: 30,
+  queue_fallback_max_waiting: 0,
+  queue_fallback_wait_seconds: 0,
   claude_max_tokens: { enabled: true, models: { default: 16000, 'claude-x': 4096 } },
   media_download_max_mb: 32,
   max_request_body_mb: 256
@@ -268,5 +268,49 @@ describe('claude_max_tokens rows', () => {
     const hundred = Array.from({ length: 100 }, (_, i) => ({ model: `m${i}`, tokens: 1 }))
     expect('map' in maxTokensMap(hundred)).toBe(true)
     expect(maxTokensMap([...hundred, { model: 'n', tokens: 1 }])).toEqual({ error: 'too_many' })
+  })
+})
+
+describe('gateway queue settings', () => {
+  it('groups the four queue settings by sticky and non-sticky requests and saves them', async () => {
+    const w = await render()
+    const group = (q: string) => w.get(`[data-testid="gateway-queue-${q}"]`)
+    expect(w.get('[data-testid="gateway-queue"]').text()).toContain('排队')
+    expect(group('sticky').text()).toContain('粘性请求')
+    expect(group('sticky').text()).toContain('直接返回 429，不换号')
+    expect(group('fallback').text()).toContain('非粘性请求')
+    expect(group('fallback').text()).toContain('默认 0')
+    const names = (q: string) => group(q).findAll('input').map((i) => i.attributes('name'))
+    expect(names('sticky')).toEqual(['queue_sticky_max_waiting', 'queue_sticky_wait_seconds'])
+    expect(names('fallback')).toEqual(['queue_fallback_max_waiting', 'queue_fallback_wait_seconds'])
+    expect(group('sticky').text()).toContain('最多排队数')
+    expect(group('sticky').text()).toContain('最长等待')
+
+    await w.get('input[name="queue_fallback_max_waiting"]').setValue('20')
+    await w.get('input[name="queue_fallback_wait_seconds"]').setValue('15')
+    await save(w)
+    expect(api.put).toHaveBeenCalledWith(
+      '/settings/gateway',
+      expect.objectContaining({
+        queue_sticky_max_waiting: 8,
+        queue_sticky_wait_seconds: 120,
+        queue_fallback_max_waiting: 20,
+        queue_fallback_wait_seconds: 15
+      })
+    )
+  })
+
+  it('shows a server error of a queue setting beside its input', async () => {
+    const w = await render()
+    api.put.mockRejectedValueOnce(
+      new ApiError(400, {
+        code: 'invalid_argument',
+        message: 'invalid',
+        details: { fields: [{ field: 'queue_sticky_wait_seconds', code: 'out_of_range', message: '取值范围为 0 到 600' }] }
+      })
+    )
+    await w.get('input[name="queue_sticky_wait_seconds"]').setValue('700')
+    await save(w)
+    expect(w.get('[data-testid="gateway-queue-sticky"]').text()).toContain('取值范围为 0 到 600')
   })
 })

@@ -256,3 +256,53 @@ func AcquireSlot(ctx context.Context, slots Slots, kind string, id int64, limit 
 	release, ok, err := slots.Acquire(ctx, kind, id, limit, requestID)
 	return ctx, release, ok, err
 }
+
+// SlotSpec is one concurrency slot a request takes on an account.
+type SlotSpec struct {
+	Kind  string
+	Limit int // <= 0 = uncapped
+}
+
+// AccountClaim is one request's claim to the slots of an account. ID is new
+// for every wait and kept for its tries, so a lost answer takes nothing twice.
+type AccountClaim struct {
+	ID          string
+	AccountID   int64
+	Slots       []SlotSpec // the account's first; at most one more is capped
+	Ticket      int64      // place in the queue, 0 = none
+	MaxWaiting  int        // joins the queue when it has room, 0 = does not wait
+	IgnoreQueue bool       // cannot wait, or had its turn already
+}
+
+// AdmissionVerdict answers an AccountClaim. The zero value is full, so an
+// answer not looked at never admits.
+type AdmissionVerdict int
+
+const (
+	AdmissionFull    AdmissionVerdict = iota // a slot is at its cap
+	AdmissionQueued                          // the room belongs to requests queueing ahead
+	AdmissionGranted                         // the slots are taken
+)
+
+// Admission is the answer to a claim.
+type Admission struct {
+	Verdict AdmissionVerdict
+	Ticket  int64 // 0 = not in the queue
+	Ahead   int
+	Lease   context.Context // set when granted: ends with Release
+	Release func()          // set when granted
+}
+
+// AccountQueue hands out an account's slots in order of arrival, across nodes
+// (docs/GATEWAY-CONCURRENCY-DESIGN.md §3.6).
+type AccountQueue interface {
+	// Acquire takes the claim's slots, or joins the queue when it may wait.
+	// A claim whose Acquire failed and is not tried again must Leave.
+	Acquire(ctx context.Context, claim AccountClaim) (Admission, error)
+	// Leave gives up the claim's place and the slots a lost answer may have
+	// taken. Once the claim is held it returns at once: only Release gives
+	// its slots back.
+	Leave(claim AccountClaim)
+	// Waiting counts the requests queueing for each account that has some.
+	Waiting(ctx context.Context) (map[int64]int, error)
+}

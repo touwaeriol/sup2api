@@ -122,22 +122,30 @@ export default {
       platform_call_timeout_ms: 'Platform call timeout',
       default_hook_timeout_ms: 'Default hook timeout',
       platform_hotpath_timeout_ms: 'Platform hot-path timeout',
-      queue_sticky_max_waiting: 'Max queued for a bound account',
-      queue_sticky_wait_seconds: 'Longest wait for a bound account',
-      queue_fallback_max_waiting: 'Max queued per account when all are full',
-      queue_fallback_wait_seconds: 'Longest wait when all accounts are full',
+      queue_sticky_max_waiting: 'Max queued',
+      queue_sticky_wait_seconds: 'Longest wait',
+      queue_fallback_max_waiting: 'Max queued',
+      queue_fallback_wait_seconds: 'Longest wait',
       max_request_body_mb: 'Request body limit',
       media_download_max_mb: 'Media download cap',
       plugin_answer_idle_timeout_ms: 'Plugin answer idle limit',
       converter_call_timeout_ms: 'Converter call limit',
       claude_max_tokens: 'Claude default max_tokens (built-in parameter override)'
     },
+    queue: {
+      title: 'Queueing',
+      hint: 'When an account is at its concurrency cap, requests may queue for a free slot and get it in order of arrival, on every node alike. 0 for either value turns a queue off.',
+      sticky: {
+        title: 'Sticky requests',
+        hint: 'A request bound to an account waits for that account, keeping the prompt cache. When the queue is full or the longest wait is over, it gets 429 without moving to another account.'
+      },
+      fallback: {
+        title: 'Non-sticky requests',
+        hint: 'Requests without a bound account. Default 0: when every account is full they get 429 at once; they queue, on the least loaded account, only when both values are above 0.'
+      }
+    },
     hints: {
       max_attempts: 'Accounts tried per request, including the first attempt (failover).',
-      queue_sticky_max_waiting: 'How many requests per account may wait for a session\'s bound account when it is full, staying on it to keep the prompt cache. 0 turns this queue off.',
-      queue_sticky_wait_seconds: 'Longest wait for the bound account; after it the sticky rule switches account or answers 429. 0 turns this queue off.',
-      queue_fallback_max_waiting: 'How many requests per account may queue when every candidate is full. 0 answers 429 at once.',
-      queue_fallback_wait_seconds: 'Longest wait when every candidate is full; after it the request gets 429. 0 turns this queue off.',
       platform_call_timeout_ms:
         'Timeout of two kinds of single call: a plugin classifying a failed upstream request, and the gateway reading the billing policy "When the client disconnects mid-response" for a request (if it cannot be read in time, the request is billed the admission estimate). A plugin\'s own processing while forwarding a request has no time limit.',
       default_hook_timeout_ms: 'Used by hooks whose manifest sets no timeout.',

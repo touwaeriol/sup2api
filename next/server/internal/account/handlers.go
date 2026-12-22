@@ -438,9 +438,11 @@ func (s *Service) views(ctx context.Context, rows []*row) ([]*View, error) {
 				slog.WarnContext(ctx, "account: read slots", "err", err)
 				return
 			}
-			waiting, err := s.d.Slots.InUseMany(ctx, core.AccountWaitSlots, ids)
-			if err != nil {
-				slog.WarnContext(ctx, "account: read queue", "err", err)
+			var waiting map[int64]int
+			if s.d.Queue != nil {
+				if waiting, err = s.d.Queue.Waiting(ctx); err != nil {
+					slog.WarnContext(ctx, "account: read queue", "err", err)
+				}
 			}
 			for _, v := range out {
 				v.InUse = inUse[v.ID]

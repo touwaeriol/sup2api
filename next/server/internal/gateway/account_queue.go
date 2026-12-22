@@ -1,20 +1,22 @@
 package gateway
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
 )
 
-// Retry pace of a queueing request, as in the old gateway: frequent at first,
-// never in step with the others.
+// Pace of a queueing request asking for its account: the first in line about
+// every 100ms, each place behind it 100ms later, up to 500ms, and 500ms while
+// Redis fails; never in step with the others.
 const (
-	queueInitialBackoff = 100 * time.Millisecond
-	queueBackoffFactor  = 1.5
-	queueMaxBackoff     = 2 * time.Second
+	queuePaceStep = 100 * time.Millisecond
+	queuePaceMax  = 500 * time.Millisecond
 )
 
 // queueable says whether this request may wait for an account. A WebSocket
@@ -24,74 +26,137 @@ func (c *call) queueable() bool {
 	return !c.ep.WebSocket() && !strings.EqualFold(c.ep.Billing, "free") && !c.g.draining()
 }
 
-// nextQueueBackoff grows the wait by half with ±20 % jitter, within bounds.
-func (c *call) nextQueueBackoff(current time.Duration) time.Duration {
-	next := min(time.Duration(float64(current)*queueBackoffFactor), queueMaxBackoff)
-	jittered := time.Duration(float64(next) * (0.8 + c.g.randFloat()*0.4))
-	return max(min(jittered, queueMaxBackoff), queueInitialBackoff)
+// queuePace is how long a request with ahead others in front waits before
+// asking again, with ±20 % jitter.
+func (c *call) queuePace(ahead int, err error) time.Duration {
+	d := min(time.Duration(ahead+1)*queuePaceStep, queuePaceMax)
+	if err != nil {
+		d = queuePaceMax
+	}
+	return time.Duration(float64(d) * (0.8 + c.g.randFloat()*0.4))
 }
 
-// waitForAccount queues for ref's slot while the queue has room and until
-// timeout (docs/GATEWAY-CONCURRENCY-DESIGN.md §3). A request in the queue holds
-// a slot of kind AccountWaitSlots, so the count survives neither its release
-// nor its node's death.
-func (c *call) waitForAccount(ctx context.Context, ref *core.AccountRef, maxWaiting int, timeout time.Duration) (func(), bool) {
-	if maxWaiting <= 0 || timeout <= 0 || c.queueWaited || !c.queueable() {
-		return nil, false
+// waitOutcome is how asking for an account, and queueing for it, ended.
+type waitOutcome int
+
+const (
+	// waitSkipped: the request did not queue (queueing off, cannot wait, a
+	// draining node, Redis failing at once); the caller goes on as without a
+	// queue.
+	waitSkipped waitOutcome = iota
+	waitGranted
+	waitFull     // the queue had no room
+	waitTimedOut // the wait ran out
+	waitDraining // the node began draining while waiting
+	// waitUnavailable: the account cooled down, was disabled, stopped being
+	// schedulable or was deleted while waiting; the request leaves it out.
+	waitUnavailable
+	waitCanceled // the client went
+)
+
+// gaveUp says the request queued and could not get in: it answers 429.
+func (w waitOutcome) gaveUp() bool {
+	return w == waitFull || w == waitTimedOut || w == waitDraining
+}
+
+func (w waitOutcome) String() string {
+	return [...]string{"skipped", "granted", "queue_full", "timeout", "draining", "account_unavailable", "client_gone"}[w]
+}
+
+// waitForAccount takes ref's slots or, while the queue has room, queues for
+// them until timeout; the queue hands them out in arrival order across nodes
+// (docs/GATEWAY-CONCURRENCY-DESIGN.md §3.6). v is the first answer.
+func (c *call) waitForAccount(ctx context.Context, ref *core.AccountRef, claim core.AccountClaim, timeout time.Duration) (func(), core.AdmissionVerdict, waitOutcome) {
+	if claim.IgnoreQueue || timeout <= 0 || !c.queueable() {
+		claim.MaxWaiting = 0
 	}
-	_, leave, ok, err := core.AcquireSlot(ctx, c.g.d.Slots, core.AccountWaitSlots, ref.ID, maxWaiting, c.rid)
-	if err != nil {
-		slog.WarnContext(ctx, "gateway: join account queue", "account", ref.ID, "err", err)
-		return nil, false
+	release, adm, err := c.admit(ctx, claim)
+	switch {
+	case err != nil:
+		return nil, adm.Verdict, waitSkipped
+	case adm.Verdict == core.AdmissionGranted:
+		return release, adm.Verdict, waitGranted
+	case claim.MaxWaiting <= 0:
+		return nil, adm.Verdict, waitSkipped
 	}
-	if !ok {
-		return nil, false
-	}
-	defer leave()
 	started := c.g.now()
+	w := waitFull
+	if adm.Ticket > 0 {
+		claim.Ticket = adm.Ticket
+		release, w = c.queue(ctx, ref, claim, timeout)
+	}
+	slog.InfoContext(ctx, "gateway: account queue", "request_id", c.rid, "account", ref.ID, "outcome", w.String(),
+		"waited_ms", c.g.now().Sub(started).Milliseconds(), "ahead", adm.Ahead)
+	return release, adm.Verdict, w
+}
+
+// queue asks for claim's slots until they are granted or the wait ends. Each
+// time it reads ref's caps again, so a changed limit applies while it waits.
+func (c *call) queue(ctx context.Context, ref *core.AccountRef, claim core.AccountClaim, timeout time.Duration) (func(), waitOutcome) {
+	// A no-op once granted; otherwise it takes the place, and any slots a
+	// lost answer took, back.
+	defer c.g.d.Queue.Leave(claim)
 	expired := time.NewTimer(timeout)
 	defer expired.Stop()
-	backoff := queueInitialBackoff
-	retry := time.NewTimer(backoff)
+	retry := time.NewTimer(c.queuePace(0, nil))
 	defer retry.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			return nil, false
+			return nil, waitCanceled
 		case <-expired.C:
-			c.queueWaited = true
-			return nil, false
+			return nil, waitTimedOut
 		case <-retry.C:
 		}
 		if c.g.draining() {
-			return nil, false
+			return nil, waitDraining
 		}
-		if release, ok := c.acquireAccount(ctx, ref); ok {
-			// It may have started cooling down during the wait.
-			if cooling, err := c.g.d.Accounts.IsCoolingDown(ctx, ref.ID); err == nil && cooling {
-				release()
-				return nil, false
-			}
-			slog.InfoContext(ctx, "gateway: queued for account", "request_id", c.rid, "account", ref.ID, "waited_ms", c.g.now().Sub(started).Milliseconds())
-			return release, true
+		slots, ok := c.currentSlots(ctx, ref.ID, claim.Slots)
+		if !ok {
+			return nil, waitUnavailable
 		}
-		backoff = c.nextQueueBackoff(backoff)
-		retry.Reset(backoff)
+		claim.Slots = slots
+		adm, err := c.g.d.Queue.Acquire(ctx, claim)
+		if adm.Verdict == core.AdmissionGranted {
+			return c.unlessCooling(ctx, ref, adm)
+		}
+		retry.Reset(c.queuePace(adm.Ahead, err))
 	}
 }
 
+// currentSlots are the slots of account id as capped now; false when it no
+// longer serves. A failed read keeps last: only a deleted account is gone.
+func (c *call) currentSlots(ctx context.Context, id int64, last []core.SlotSpec) ([]core.SlotSpec, bool) {
+	acc, err := c.g.d.Accounts.Load(ctx, id)
+	if err != nil {
+		return last, core.AsError(err).Code != core.ErrNotFound.Code
+	}
+	if acc.Status != "active" || !acc.Schedulable {
+		return nil, false
+	}
+	return c.accountSlots(&acc.AccountRef), true
+}
+
+// unlessCooling keeps granted slots unless ref began cooling down during the
+// wait.
+func (c *call) unlessCooling(ctx context.Context, ref *core.AccountRef, adm core.Admission) (func(), waitOutcome) {
+	if cooling, err := c.g.d.Accounts.IsCoolingDown(ctx, ref.ID); err == nil && cooling {
+		adm.Release()
+		return nil, waitUnavailable
+	}
+	c.slotCtx = adm.Lease
+	return adm.Release, waitGranted
+}
+
 // queueTarget chooses the account to queue for when every candidate in pool
-// (ordered, all full) is: the least loaded of the first (highest) priority tier. Load is
-// in use plus waiting over the account's cap.
+// is full or queued for: the least loaded of the highest priority. Load is in
+// use plus waiting over the account's cap.
 func (c *call) queueTarget(ctx context.Context, pool []core.AccountRef) *core.AccountRef {
-	if len(pool) == 0 || c.gw.QueueFallbackMaxWaiting <= 0 || c.gw.QueueFallbackWaitSecond <= 0 || c.queueWaited || !c.queueable() {
+	if len(pool) == 0 || c.gw.QueueFallbackMaxWaiting <= 0 || c.gw.QueueFallbackWaitSecond <= 0 || !c.queueable() {
 		return nil
 	}
-	n := 1
-	for n < len(pool) && pool[n].Priority == pool[0].Priority {
-		n++
-	}
-	tier := pool[:n]
+	top := slices.MaxFunc(pool, func(a, b core.AccountRef) int { return cmp.Compare(a.Priority, b.Priority) }).Priority
+	tier := slices.DeleteFunc(slices.Clone(pool), func(r core.AccountRef) bool { return r.Priority != top })
 	ids := make([]int64, len(tier))
 	for i := range tier {
 		ids[i] = tier[i].ID
@@ -101,7 +166,7 @@ func (c *call) queueTarget(ctx context.Context, pool []core.AccountRef) *core.Ac
 	if err != nil {
 		return &best
 	}
-	waiting, err := c.g.d.Slots.InUseMany(ctx, core.AccountWaitSlots, ids)
+	waiting, err := c.g.d.Queue.Waiting(ctx)
 	if err != nil {
 		return &best
 	}
