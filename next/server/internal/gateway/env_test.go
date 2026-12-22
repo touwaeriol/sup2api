@@ -822,17 +822,26 @@ func (s *fakeSlots) InUseMany(_ context.Context, kind string, ids []int64) (map[
 type fakeQueue struct {
 	slots   *fakeSlots
 	mu      sync.Mutex
-	waiting map[int64]map[string]bool
-	joined  int // places ever given
+	waiting map[int64]map[string]int64
+	joined  int64 // places ever given
+	asked   map[int64]int
+	failing map[int64]bool // accounts whose Acquire fails
 }
 
 func (q *fakeQueue) Acquire(ctx context.Context, claim core.AccountClaim) (core.Admission, error) {
+	q.mu.Lock()
+	q.asked[claim.AccountID]++
+	failing := q.failing[claim.AccountID]
+	q.mu.Unlock()
+	if failing {
+		return core.Admission{}, errors.New("redis down")
+	}
 	release := func() {}
 	for _, spec := range claim.Slots {
 		r, ok, _ := q.slots.Acquire(ctx, spec.Kind, claim.AccountID, spec.Limit, claim.ID)
 		if !ok {
 			release()
-			return core.Admission{}, nil
+			return core.Admission{Ticket: q.join(claim)}, nil
 		}
 		prev := release
 		release = func() { r(); prev() }
@@ -841,20 +850,24 @@ func (q *fakeQueue) Acquire(ctx context.Context, claim core.AccountClaim) (core.
 	return core.Admission{Verdict: core.AdmissionGranted, Lease: ctx, Release: release}, nil
 }
 
-func (q *fakeQueue) Join(_ context.Context, claim core.AccountClaim, maxWaiting int) (int64, bool, error) {
+// join gives claim a place when it may wait and the queue has room.
+func (q *fakeQueue) join(claim core.AccountClaim) int64 {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	w := q.waiting[claim.AccountID]
-	if len(w) >= maxWaiting {
-		return 0, false, nil
+	if t, ok := w[claim.ID]; ok {
+		return t
+	}
+	if claim.IgnoreQueue || claim.Ticket != 0 || len(w) >= claim.MaxWaiting {
+		return claim.Ticket
 	}
 	if w == nil {
-		w = map[string]bool{}
+		w = map[string]int64{}
 		q.waiting[claim.AccountID] = w
 	}
-	w[claim.ID] = true
 	q.joined++
-	return int64(q.joined), true, nil
+	w[claim.ID] = q.joined
+	return q.joined
 }
 
 func (q *fakeQueue) Leave(claim core.AccountClaim) {
@@ -863,24 +876,14 @@ func (q *fakeQueue) Leave(claim core.AccountClaim) {
 	delete(q.waiting[claim.AccountID], claim.ID)
 }
 
-func (q *fakeQueue) Queued(context.Context) (map[int64]bool, error) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	out := map[int64]bool{}
-	for id, w := range q.waiting {
-		if len(w) > 0 {
-			out[id] = true
-		}
-	}
-	return out, nil
-}
-
-func (q *fakeQueue) Waiting(_ context.Context, ids []int64) (map[int64]int, error) {
+func (q *fakeQueue) Waiting(context.Context) (map[int64]int, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	out := map[int64]int{}
-	for _, id := range ids {
-		out[id] = len(q.waiting[id])
+	for id, w := range q.waiting {
+		if len(w) > 0 {
+			out[id] = len(w)
+		}
 	}
 	return out, nil
 }
@@ -889,9 +892,9 @@ func (q *fakeQueue) Waiting(_ context.Context, ids []int64) (map[int64]int, erro
 func (q *fakeQueue) fill(id int64, n int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.waiting[id] = map[string]bool{}
+	q.waiting[id] = map[string]int64{}
 	for i := range n {
-		q.waiting[id]["placeholder-"+itoa(int64(i))] = true
+		q.waiting[id]["placeholder-"+itoa(int64(i))] = int64(-i - 1)
 	}
 }
 
@@ -1325,7 +1328,7 @@ func newEnv(t *testing.T, opts ...envOpt) *env {
 	e.accounts.add(testGroup, 2, 50, "acc-2")
 	e.accounts.add(testGroup, 3, 10, "acc-3")
 	e.slots = &fakeSlots{inUse: map[string]int{}, limits: map[string]int{}}
-	e.queue = &fakeQueue{slots: e.slots, waiting: map[int64]map[string]bool{}}
+	e.queue = &fakeQueue{slots: e.slots, waiting: map[int64]map[string]int64{}, asked: map[int64]int{}, failing: map[int64]bool{}}
 	e.settler = &fakeSettler{ch: make(chan *core.UsageRecord, 64)}
 	e.pricer = &fakePricer{rules: map[string]*core.PriceRule{
 		testModel: {ID: 9, Model: testModel, Mode: "visual", Expression: "p*3", ExprHash: "h"},

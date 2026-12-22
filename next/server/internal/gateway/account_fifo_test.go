@@ -31,6 +31,21 @@ func (e *env) occupy(id int64) func() {
 	return release
 }
 
+// queueFor puts a waiter in account id's queue and leaves the account free:
+// the room is the waiter's. It leaves at the end of the test.
+func (e *env) queueFor(id int64) {
+	e.t.Helper()
+	free := e.occupy(id)
+	defer free()
+	waiter := core.AccountClaim{ID: "waiter", AccountID: id, Slots: []core.SlotSpec{{Kind: "account", Limit: 1}}, MaxWaiting: 8}
+	adm, err := e.cqueue.Acquire(e.t.Context(), waiter)
+	if err != nil || adm.Ticket == 0 {
+		e.t.Fatalf("queue for account %d: %+v %v", id, adm, err)
+	}
+	waiter.Ticket = adm.Ticket
+	e.t.Cleanup(func() { e.cqueue.Leave(waiter) })
+}
+
 // assertIdle checks no account is in use or queued for, and no queue record
 // is left.
 func (e *env) assertIdle() {
@@ -41,7 +56,7 @@ func (e *env) assertIdle() {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	waiting, err := e.cqueue.Waiting(ctx, ids)
+	waiting, err := e.cqueue.Waiting(ctx)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -164,11 +179,7 @@ func TestFallbackQueueIsFirstComeFirstServed(t *testing.T) {
 func TestEveryCandidateQueuedForIsBusy(t *testing.T) {
 	e := newEnv(t, withClusterQueue)
 	for _, id := range []int64{1, 2, 3} {
-		waiter := core.AccountClaim{ID: "waiter", AccountID: id, Slots: []core.SlotSpec{{Kind: "account", Limit: 1}}}
-		if _, ok, err := e.cqueue.Join(t.Context(), waiter, 8); err != nil || !ok {
-			t.Fatal(ok, err)
-		}
-		defer e.cqueue.Leave(waiter)
+		e.queueFor(id)
 	}
 	if r := e.messages(body(testModel, false)); r.status != 429 {
 		t.Fatalf("%d %s", r.status, r.body)
@@ -185,8 +196,8 @@ func TestEveryCandidateQueuedForIsBusy(t *testing.T) {
 }
 
 // A queued request reads its account's cap each time it asks: raised, it gets
-// in; the account taken out of service, it stops waiting and the rule
-// applies.
+// in; the account taken out of service, it stops waiting and the request goes
+// to another account, under either rule.
 func TestQueuedRequestFollowsItsAccount(t *testing.T) {
 	t.Run("cap raised", func(t *testing.T) {
 		e := stickyFIFOEnv(t)
@@ -200,20 +211,25 @@ func TestQueuedRequestFollowsItsAccount(t *testing.T) {
 			t.Fatalf("%d %s", r.status, r.body)
 		}
 	})
-	t.Run("account disabled", func(t *testing.T) {
-		e := stickyFIFOEnv(t)
-		e.enableSticky(onFailureStick)
-		e.setSettings(queueSettings(func(g *GatewaySettings) { g.QueueStickyWaitSeconds = 10 }), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
-		id, _ := bindSession(t, e, "s1")
-		defer e.occupy(1)()
-		done := make(chan result, 1)
-		started := time.Now()
-		go func() { done <- e.messages(withSession(body(testModel, false), "s1")) }()
-		e.awaitWaiting(t, id, 1)
-		e.accounts.set(1, func(acc *core.Account) { acc.Status = "disabled" })
-		if r := <-done; r.status != 429 || time.Since(started) > 5*time.Second {
-			t.Fatalf("%d after %v: %s", r.status, time.Since(started), r.body)
-		}
-		e.awaitWaiting(t, id, 0)
-	})
+	for name, mutate := range map[string]func(*core.Account){
+		"disabled":      func(acc *core.Account) { acc.Status = "disabled" },
+		"unschedulable": func(acc *core.Account) { acc.Schedulable = false },
+	} {
+		t.Run("account "+name, func(t *testing.T) {
+			e := stickyFIFOEnv(t)
+			e.enableSticky(onFailureStick)
+			e.setSettings(queueSettings(func(g *GatewaySettings) { g.QueueStickyWaitSeconds = 10 }), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
+			id, key := bindSession(t, e, "s1")
+			defer e.occupy(1)()
+			done := make(chan result, 1)
+			started := time.Now()
+			go func() { done <- e.messages(withSession(body(testModel, false), "s1")) }()
+			e.awaitWaiting(t, id, 1)
+			e.accounts.set(1, mutate)
+			if r := <-done; r.status != 200 || time.Since(started) > 5*time.Second || e.up.last().key == key {
+				t.Fatalf("%d after %v by %s: %s", r.status, time.Since(started), e.up.last().key, r.body)
+			}
+			e.awaitWaiting(t, id, 0)
+		})
+	}
 }

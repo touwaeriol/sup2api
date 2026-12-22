@@ -264,14 +264,14 @@ type SlotSpec struct {
 }
 
 // AccountClaim is one request's claim to the slots of an account. ID is new
-// for every wait and kept for its tries, so a try whose answer was lost takes
-// nothing twice.
+// for every wait and kept for its tries, so a lost answer takes nothing twice.
 type AccountClaim struct {
-	ID        string
-	AccountID int64
-	Slots     []SlotSpec // the account's first, then the model's; as capped now
-	Ticket    int64      // place in the queue, 0 when not queueing
-	Continues bool       // had its turn already: ignores the queue
+	ID          string
+	AccountID   int64
+	Slots       []SlotSpec // the account's first; at most one more is capped
+	Ticket      int64      // place in the queue, 0 = none
+	MaxWaiting  int        // joins the queue when it has room, 0 = does not wait
+	IgnoreQueue bool       // cannot wait, or had its turn already
 }
 
 // AdmissionVerdict answers an AccountClaim. The zero value is full, so an
@@ -287,7 +287,8 @@ const (
 // Admission is the answer to a claim.
 type Admission struct {
 	Verdict AdmissionVerdict
-	Ahead   int             // requests in front
+	Ticket  int64 // 0 = not in the queue
+	Ahead   int
 	Lease   context.Context // set when granted: ends with Release
 	Release func()          // set when granted
 }
@@ -295,13 +296,13 @@ type Admission struct {
 // AccountQueue hands out an account's slots in order of arrival, across nodes
 // (docs/GATEWAY-CONCURRENCY-DESIGN.md §3.6).
 type AccountQueue interface {
+	// Acquire takes the claim's slots, or joins the queue when it may wait.
+	// A claim whose Acquire failed and is not tried again must Leave.
 	Acquire(ctx context.Context, claim AccountClaim) (Admission, error)
-	// Join gives the claim a place at the end of the queue, or its place when
-	// it has one; ok is false when maxWaiting requests queue already.
-	Join(ctx context.Context, claim AccountClaim, maxWaiting int) (ticket int64, ok bool, err error)
+	// Leave gives up the claim's place and the slots a lost answer may have
+	// taken. Once the claim is held it returns at once: only Release gives
+	// its slots back.
 	Leave(claim AccountClaim)
-	// Queued are the accounts requests queue for.
-	Queued(ctx context.Context) (map[int64]bool, error)
-	// Waiting counts the requests queueing for each account.
-	Waiting(ctx context.Context, ids []int64) (map[int64]int, error)
+	// Waiting counts the requests queueing for each account that has some.
+	Waiting(ctx context.Context) (map[int64]int, error)
 }

@@ -440,7 +440,7 @@ func (s *Service) views(ctx context.Context, rows []*row) ([]*View, error) {
 			}
 			var waiting map[int64]int
 			if s.d.Queue != nil {
-				if waiting, err = s.d.Queue.Waiting(ctx, ids); err != nil {
+				if waiting, err = s.d.Queue.Waiting(ctx); err != nil {
 					slog.WarnContext(ctx, "account: read queue", "err", err)
 				}
 			}

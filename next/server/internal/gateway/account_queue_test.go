@@ -68,7 +68,7 @@ func (e *env) awaitWaiting(t *testing.T, id string, n int) {
 	acc := int64FromString(t, id)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		got, err := e.gw.d.Queue.Waiting(context.Background(), []int64{acc})
+		got, err := e.gw.d.Queue.Waiting(context.Background())
 		if err == nil && got[acc] == n {
 			return
 		}
@@ -328,15 +328,18 @@ func TestLeavingTheQueueWhenTheClientGoes(t *testing.T) {
 	e.setSlots("account:7", 1, 1)
 	c := &call{g: e.gw, gw: defaultGatewaySettings(), rid: "r"}
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan bool, 1)
+	done := make(chan waitOutcome, 1)
 	go func() {
-		_, w := c.waitForAccount(ctx, &core.AccountRef{ID: 7, MaxConcurrency: 1}, 3, time.Minute)
-		done <- w == waitGranted
+		ref := &core.AccountRef{ID: 7, MaxConcurrency: 1}
+		claim := c.accountClaim(ref)
+		claim.MaxWaiting = 3
+		_, _, w := c.waitForAccount(ctx, ref, claim, time.Minute)
+		done <- w
 	}()
 	e.awaitWaiting(t, "7", 1)
 	cancel()
-	if <-done {
-		t.Fatal("acquired after the client left")
+	if w := <-done; w != waitCanceled {
+		t.Fatalf("ended %v", w)
 	}
 	e.awaitWaiting(t, "7", 0)
 }

@@ -936,10 +936,10 @@ func (s *wsSession) reuse(ctx context.Context, cl *call) (func(), *gwError) {
 	// The connection cannot move to another account, so its turns do not
 	// give way to requests queueing for this one.
 	claim := cl.accountClaim(s.ref)
-	claim.Continues = true
+	claim.IgnoreQueue = true
 	for {
-		release, v := cl.admit(ctx, claim)
-		ok := v == core.AdmissionGranted
+		release, adm, _ := cl.admit(ctx, claim)
+		ok := adm.Verdict == core.AdmissionGranted
 		if ok {
 			pendingRelease = release
 			if s.g.d.Limiter != nil {

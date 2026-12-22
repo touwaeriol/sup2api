@@ -90,11 +90,7 @@ func TestStickySessionStaysTogether(t *testing.T) {
 		e.accounts.set(2, func(acc *core.Account) { acc.Priority = 98 })
 		e.accounts.set(3, func(acc *core.Account) { acc.Priority = 97 })
 		// Someone queues for account 1, which has room for it.
-		waiter := core.AccountClaim{ID: "waiter", AccountID: 1, Slots: []core.SlotSpec{{Kind: "account", Limit: 1}}}
-		if _, ok, err := e.cqueue.Join(t.Context(), waiter, 8); err != nil || !ok {
-			t.Fatal(ok, err)
-		}
-		defer e.cqueue.Leave(waiter)
+		e.queueFor(1)
 		// Account 2 is full; the trace tells the two apart.
 		defer e.occupy(2)()
 		for _, req := range []map[string]any{sess, body(testModel, false)} {

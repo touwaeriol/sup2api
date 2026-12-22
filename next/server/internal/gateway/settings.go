@@ -232,6 +232,12 @@ func (s GatewaySettings) queueFallbackWait() time.Duration {
 	return time.Duration(s.QueueFallbackWaitSecond) * time.Second
 }
 
+// queueing says whether a request may queue for an account at all.
+func (s GatewaySettings) queueing() bool {
+	return (s.QueueStickyMaxWaiting > 0 && s.QueueStickyWaitSeconds > 0) ||
+		(s.QueueFallbackMaxWaiting > 0 && s.QueueFallbackWaitSecond > 0)
+}
+
 type settingsSnapshot struct {
 	gateway          GatewaySettings
 	sticky           StickySettings

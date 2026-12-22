@@ -248,6 +248,10 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 	if ref, release, _ := c.tryStickyBinding(ctx, cands, excluded, exhausted); ref != nil {
 		return ref, release, false
 	}
+	// The client left while queueing for its bound account.
+	if ctx.Err() != nil {
+		return nil, nil, false
+	}
 	// CONTRACTS §18.1: a stick rule does not leave a bound account that has no
 	// room, it answers 429; nor does a request that queued for its bound
 	// account and could not get in, whatever the rule.
@@ -289,7 +293,7 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 			limited = append(limited, ref)
 			continue
 		}
-		if queued[ref.ID] {
+		if queued[ref.ID] > 0 {
 			c.skipAccount(ref.ID, core.SchedQueued, "")
 			waitedFor = append(waitedFor, ref)
 			continue
@@ -318,7 +322,9 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 		return nil, nil, slices.ContainsFunc(limited, usable)
 	}
 	if ref := c.queueTarget(ctx, pool); ref != nil {
-		if release, w := c.waitForAccount(ctx, ref, c.gw.QueueFallbackMaxWaiting, c.gw.queueFallbackWait()); w == waitGranted {
+		claim := c.accountClaim(ref)
+		claim.MaxWaiting = c.gw.QueueFallbackMaxWaiting
+		if release, _, w := c.waitForAccount(ctx, ref, claim, c.gw.queueFallbackWait()); w == waitGranted {
 			return c.finishPick(ctx, ref, release, cands, excluded)
 		}
 	}
@@ -362,18 +368,19 @@ func (c *call) finishPick(ctx context.Context, ref *core.AccountRef, release fun
 
 // queuedAccounts are the accounts requests queue for, which a request without
 // a binding leaves alone rather than add to their queue while other accounts
-// have room. A bound request, a retry on its account and a token count do not
-// read them; a failed read leaves none out: admission has the last word.
-func (c *call) queuedAccounts(ctx context.Context) map[int64]bool {
-	if c.tokenCounting() || c.failureState.sameID != 0 || (c.sticky != nil && c.sticky.bound != 0) {
+// have room. With both queues off nobody queues; a bound request, a retry on
+// its account and a token count do not read them; a failed read leaves none
+// out: admission has the last word.
+func (c *call) queuedAccounts(ctx context.Context) map[int64]int {
+	if c.tokenCounting() || c.failureState.sameID != 0 || (c.sticky != nil && c.sticky.bound != 0) || !c.gw.queueing() {
 		return nil
 	}
-	queued, err := c.g.d.Queue.Queued(ctx)
+	waiting, err := c.g.d.Queue.Waiting(ctx)
 	if err != nil {
 		slog.WarnContext(ctx, "gateway: read account queues", "err", err)
 		return nil
 	}
-	return queued
+	return waiting
 }
 
 // tryStickyBinding honours this request's sticky binding once. ok reports
@@ -405,21 +412,26 @@ func (c *call) tryStickyBinding(ctx context.Context, cands []core.AccountRef, ex
 			s.refused = s.rule.OnFailure == onFailureStick
 			return nil, nil, true
 		}
-		release, v := c.acquireAccount(ctx, bound)
-		if v == core.AdmissionGranted {
-			s.hit = true
-			return bound, release, true
-		}
-		release, w := c.waitForAccount(ctx, bound, c.gw.QueueStickyMaxWaiting, c.gw.queueStickyWait())
+		claim := c.accountClaim(bound)
+		claim.MaxWaiting = c.gw.QueueStickyMaxWaiting
+		// A WebSocket turn cannot wait, nor go to another account mid-session.
+		claim.IgnoreQueue = claim.IgnoreQueue || c.ep.WebSocket()
+		release, v, w := c.waitForAccount(ctx, bound, claim, c.gw.queueStickyWait())
 		if w == waitGranted {
 			s.hit = true
 			return bound, release, true
 		}
+		if w == waitUnavailable {
+			c.skipAccount(bound.ID, core.SchedNotSchedulable, "")
+			excluded[bound.ID] = true
+			return nil, nil, true
+		}
 		c.skipAccount(bound.ID, skipReason(v), "")
 		// A request that queued for its account and could not get in (the
-		// queue was full, or the wait ran out) answers 429 whatever the
-		// rule: the session stays where its prompt cache is (2026-12-22).
-		s.refused = w == waitGaveUp || s.rule.OnFailure == onFailureStick
+		// queue was full, the wait ran out, the node began draining)
+		// answers 429 whatever the rule: the session stays where its
+		// prompt cache is (2026-12-22).
+		s.refused = w.gaveUp() || s.rule.OnFailure == onFailureStick
 		return nil, nil, true
 	}
 	if cooling, err := c.g.d.Accounts.IsCoolingDown(ctx, s.bound); err == nil && !cooling {
@@ -508,30 +520,34 @@ func (c *call) accountSlots(ref *core.AccountRef) []core.SlotSpec {
 // request was just on had its turn: it does not queue behind others.
 func (c *call) accountClaim(ref *core.AccountRef) core.AccountClaim {
 	return core.AccountClaim{ID: c.rid + ":" + uuid.NewString(), AccountID: ref.ID, Slots: c.accountSlots(ref),
-		Continues: c.failureState.sameID == ref.ID}
+		IgnoreQueue: c.failureState.sameID == ref.ID}
 }
 
 // acquireAccount takes ref's slots unless one is full or the room belongs to
 // requests queueing for it.
 func (c *call) acquireAccount(ctx context.Context, ref *core.AccountRef) (func(), core.AdmissionVerdict) {
-	return c.admit(ctx, c.accountClaim(ref))
+	release, adm, _ := c.admit(ctx, c.accountClaim(ref))
+	return release, adm.Verdict
 }
 
-// admit asks for claim's slots and keeps the context of their lease.
-func (c *call) admit(ctx context.Context, claim core.AccountClaim) (func(), core.AdmissionVerdict) {
+// admit asks for claim's slots and keeps the context of their lease. A claim
+// whose answer failed is given up: the slots it may have taken go back.
+func (c *call) admit(ctx context.Context, claim core.AccountClaim) (func(), core.Admission, error) {
 	if c.tokenCounting() {
 		c.slotCtx = ctx
-		return func() {}, core.AdmissionGranted
+		return func() {}, core.Admission{Verdict: core.AdmissionGranted}, nil
 	}
 	adm, err := c.g.d.Queue.Acquire(ctx, claim)
 	if err != nil {
 		slog.WarnContext(ctx, "gateway: acquire account slots", "account", claim.AccountID, "err", err)
+		c.g.d.Queue.Leave(claim)
+		return nil, adm, err
 	}
 	if adm.Verdict != core.AdmissionGranted {
-		return nil, adm.Verdict
+		return nil, adm, nil
 	}
 	c.slotCtx = adm.Lease
-	return adm.Release, adm.Verdict
+	return adm.Release, adm, nil
 }
 
 // skipReason is the scheduling trace's reason for an account not admitted.

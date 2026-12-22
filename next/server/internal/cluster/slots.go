@@ -156,8 +156,6 @@ func (s *Slots) hold(ctx context.Context, ids ...slotID) (context.Context, func(
 	leaseCtx, cancel := context.WithCancelCause(ctx)
 	s.mu.Lock()
 	for _, id := range ids {
-		// A try whose answer was lost left it to be released.
-		delete(s.unreleased, id)
 		s.held[id] = struct{}{}
 	}
 	s.mu.Unlock()
@@ -186,6 +184,14 @@ func (s *Slots) hold(ctx context.Context, ids ...slotID) (context.Context, func(
 			}
 		})
 	}
+}
+
+// holds reports whether id is held: released only by its release.
+func (s *Slots) holds(id slotID) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.held[id]
+	return ok
 }
 
 // releaseLater has the refresh loop remove ids, whose removal failed or whose
