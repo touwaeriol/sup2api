@@ -13,7 +13,8 @@
 | `k6/billing.js` | 端到端：单个 API Key 按固定到达率打网关，上游是 `next/deploy/mock-upstream` |
 | `toxiproxy/compose.yml` | 在核心和 PostgreSQL 之间加延迟、断开（故障注入） |
 | `local/lat.sh`、`local/run-e2e.sh` | 没有 Docker 时在本机设延迟、跑一次端到端并采集、对账（见 2 节“本机跑”） |
-| `../../e2e/loadtest_fixture_test.go` | `LT_FIXTURE=1` 时在核心上建压测用的用户、分组、账号和 API Key |
+| `../../e2e/loadtest_fixture_test.go` | `LT_FIXTURE=1` 时在核心上建压测用的用户、分组、账号和 API Key；`LT_CHAIN_ACCOUNTS=N` 时建全链路压测的账号（第 5 节） |
+| `k6/chain.js`、`chain/` | 全链路压测：两个核心、大量账号、会话、用户和 Key，可以换核心构建做对比（第 5 节） |
 
 `hot_full.sql` 里的记账语句抄自设计 §3.2，要与 `server/internal/billing/bill_usage.go` 保持一致，那边改了这里跟着改。
 
@@ -119,3 +120,61 @@
 4. 故障注入之后第 3 条仍然成立：不重复扣；只丢 kill 那一刻还在插入前队列里的记录，数量与日志（`logLost`）一致；
 5. 阶梯场景测出的拐点与第 1 步的 X 偏差在 30% 以内；
 6. 对照组（develop）在几百 RPM 就出现 503，证明环境能复现原来的问题。
+
+## 5. 全链路压测（大量账号，`chain/`）
+
+第 1–4 节压的是单个用户的计费；这一节压选号、会话粘滞、并发上限、转发、用量和计费整条链路：k6 → 两个核心（共用一个 PostgreSQL、一个 Valkey）→ anthropic 插件 → mock 上游。全部在本机回环端口上，不需要 Docker。
+
+| 文件 | 用途 |
+|---|---|
+| `chain/env.sh` | 端口、目录和库名，全部可用环境变量覆盖 |
+| `chain/build.sh <名字> [<next 目录>]` | 从任意检出构建核心和签名的插件包，放在 `$LT_HOME/build/<名字>`；用 `go build -overlay` 加一个 pprof 监听，不改产品代码 |
+| `chain/stack.sh up\|nodes\|down\|status` | 起停 PostgreSQL（`sdk/testpg` 的二进制，独立数据目录，`fsync=on`）、Valkey、mock、两个核心；每个构建用自己的库 `lt_<名字>`；`nodes` 会清空 Valkey |
+| `chain/fixture.sh` | 分组、用户、Key（SQL），账号（控制台 API），场景成员关系；可重复执行 |
+| `chain/run.sh <标签> <场景> <RPM>` | 跑一级：爬坡、保持、采样、pprof、等积压清空、对账；`mock` 场景绕过核心直接打 mock |
+| `chain/probe.sh <场景>` | 空闲时逐类请求测 Valkey 的 CPU 和命令数（有绑定、无会话、会话首个请求） |
+| `chain/report.py <levels.jsonl>...` | 把一个或几个构建的结果打成一张 Markdown 表 |
+
+场景（账号并发上限默认 4）：
+
+| 场景 | 账号 |
+|---|---|
+| `a` | 5000 个账号在一个分组 |
+| `b` | 同样 5000 个账号分在 50 个分组，每组 100 个 |
+| `c` | 饱和：前 `C_ACCOUNTS`（默认 100）个账号一个分组，容量 = 账号数 × 4 ÷ 平均时长（默认约 2.2 秒，100 个账号约 1.07 万 RPM），RPM 给到它以上 |
+| `d` | 参照：10 个不限并发的账号，候选几乎没有读取成本，量的是链路其余部分的上限 |
+
+默认负载：80% 请求带会话（`metadata.user_id`，每个会话 6 个请求、间隔 10 秒，各会话错开），20% 不带；80% 流式；首字节中位数 800ms（对数正态）加 20 个增量共 1.3 秒；2000 个用户各一个 Key；请求随机发给两个核心。都是 `k6/chain.js` 开头列出的环境变量，经 `run.sh` 传入。
+
+```sh
+export LT_HOME=$HOME/lt-chain            # 放在真实磁盘上，不要放内存盘
+# 需要 PATH 里有 go、psql、valkey-server、valkey-cli、jq、python3；k6 在 PATH、$LT_HOME/bin/k6 或 K6=<路径>
+# initdb/postgres 默认取 sdk/testpg 下载的那份（没有时先在 next/ 下 go run ./sdk/testpg/cmd/testpg start），或设 PG_BIN
+cd next/deploy/loadtest/chain
+bash build.sh base && bash stack.sh up && bash fixture.sh
+bash run.sh mock-100k mock 100000        # 先确认发生器和 mock 撑得住
+for r in 1000 2500 5000; do bash run.sh a-$r a $r; done
+for r in 5000 20000 50000; do bash run.sh b-$r b $r; done
+TIMEOUT=130 MAX_VUS=8000 bash run.sh c-12000 c 12000    # 排队最长 120 秒，客户端超时要更长
+python3 report.py $LT_HOME/out/levels.jsonl
+bash stack.sh down
+```
+
+对比另一个构建（改动所在的检出在 `/path/to/other`，脚本和 mock 仍用这一份）：
+
+```sh
+export CORE_BUILD=fix
+bash build.sh fix /path/to/other/next && bash stack.sh up && bash stack.sh nodes && bash fixture.sh
+OUT=$LT_HOME/out-fix bash run.sh a-2500 a 2500
+python3 report.py $LT_HOME/out/levels.jsonl $LT_HOME/out-fix/levels.jsonl
+```
+
+怎么读结果：
+
+- “首字节附加”= 客户端看到的首字节时间 − 要求 mock 等待的时间；“总耗时附加”同理，其中约 10–20ms 是 mock 自己 26 次定时器的误差（看 `mock` 场景的同一列）。只统计保持阶段开始的请求。
+- 一级的对账通过指：客户端完整收到的回答数 = 成功的用量行数（客户端超时放弃的请求，核心会读完上游并照常计费，允许多出这么多行）；没有 pending；每条计费行恰好一条流水，总额相等；每个用户余额 = 初始余额 + 流水；Valkey 里没有剩下的 `slot:*`；mock 看到的单账号在途峰值不超过并发上限（`GET /__inflight`）。
+- “未发出”是 k6 没有空闲 VU 而放弃的请求（`MAX_VUS`，默认 8 秒的量；预分配的不够、正在补时也会少量出现），说明目标到达率没有达到。
+- “别的任务”是同机其他进程占的核数，不为零时这一级的结果要重跑确认。
+- 每级的原始数据在 `$LT_HOME/out/<标签>/`：`k6.json`、`samples.jsonl`（每秒各进程 CPU/内存、Valkey、PostgreSQL、mock 在途）、`cpu1.pb.gz`（`go tool pprof $LT_HOME/build/<名字>/sub2api <文件>`）、`valkey_commandstats.txt`、`valkey_slowlog.txt`、`pg_statements.txt`、`reconcile.txt`、`node_warnings.txt`。
+
+没有覆盖：网关外壳（`sub2api-gateway`）、插件沙箱、核心到 PostgreSQL/Valkey 的网络延迟（要加时见第 2 节的 toxiproxy，把 `PGURL` 指过去）、上游错误与换号、大请求体、WebSocket。

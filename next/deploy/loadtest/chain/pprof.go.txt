@@ -1,0 +1,19 @@
+// Added to package main of the core by build.sh through `go build -overlay`:
+// the repository and the product binary have no pprof listener.
+package main
+
+import (
+	"net/http"
+	_ "net/http/pprof"
+	"os"
+	"runtime"
+)
+
+func init() {
+	addr := os.Getenv("LT_PPROF_ADDR")
+	if addr == "" {
+		return
+	}
+	runtime.SetMutexProfileFraction(100)
+	go func() { _ = http.ListenAndServe(addr, nil) }()
+}
