@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -252,14 +254,13 @@ func TestQueueLostInRedisKeepsTheOrder(t *testing.T) {
 		bindSession(t, e, s)
 	}
 	free := e.occupy(1)
-	order := make(chan string, len(sessions))
+	var wg sync.WaitGroup
 	for i, s := range sessions {
-		go func() {
-			if r := e.messages(withSession(body(testModel, false), s)); r.status != 200 {
+		wg.Go(func() {
+			if r := e.messages(tagged(withSession(body(testModel, false), s), s)); r.status != 200 {
 				t.Errorf("%s: %d %s", s, r.status, r.body)
 			}
-			order <- s
-		}()
+		})
 		e.awaitWaiting(t, "1", i+1)
 	}
 	rows := func() map[string]int64 {
@@ -279,10 +280,9 @@ func TestQueueLostInRedisKeepsTheOrder(t *testing.T) {
 	require.Eventually(t, func() bool { return len(rows()) == len(numbers) }, 5*time.Second, 10*time.Millisecond)
 	require.Equal(t, numbers, rows(), "asked again with their numbers")
 	free()
-	for _, want := range sessions {
-		if got := <-order; got != want {
-			t.Fatalf("served %s before %s", got, want)
-		}
+	wg.Wait()
+	if got := e.up.arrivals(sessions...); !slices.Equal(got, sessions) {
+		t.Fatalf("served in order %v, want %v", got, sessions)
 	}
 	e.assertIdle()
 }
