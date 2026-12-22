@@ -48,8 +48,13 @@ node() { # <n> <port> <pprof port>
     SUB2API_PG_MAX_CONNS="${SUB2API_PG_MAX_CONNS:-32}" SUB2API_BILLING_WORKERS="${SUB2API_BILLING_WORKERS:-16}" \
     SUB2API_LOG_LEVEL="${SUB2API_LOG_LEVEL:-info}" "$BUILD_DIR/sub2api"
 }
-nodes() {
+stop_nodes() {
   halt node1; halt node2
+  # A core killed with -9 (run.sh CHAOS=kill) leaves its plugin process behind.
+  pkill -f "^$RUN/node[12]/plugins-" || true
+}
+nodes() {
+  stop_nodes
   [ "$(psql "${PGURL/\/$LT_DB\?//postgres?}" -qAtc "select 1 from pg_database where datname='$LT_DB'")" = 1 ] ||
     psql "${PGURL/\/$LT_DB\?//postgres?}" -qc "create database $LT_DB"
   # Cooldowns, sessions, bindings and slots of an earlier build or run.
@@ -82,7 +87,7 @@ CONF
   alive mock || { MOCK_ADDR=127.0.0.1:$MOCK_PORT spawn mock "$LT_HOME/bin/mock-upstream"; waitfor mock curl -fsS "$MOCK_URL/healthz"; }
   nodes ;;
 nodes) nodes ;;
-down) for p in node1 node2 mock valkey; do halt $p; done; halt pg INT ;;
+down) stop_nodes; for p in mock valkey; do halt $p; done; halt pg INT ;;
 status) ;;
 *) echo "usage: stack.sh up|nodes|down|status" >&2; exit 2 ;;
 esac
