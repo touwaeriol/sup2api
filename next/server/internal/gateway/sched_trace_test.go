@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -18,6 +19,58 @@ func skipOf(tr *core.SchedulingTrace, id int64, reason string) *core.SchedulingS
 		}
 	}
 	return nil
+}
+
+func TestNoteDropped(t *testing.T) {
+	refs := func(ids ...int64) []core.AccountRef {
+		out := make([]core.AccountRef, len(ids))
+		for i, id := range ids {
+			out[i].ID = id
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name          string
+		before, after []core.AccountRef
+		want          []int64
+	}{
+		{"none dropped", refs(1, 2, 3), refs(1, 2, 3), nil},
+		{"none dropped, another order", refs(1, 2, 3), refs(3, 1, 2), nil},
+		{"some dropped", refs(1, 2, 3, 4), refs(2, 4), []int64{1, 3}},
+		{"some dropped, another order", refs(4, 1, 3, 2), refs(2, 4), []int64{1, 3}},
+		{"all dropped", refs(1, 2), refs(), []int64{1, 2}},
+		{"no accounts", nil, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &call{}
+			c.noteDropped(tc.before, tc.after, core.SchedAvailabilityBlocked)
+			var got []int64
+			for _, s := range c.sched.skips {
+				if s.Reason != core.SchedAvailabilityBlocked {
+					t.Fatalf("skip %+v", s)
+				}
+				got = append(got, s.AccountID)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("noted %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func BenchmarkNoteDropped(b *testing.B) {
+	before := weightedRefs(5000)
+	for _, bc := range []struct {
+		name  string
+		after []core.AccountRef
+	}{{"none", before}, {"one", before[1:]}, {"half", before[2500:]}} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				(&call{}).noteDropped(before, bc.after, core.SchedAvailabilityBlocked)
+			}
+		})
+	}
 }
 
 // A request no account could serve records why each account of the group was

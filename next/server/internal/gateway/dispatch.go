@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -474,24 +475,43 @@ func (c *call) exhausted(ctx context.Context, cands []core.AccountRef, excluded 
 	return out
 }
 
+// weightedDraw is an account's sort key in weightedOrder and the index the
+// account comes from.
+type weightedDraw struct {
+	key  float64
+	from int
+}
+
 // weightedOrder reorders grp by weighted random sampling without
 // replacement: an account is drawn first with probability proportional to
-// its weight w[i] (> 0, reordered along with grp). rnd yields [0,1).
+// its weight w[i] (> 0). rnd yields [0,1).
+//
+// Each account gets an exponential variate of rate w[i], and the smallest of
+// those is account i's with probability w[i] over the sum, at every rank, so
+// one sort stands for all the draws (Efraimidis and Spirakis).
 func weightedOrder(grp []core.AccountRef, w []float64, rnd func() float64) {
-	for i := 0; i < len(grp)-1; i++ {
-		total := 0.0
-		for j := i; j < len(grp); j++ {
-			total += w[j]
+	if len(grp) < 2 {
+		return
+	}
+	draws := make([]weightedDraw, len(grp))
+	for i := range draws {
+		// Log1p keeps the digits of a small u that 1-u would round away.
+		draws[i] = weightedDraw{key: -math.Log1p(-rnd()) / w[i], from: i}
+	}
+	// Equal keys keep the input order.
+	slices.SortFunc(draws, func(a, b weightedDraw) int {
+		return cmp.Or(cmp.Compare(a.key, b.key), cmp.Compare(a.from, b.from))
+	})
+	// Moved in place, one cycle at a time: a second slice of these large
+	// structs would be garbage on every pick.
+	for i := range draws {
+		first, at := grp[i], i
+		for draws[at].from != i {
+			next := draws[at].from
+			grp[at], draws[at].from = grp[next], at
+			at = next
 		}
-		r := rnd() * total
-		for j := i; j < len(grp); j++ {
-			r -= w[j]
-			if r < 0 || j == len(grp)-1 {
-				grp[i], grp[j] = grp[j], grp[i]
-				w[i], w[j] = w[j], w[i]
-				break
-			}
-		}
+		grp[at], draws[at].from = first, at
 	}
 }
 
