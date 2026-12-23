@@ -85,7 +85,7 @@ type SharedQueue struct {
 	waiting *snapshot.Shared[struct{}, map[int64]int] // one value, the list
 }
 
-var _ core.AccountQueue = (*SharedQueue)(nil)
+var _ core.PickQueue = (*SharedQueue)(nil)
 
 // Shared is q for the gateway, which reads the counts of slots: those a
 // refusal proves wrong are dropped.
@@ -117,7 +117,16 @@ func (q *SharedQueue) Acquire(ctx context.Context, claim core.AccountClaim) (cor
 // Waiting implements core.AccountQueue: at most snapshot.LiveAge old. The
 // map is shared: callers only read it.
 func (q *SharedQueue) Waiting(ctx context.Context) (map[int64]int, error) {
-	w, err := q.waiting.Get(ctx, []struct{}{{}})
+	return theList(q.waiting.Get(ctx, []struct{}{{}}))
+}
+
+// WaitingNow implements core.PickQueue.
+func (q *SharedQueue) WaitingNow(ctx context.Context) (map[int64]int, error) {
+	return theList(q.waiting.Fresh(ctx, []struct{}{{}}))
+}
+
+// theList is the one value of a read of SharedQueue.waiting.
+func theList(w []map[int64]int, err error) (map[int64]int, error) {
 	if err != nil {
 		return nil, err
 	}

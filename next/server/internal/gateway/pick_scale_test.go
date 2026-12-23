@@ -31,18 +31,18 @@ func (r *roundTrips) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.P
 
 // countedQueue counts the admissions and list reads of a queue.
 type countedQueue struct {
-	core.AccountQueue
+	core.PickQueue
 	acquires, lists atomic.Int64
 }
 
 func (q *countedQueue) Acquire(ctx context.Context, c core.AccountClaim) (core.Admission, error) {
 	q.acquires.Add(1)
-	return q.AccountQueue.Acquire(ctx, c)
+	return q.PickQueue.Acquire(ctx, c)
 }
 
 func (q *countedQueue) Waiting(ctx context.Context) (map[int64]int, error) {
 	q.lists.Add(1)
-	return q.AccountQueue.Waiting(ctx)
+	return q.PickQueue.Waiting(ctx)
 }
 
 // TestPickScale measures one request picking among 1000 accounts (or
@@ -72,7 +72,7 @@ func TestPickScale(t *testing.T) {
 	e := newEnv(t, func(e *env) {
 		var q *cluster.SharedQueue
 		slots, q = clusterQueue(rdb, fakeNode{})
-		queue = &countedQueue{AccountQueue: q}
+		queue = &countedQueue{PickQueue: q}
 		e.cslots, e.cqueue = slots, queue
 		for id := int64(4); id <= accounts; id++ {
 			e.accounts.add(testGroup, id, 50, fmt.Sprintf("acc-%d", id))

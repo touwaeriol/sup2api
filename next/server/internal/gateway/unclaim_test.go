@@ -8,19 +8,22 @@ import (
 	"testing"
 
 	"github.com/Sub2API-Devs/sup2api/next/sdk/manifest"
+	"github.com/Sub2API-Devs/sup2api/next/server/internal/account"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
 )
 
-// refusingLimiter fails the admissions of a fakeLimiter with err, when set,
-// and calls refusing before each one it refuses.
+// refusingLimiter fails the admissions of a fakeLimiter with err, when set, to
+// account errOn or, when that is 0, to any; and calls refusing before each one
+// it refuses.
 type refusingLimiter struct {
 	*fakeLimiter
 	err      error
+	errOn    int64
 	refusing func()
 }
 
 func (l *refusingLimiter) Reserve(ctx context.Context, ref core.AccountRef, model, session string, tokens int64) (core.RateHold, bool, error) {
-	if l.err != nil {
+	if l.err != nil && (l.errOn == 0 || l.errOn == ref.ID) {
 		return core.RateHold{}, false, l.err
 	}
 	if l.refused[ref.ID] && l.refusing != nil {
@@ -33,9 +36,10 @@ func (l *refusingLimiter) Reserve(ctx context.Context, ref core.AccountRef, mode
 // first three accounts are ids.
 type sessionEnv struct {
 	*env
+	rule string
 	lim  *refusingLimiter
 	ids  [3]int64
-	send func() (account int64, ok bool) // the account that served
+	send func() (status int, rec *core.UsageRecord) // what the client was told
 }
 
 // binding is the session's binding key, or "", and the account in it.
@@ -56,11 +60,33 @@ func (e *sessionEnv) assertBound(t *testing.T, want int64) {
 	}
 }
 
-func (e *sessionEnv) assertServed(t *testing.T, want int64) {
+func (e *sessionEnv) assertServed(t *testing.T, want int64) *core.UsageRecord {
 	t.Helper()
-	if got, ok := e.send(); !ok || got != want {
-		t.Fatalf("served by %d (%v), want %d", got, ok, want)
+	status, rec := e.send()
+	if status != http.StatusOK || *rec.AccountID != want {
+		t.Fatalf("%d by %v, want %d", status, rec.AccountID, want)
 	}
+	return rec
+}
+
+func (e *sessionEnv) assertNotServed(t *testing.T, want int) {
+	t.Helper()
+	if status, rec := e.send(); status != want || rec.AccountID != nil {
+		t.Fatalf("%d by %v, want %d", status, rec.AccountID, want)
+	}
+}
+
+// assertBoundRefused sends a request the session's account does not admit:
+// 429 under the stick rule, else another account serves it. The binding
+// stays either way.
+func (e *sessionEnv) assertBoundRefused(t *testing.T) {
+	t.Helper()
+	if e.rule == onFailureStick {
+		e.assertNotServed(t, http.StatusTooManyRequests)
+	} else if rec := e.assertServed(t, e.ids[1]); rec.StickyHit {
+		t.Fatal("a request served elsewhere counts as a hit")
+	}
+	e.assertBound(t, e.ids[0])
 }
 
 func (e *sessionEnv) assertNoRebind(t *testing.T) {
@@ -73,21 +99,18 @@ func (e *sessionEnv) assertNoRebind(t *testing.T) {
 }
 
 func httpSession(t *testing.T, rule string) *sessionEnv {
-	e := &sessionEnv{env: newEnv(t), ids: [3]int64{1, 2, 3}}
+	e := &sessionEnv{env: newEnv(t), rule: rule, ids: [3]int64{1, 2, 3}}
 	e.enableSticky(rule)
-	e.send = func() (int64, bool) {
+	e.send = func() (int, *core.UsageRecord) {
 		r := e.messages(withSession(body(testModel, false), "s1"))
-		if rec := e.record(); r.status == http.StatusOK {
-			return *rec.AccountID, true
-		}
-		return 0, false
+		return r.status, e.record()
 	}
 	return e
 }
 
 func wsSessionEnv(t *testing.T, rule string) *sessionEnv {
 	ws := newWSEnv(t)
-	e := &sessionEnv{env: ws.env, ids: [3]int64{11, 12, 13}}
+	e := &sessionEnv{env: ws.env, rule: rule, ids: [3]int64{11, 12, 13}}
 	e.accounts.addTyped(testGroup, 13, 1, "oa-13", "openai", "apikey")
 	r := builtinPlatform(t, manifest.PlatformOpenAI).StickyRules[0]
 	e.gw.rules.mu.Lock()
@@ -95,7 +118,7 @@ func wsSessionEnv(t *testing.T, rule string) *sessionEnv {
 		Match: r.Match, KeySources: r.KeySources, TTLSeconds: r.TTLSeconds, KeyIncludes: r.KeyIncludes, OnFailure: rule}})
 	e.gw.rules.mu.Unlock()
 	e.setSettings(noQueueSettings(), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
-	e.send = func() (int64, bool) {
+	e.send = func() (int, *core.UsageRecord) {
 		c := ws.mustDial()
 		defer c.conn.CloseNow()
 		msg := create(wsModel, "hello")
@@ -103,12 +126,14 @@ func wsSessionEnv(t *testing.T, rule string) *sessionEnv {
 		c.send(msg)
 		for {
 			ev, err := c.next()
-			if err != nil || ev.Get("type").String() == "error" {
-				e.record()
-				return 0, false
+			if err != nil {
+				t.Fatal(err)
 			}
-			if ev.Get("type").String() == "response.completed" {
-				return *e.record().AccountID, true
+			switch ev.Get("type").String() {
+			case "error":
+				return int(ev.Get("status").Int()), e.record()
+			case "response.completed":
+				return http.StatusOK, e.record()
 			}
 		}
 	}
@@ -150,28 +175,75 @@ func TestRefusedSessionLeavesNoBinding(t *testing.T) {
 		for _, id := range e.ids {
 			e.lim.refused[id] = true
 		}
-		if id, ok := e.send(); ok {
-			t.Fatalf("served by %d", id)
-		}
+		e.assertNotServed(t, http.StatusTooManyRequests)
 		e.assertBound(t, 0)
 		e.lim.err = errors.New("redis down")
-		if id, ok := e.send(); ok {
-			t.Fatalf("served by %d", id)
+		if status, rec := e.send(); status == http.StatusOK {
+			t.Fatalf("served by %d", *rec.AccountID)
 		}
 		e.assertBound(t, 0)
 	})
 }
 
-// A session bound before the request keeps its account when that refuses it.
+// A session bound before the request keeps its account when that refuses it,
+// and only leaves it for the request when its rule allows.
 func TestRefusedBoundSessionKeepsItsBinding(t *testing.T) {
 	eachSession(t, func(t *testing.T, e *sessionEnv) {
 		e.assertServed(t, e.ids[0])
 		e.lim.refused[e.ids[0]] = true
-		e.send()
-		e.assertBound(t, e.ids[0])
+		e.assertBoundRefused(t)
 		clear(e.lim.refused)
 		e.assertServed(t, e.ids[0])
 		e.assertNoRebind(t)
+	})
+}
+
+// Another node used up the bound account's limit a moment ago: the shared
+// usage still shows room, and only admission refuses.
+func TestBoundAccountAtItsLimitElsewhere(t *testing.T) {
+	const limit = 1_000_000
+	for name, ref := range map[string]core.AccountRef{"rpm": {RPMLimit: 2}, "tpm": {TPMLimit: limit}} {
+		t.Run(name, func(t *testing.T) {
+			eachSession(t, func(t *testing.T, e *sessionEnv) {
+				lim := account.NewLimiter(e.rdb).Shared()
+				e.gw.d.Limiter = lim
+				ref := ref
+				ref.ID = e.ids[0]
+				e.accounts.set(ref.ID, func(a *core.Account) { a.RPMLimit, a.TPMLimit = ref.RPMLimit, ref.TPMLimit })
+				e.assertServed(t, ref.ID)
+				if full, err := lim.Exhausted(t.Context(), []core.AccountRef{ref}, "", ""); err != nil || full[ref.ID] {
+					t.Fatal(full, err)
+				}
+				tokens := int64(0)
+				if ref.TPMLimit > 0 {
+					used, err := account.NewLimiter(e.rdb).Usage(t.Context(), []core.AccountRef{ref})
+					if err != nil {
+						t.Fatal(err)
+					}
+					tokens = limit - used[ref.ID].TPM
+				}
+				if _, ok, err := account.NewLimiter(e.rdb).Reserve(t.Context(), ref, "", "", tokens); err != nil || !ok {
+					t.Fatal(ok, err)
+				}
+				e.assertBoundRefused(t)
+				e.assertNoRebind(t)
+			})
+		})
+	}
+}
+
+// An admission that fails is no refusal: over HTTP the request ends as
+// unavailable, a WebSocket goes to another account, whatever the rule.
+func TestFailedAdmissionOfABoundSession(t *testing.T) {
+	eachSession(t, func(t *testing.T, e *sessionEnv) {
+		e.assertServed(t, e.ids[0])
+		e.lim.err, e.lim.errOn = errors.New("redis down"), e.ids[0]
+		if e.ids[0] == 1 { // HTTP
+			e.assertNotServed(t, http.StatusServiceUnavailable)
+		} else if rec := e.assertServed(t, e.ids[1]); rec.StickyHit {
+			t.Fatal("a request served elsewhere counts as a hit")
+		}
+		e.assertBound(t, e.ids[0])
 	})
 }
 

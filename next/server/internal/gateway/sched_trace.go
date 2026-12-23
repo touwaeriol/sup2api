@@ -27,10 +27,10 @@ type schedTrace struct {
 	skips                []core.SchedulingSkip
 	seen                 map[schedSkipKey]struct{}
 	omitted              int
-	// passing: an account was passed over for something that changes from
-	// one request to the next (rate limit, concurrency, a failed attempt),
-	// which is worth a record even when another account served.
-	passing bool
+	// passing counts the skips for something that changes from one request
+	// to the next (rate limit, concurrency, a failed attempt), which are
+	// worth a record even when another account served.
+	passing int
 	// unschedulable: the accounts of the group that were never offered, read
 	// once when no account could be picked.
 	unschedulable []core.UnschedulableAccount
@@ -56,10 +56,12 @@ func passingSchedReason(reason string) bool {
 // is noted once per reason; the first detail stands.
 func (c *call) skipAccount(id int64, reason, detail string) {
 	t := &c.sched
-	t.passing = t.passing || passingSchedReason(reason)
 	key := schedSkipKey{id, reason}
 	if _, ok := t.seen[key]; ok {
 		return
+	}
+	if passingSchedReason(reason) {
+		t.passing++
 	}
 	if t.seen == nil {
 		t.seen = map[schedSkipKey]struct{}{}
@@ -70,6 +72,25 @@ func (c *call) skipAccount(id int64, reason, detail string) {
 		return
 	}
 	t.skips = append(t.skips, core.SchedulingSkip{AccountID: id, Reason: reason, Detail: truncateUTF8(detail, maxSchedDetail)})
+}
+
+// accountPicked drops the notes that account id, which now gets an attempt,
+// was full, queued for or at a limit: it had room after all.
+func (c *call) accountPicked(id int64) {
+	t := &c.sched
+	for _, reason := range []string{core.SchedRateLimited, core.SchedConcurrencyFull, core.SchedQueued} {
+		key := schedSkipKey{id, reason}
+		if _, ok := t.seen[key]; !ok {
+			continue
+		}
+		delete(t.seen, key)
+		t.passing--
+		listed := len(t.skips)
+		t.skips = slices.DeleteFunc(t.skips, func(s core.SchedulingSkip) bool { return s.AccountID == id && s.Reason == reason })
+		if len(t.skips) == listed {
+			t.omitted--
+		}
+	}
 }
 
 // protocolSchedReason reports whether reason is one an account's protocol
@@ -258,7 +279,7 @@ func (c *call) concludeScheduling(ctx context.Context) {
 func (c *call) schedulingTrace() *core.SchedulingTrace {
 	t := &c.sched
 	none := c.rec != nil && c.rec.ErrorType == errTypeNoAccount
-	if !none && !t.passing {
+	if !none && t.passing == 0 {
 		return nil
 	}
 	tr := &core.SchedulingTrace{V: 1, Outcome: core.SchedulingPicked, Candidates: t.candidates, Eligible: t.eligible,

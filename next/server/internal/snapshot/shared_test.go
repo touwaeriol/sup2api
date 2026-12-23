@@ -171,6 +171,31 @@ func TestSharedFreshTakesOnlyLaterReads(t *testing.T) {
 	})
 }
 
+// A read that began before Fresh was called and failed says nothing of the
+// one Fresh waits for; a failure of that one is told, and Get is told of any.
+func TestSharedFreshOutlivesAnEarlierFailure(t *testing.T) {
+	sharedTest(t, func(t *testing.T, src *live, s *Shared[string, int]) {
+		down := errors.New("down")
+		src.set(1, time.Second, down)
+		get := async(s.Get, t.Context(), "a")
+		src.set(2, 10*time.Millisecond, nil)
+		time.Sleep(500 * time.Millisecond)
+		fresh, late := async(s.Fresh, t.Context(), "a", "b"), async(s.Get, t.Context(), "a")
+		require.Equal(t, answer{err: down}, <-get)
+		require.Equal(t, answer{err: down}, <-late)
+		require.Equal(t, answer{vals: []int{2, 2}}, <-fresh)
+		require.Equal(t, [][]string{{"a"}, {"b"}, {"a"}}, src.taken())
+
+		src.set(3, time.Second, down)
+		fresh = async(s.Fresh, t.Context(), "a")
+		time.Sleep(time.Millisecond)
+		again := async(s.Fresh, t.Context(), "a")
+		require.Equal(t, answer{err: down}, <-fresh)
+		require.Equal(t, answer{err: down}, <-again, "its own read failed too")
+		require.Len(t, src.taken(), 2)
+	})
+}
+
 func TestSharedFailureIsNotKept(t *testing.T) {
 	sharedTest(t, func(t *testing.T, src *live, s *Shared[string, int]) {
 		down := errors.New("down")

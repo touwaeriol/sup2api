@@ -115,25 +115,19 @@ func (c *call) dispatch(ctx context.Context) {
 		defer release()
 		if c.g.d.Limiter != nil {
 			admitted, err := c.admitRate(ref)
-			if err != nil || !admitted {
-				c.unclaimBinding(ctx, ref.ID)
-			}
 			if err != nil {
+				c.unclaimBinding(ctx, ref.ID)
 				release()
 				c.fail(fromCore(core.ErrUnavailable.WithMessage("account limits unavailable").WithCause(err), errTypeInternal))
 				return
 			}
 			if !admitted {
 				release()
-				excluded[ref.ID] = true
-				c.skipAccount(ref.ID, core.SchedRateLimited, "")
-				if c.sticky != nil {
-					c.sticky.hit = false
-				}
-				last = fromCore(core.ErrRateLimited.WithMessage("all accounts are busy or rate limited, please retry later"), errTypeNoAccount)
+				last = c.notAdmitted(ctx, ref, nil, excluded)
 				continue
 			}
 		}
+		c.accountPicked(ref.ID)
 		// The account is chosen: plugins that decide per account (e.g. one
 		// exempt from a check another is not) see it before anything is sent
 		// to it, on every attempt (CONTRACTS §85).
@@ -197,6 +191,22 @@ func (c *call) dispatch(ctx context.Context) {
 	}
 	c.fail(last)
 	c.finishSticky(ctx, 0, false)
+}
+
+// notAdmitted moves the request off ref, picked but then refused by its
+// limits, or whose admission failed with err (HTTP and a WebSocket handshake
+// alike), and is what the request answers when no other account serves it. A
+// refusal by the session's bound account is one more way for it to have no
+// room: under a stick rule the next pick ends the request (stickySession.refused).
+func (c *call) notAdmitted(ctx context.Context, ref *core.AccountRef, err error, excluded map[int64]bool) *gwError {
+	c.unclaimBinding(ctx, ref.ID)
+	excluded[ref.ID] = true
+	c.skipAccount(ref.ID, core.SchedRateLimited, "")
+	if s := c.sticky; s != nil {
+		s.refused = err == nil && s.hit && s.bound == ref.ID && s.rule.OnFailure == onFailureStick
+		s.hit = false
+	}
+	return fromCore(core.ErrRateLimited.WithMessage("all accounts are busy or rate limited, please retry later"), errTypeNoAccount)
 }
 
 // failOver moves the request off ref after a failed attempt (HTTP and a
@@ -275,7 +285,8 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 	// wants a tier it zeroed entirely split evenly gives each account 1.
 	over := c.rankOverrides(ctx, cands)
 	c.readBalance(ctx, cands)
-	var pool, limited []core.AccountRef
+	pool := make([]core.AccountRef, 0, len(cands))
+	var limited []core.AccountRef
 	for i := range cands {
 		if excluded[cands[i].ID] {
 			continue
