@@ -35,6 +35,10 @@ type ProtocolRules struct {
 	models map[string][]string
 	other  []string
 	listed bool
+	// closed are protocols explicitly closed by an account setting even when
+	// their family generation protocol is open (e.g. "anthropic.count_tokens"
+	// when settings.count_tokens is false).
+	closed []string
 }
 
 // NewProtocolRules compiles an account's protocols (nil = every protocol
@@ -62,6 +66,26 @@ func NewProtocolRules(protocols, extra []string, rules []ModelProtocolRule) *Pro
 		}
 	}
 	return r
+}
+
+// Close returns a copy of r with protocols explicitly closed, even when their
+// family generation protocol is open. With no protocols given, r is returned
+// unchanged (including nil).
+func (r *ProtocolRules) Close(protocols ...string) *ProtocolRules {
+	if len(protocols) == 0 {
+		return r
+	}
+	var cp ProtocolRules
+	if r != nil {
+		cp = *r
+	}
+	cp.closed = append(slices.Clone(cp.closed), protocols...)
+	return &cp
+}
+
+// Closed reports whether protocol was explicitly closed via Close.
+func (r *ProtocolRules) Closed(protocol string) bool {
+	return r != nil && slices.Contains(r.closed, protocol)
 }
 
 // Serves reports whether the account serves the (client) model on the
@@ -119,6 +143,9 @@ func (r *ProtocolRules) ModelProtocols(model string) []string {
 // serves judges protocol for a model whose rule is rule; listed is false for
 // a model without one.
 func (r *ProtocolRules) serves(rule []string, listed bool, protocol string, cross bool) (reason string, ok bool) {
+	if slices.Contains(r.closed, protocol) {
+		return SchedProtocolClosed, false
+	}
 	if family := CountTokensFamily(protocol); family != "" {
 		protocol = family
 	}

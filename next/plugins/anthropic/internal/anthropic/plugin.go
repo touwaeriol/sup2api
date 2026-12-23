@@ -5,6 +5,7 @@
 package anthropic
 
 import (
+	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk/fieldcheck"
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk/providers/anthropic"
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk/standard"
 )
@@ -13,5 +14,11 @@ import (
 func New() *standard.Platform { return standard.New(APIKey()) }
 
 // APIKey is the apikey type: the anthropic preset (every request field is
-// forwarded), its credentials api_key and base_url only.
-func APIKey() standard.Type { return anthropic.APIKey("apikey") }
+// forwarded), its credentials api_key and settings base_url and count_tokens.
+func APIKey() standard.Type {
+	t := anthropic.APIKey("apikey")
+	t.Spec.Fields = fieldcheck.Fields{
+		"count_tokens": fieldcheck.Bool(),
+	}
+	return t
+}

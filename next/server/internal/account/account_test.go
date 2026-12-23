@@ -481,7 +481,7 @@ func testGen(plat core.PlatformPlugin) *fakeGen {
 			Plugin: anthropic,
 			Type: manifest.AccountType{ID: "apikey", Label: manifest.LocalizedText{"en": "API Key", "zh": "API Key"},
 				Form: manifest.Form{Mode: "native", Component: "AnthropicKeyForm"}, SensitiveFields: []string{"api_key"},
-				SettingsFields:  []string{"base_url"},
+				SettingsFields:  []string{"base_url", "count_tokens"},
 				GuardedSettings: []manifest.GuardedSetting{{Field: "base_url", Allowed: []string{officialBaseURL}}},
 				UpstreamFields:  []string{"base_url"},
 				Platforms:       []manifest.AccountPlatform{{Platform: "anthropic", Answer: manifest.AnswerPassthrough}}},

@@ -151,10 +151,50 @@ func TestProtocolRulesModelProtocols(t *testing.T) {
 	}
 }
 
+func TestProtocolRulesClose(t *testing.T) {
+	if r := (*ProtocolRules)(nil).Close(); r != nil || r.Closed("anthropic.count_tokens") {
+		t.Fatalf("empty Close on nil = %+v", r)
+	}
+	closed := (*ProtocolRules)(nil).Close("anthropic.count_tokens")
+	if !closed.Closed("anthropic.count_tokens") || closed.Closed("anthropic.messages") {
+		t.Fatalf("Closed mismatch: %+v", closed)
+	}
+	if reason, ok := closed.Serves("claude-sonnet-4-6", "anthropic.messages", false); !ok || reason != "" {
+		t.Fatalf("generation protocol = %q, %v; want served", reason, ok)
+	}
+	if reason, ok := closed.Serves("claude-sonnet-4-6", "anthropic.count_tokens", false); ok || reason != SchedProtocolClosed {
+		t.Fatalf("closed count_tokens = %q, %v; want %q", reason, ok, SchedProtocolClosed)
+	}
+	if reason, ok := closed.ServesOthers("anthropic.count_tokens", false); ok || reason != SchedProtocolClosed {
+		t.Fatalf("ServesOthers closed count_tokens = %q, %v; want %q", reason, ok, SchedProtocolClosed)
+	}
+	if reason, ok := closed.Serves("gpt-5", "openai.chat", true); ok || reason != SchedConversionNotEnabled {
+		t.Fatalf("cross conversion without binding = %q, %v; want %q", reason, ok, SchedConversionNotEnabled)
+	}
+
+	withRule := NewProtocolRules(nil, []string{"gemini.generate"}, []ModelProtocolRule{
+		{Models: []string{"claude-sonnet-4-6"}, Protocols: []string{"anthropic.messages"}},
+	}).Close("anthropic.count_tokens")
+	if reason, ok := withRule.Serves("claude-sonnet-4-6", "anthropic.messages", false); !ok || reason != "" {
+		t.Fatalf("named model generation = %q, %v", reason, ok)
+	}
+	if reason, ok := withRule.Serves("claude-sonnet-4-6", "anthropic.count_tokens", false); ok || reason != SchedProtocolClosed {
+		t.Fatalf("named model closed count_tokens = %q, %v", reason, ok)
+	}
+	if reason, ok := withRule.Serves("gemini-2.5-pro", "gemini.count_tokens", true); !ok || reason != "" {
+		t.Fatalf("other family count_tokens = %q, %v", reason, ok)
+	}
+}
+
 // The decision runs for every candidate of every request: it must not
 // allocate, with or without a binding, served or not.
 func TestProtocolRulesServesDoesNotAllocate(t *testing.T) {
-	for name, rules := range map[string]*ProtocolRules{"no binding": nil, "50 rules": benchRules()} {
+	for name, rules := range map[string]*ProtocolRules{
+		"no binding":        nil,
+		"no binding closed": (*ProtocolRules)(nil).Close("anthropic.count_tokens"),
+		"50 rules":          benchRules(),
+		"50 rules closed":   benchRules().Close("anthropic.count_tokens"),
+	} {
 		refs := benchCandidates(500, rules)
 		for _, q := range []struct {
 			model, protocol string

@@ -1,7 +1,9 @@
 package account
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"slices"
 	"strconv"
 	"strings"
@@ -147,10 +149,47 @@ type protocolBinding struct {
 	protocols []string
 	extra     []string
 	rules     []core.ModelProtocolRule
+	closed    []string
+}
+
+const anthropicCountTokensProtocol = "anthropic.count_tokens"
+
+// settingsCountTokensDisabled reports whether a full settings JSON object
+// explicitly sets count_tokens to false.
+func settingsCountTokensDisabled(settings []byte) bool {
+	if len(settings) == 0 {
+		return false
+	}
+	var s struct {
+		CountTokens *bool `json:"count_tokens"`
+	}
+	return json.Unmarshal(settings, &s) == nil && s.CountTokens != nil && !*s.CountTokens
+}
+
+// rawJSONFalse reports whether a JSON scalar extracted from settings is the
+// boolean literal false.
+func rawJSONFalse(raw []byte) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("false"))
+}
+
+// closedSettingsProtocols lists the protocols closed by an account's plugin
+// settings (for anthropic accounts, settings.count_tokens == false closes
+// anthropic.count_tokens).
+func closedSettingsProtocols(pluginKey string, countTokensDisabled bool) []string {
+	if countTokensDisabled && pluginKey == "anthropic" {
+		return []string{anthropicCountTokensProtocol}
+	}
+	return nil
 }
 
 func (a *row) protocolBinding() protocolBinding {
-	return protocolBinding{models: a.Models, protocols: a.Protocols, extra: a.ExtraProtocols, rules: parseModelProtocols(a.ModelProtocols)}
+	return protocolBinding{
+		models:    a.Models,
+		protocols: a.Protocols,
+		extra:     a.ExtraProtocols,
+		rules:     parseModelProtocols(a.ModelProtocols),
+		closed:    closedSettingsProtocols(a.PluginKey, settingsCountTokensDisabled(a.Settings)),
+	}
 }
 
 // savedBinding is the binding of a saved account, none for nil (a create).
@@ -164,7 +203,7 @@ func (a *row) savedBinding() protocolBinding {
 // compile is the binding as the scheduler judges it; nil when the account
 // has none of protocols, extra_protocols and model_protocols.
 func (b protocolBinding) compile() *core.ProtocolRules {
-	return core.NewProtocolRules(b.protocols, b.extra, b.rules)
+	return core.NewProtocolRules(b.protocols, b.extra, b.rules).Close(b.closed...)
 }
 
 // setsProtocols reports a request carrying protocols, extra_protocols or
@@ -586,9 +625,10 @@ func (s *Service) GroupServedProtocols(ctx context.Context, groupIDs []int64) (m
 		Protocols      store.Strings `gorm:"column:protocols"`
 		ExtraProtocols store.Strings `gorm:"column:extra_protocols"`
 		ModelProtocols []byte        `gorm:"column:model_protocols"`
+		CountTokens    []byte        `gorm:"column:count_tokens"`
 	}
 	if err := store.G(ctx, s.d.DB.Gorm).Table("accounts a").
-		Select("ag.group_id, a.plugin_key, a.type, a.models, a.protocols, a.extra_protocols, NULLIF(a.model_protocols, '[]'::jsonb) AS model_protocols").
+		Select("ag.group_id, a.plugin_key, a.type, a.models, a.protocols, a.extra_protocols, NULLIF(a.model_protocols, '[]'::jsonb) AS model_protocols, a.settings->'count_tokens' AS count_tokens").
 		Joins("JOIN account_groups ag ON ag.account_id = a.id").
 		Where("ag.group_id = ANY(?) AND a.deleted_at IS NULL", store.Int64s(groupIDs)).Scan(&members).Error; err != nil {
 		return nil, err
@@ -607,7 +647,13 @@ func (s *Service) GroupServedProtocols(ctx context.Context, groupIDs []int64) (m
 		if counts[m.GroupID] == nil {
 			counts[m.GroupID] = map[string]int{}
 		}
-		b := protocolBinding{models: m.Models, protocols: m.Protocols, extra: m.ExtraProtocols, rules: parseModelProtocols(m.ModelProtocols)}
+		b := protocolBinding{
+			models:    m.Models,
+			protocols: m.Protocols,
+			extra:     m.ExtraProtocols,
+			rules:     parseModelProtocols(m.ModelProtocols),
+			closed:    closedSettingsProtocols(m.PluginKey, rawJSONFalse(m.CountTokens)),
+		}
 		for _, sp := range b.servedProtocols(served) {
 			counts[m.GroupID][sp.Protocol]++
 		}

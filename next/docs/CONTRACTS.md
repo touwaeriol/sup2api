@@ -7998,7 +7998,7 @@ ALTER TABLE accounts ADD COLUMN IF NOT EXISTS extra_protocols text[] NOT NULL DE
 - 条目里的声明协议实际生效的是它与 `protocols` 的交集；列了账号没开放的声明协议不报错（控制台给警告）。条目里的转换协议不受 `protocols` 影响。
 - 丢失策略不变（§88.4）：开了转换之后，照旧按账号 > 分组 > allow 判定有损转换能否接受。
 
-**count_tokens**：`anthropic.count_tokens`、`gemini.count_tokens` 不出现在这三个字段里，跟随同族的生成协议（`core.CountTokensFamily`：`anthropic.messages`、`gemini.generate`）。模型在生成协议下提供，计数就提供（原生转发或本地估算，§88.2）；生成协议关了，计数也关。
+**count_tokens**：`anthropic.count_tokens`、`gemini.count_tokens` 不出现在这三个字段里，跟随同族的生成协议（`core.CountTokensFamily`：`anthropic.messages`、`gemini.generate`）。模型在生成协议下提供，计数就提供（原生转发或本地估算，§88.2）；生成协议关了，计数也关。例外是账号设置显式关闭计数转发（如 `anthropic` 账号设置 `count_tokens: false`，见 §176）：编译进 `ProtocolRules` 的关闭列表（`ProtocolRules.Close`）在换成同族生成协议前先行判定为 `protocol_closed`。
 
 ### 110.3 判定规则与顺序
 
@@ -8870,7 +8870,7 @@ ALTER TABLE usage_logs
 ### 119.7 已知限制
 
 - 都没有对真实站点或真实 TypeSafe 账号验证过；站点接口形状来自官方文档与源码行为。
-- newapi：余额是站点的额度点数，不是钱，不同站点的点数不可比；令牌不限额且站点没开"允许查询用户额度"时显示不限，看不到用户真实余额；Gemini `countTokens` 不转发；Responses WebSocket 与 Anthropic `count_tokens` 以 touwaeriol/new-api 的 `codingplus` 分支为准（两条都有），上游 New API 没有（404 `Invalid URL`，不换号），接这类站点用协议绑定关掉 `openai.responses_ws`、`anthropic.count_tokens`；New API 对"分组里没有这个模型"回的状态码未核实，回 403 时会误停用账号（先用协议绑定或故障策略 §58 处理）。
+- newapi：余额是站点的额度点数，不是钱，不同站点的点数不可比；令牌不限额且站点没开"允许查询用户额度"时显示不限，看不到用户真实余额；Gemini `countTokens` 不转发；Responses WebSocket 与 Anthropic `count_tokens` 以 touwaeriol/new-api 的 `codingplus` 分支为准（两条都有），上游原版 New API 没有（404 `Invalid URL`，不换号；`protocols` 可单独关闭 `openai.responses_ws`，而 `anthropic.count_tokens` 在协议绑定中跟随 `anthropic.messages` 不能单独关闭——单接 Anthropic 兼容中转且无计数接口时可用 `anthropic` 账号并关闭 `count_tokens` 开关，见 §176）；New API 对"分组里没有这个模型"回的状态码未核实，回 403 时会误停用账号（先用协议绑定或故障策略 §58 处理）。
 - sub2api：上游 Key 能用哪些协议取决于它在站点上的分组，插件看不出来，要运营方按分组收窄协议；旧版只配了速率限制、没配总额度的 Key 在 `/v1/usage` 里没有金额字段，余额显示为暂时失败；`rate_limits` 不读。
 - 生图只收 JSON 请求体（§118.1）。typesafe 的转发要本平台启用 typesafe 插件；经 newapi 转发还要上游站点装了 TypeSafe 扩展。
 
@@ -11882,3 +11882,17 @@ var ErrKVCASUnsupported = errors.New("pluginsdk: KV compare-and-swap is not supp
 - `credentials`：凭证明文变了才有。`settings`：请求带了 `settings`，或随凭证提交的设置字段（如 `base_url`）变了（此前后者记成 `credentials`）。其余字段名仍表示“请求里带了”，不比较新旧值。
 - 凭证没变时不写 `credentials_enc`；凭证、设置、代理都没变时不清余额快照（§52.3）。`refreshSaved`（§48.3 第 5 条）照旧：已到期的凭证保存后立即续期。
 - 插件规范化改了已存的凭证（如 codex 给旧账号补 `installation_id`、把字符串 `expires_at` 改成数字）也算变化：写入的明文确实不同。每个账号最多一次，之后已是规范形式。
+
+## 176. Anthropic 账号的 `count_tokens` 转发开关（2026-12-24；无迁移；插件协议 4、Host API 11、界面包 4.3.0 不变；`anthropic` 0.6.3）
+
+### 176.1 插件清单、校验与表单（`plugins/anthropic` 0.6.3）
+
+- `accountTypes[0]`（`apikey`）的 `settingsFields` 为 `["base_url", "count_tokens"]`（`hostCompat` 保持 `>=0.3.0 <0.4.0`）。
+- `ValidateCredentials`（`apikey.Spec.Fields`）：`count_tokens` 为可选布尔值（`fieldcheck.Bool()`），非布尔类型报字段错误 `count_tokens`（`type`）；缺省与 `true` 均表示开启，存量账号无需迁移。
+- 原生表单 `AnthropicKeyForm`：在 `base_url` 下方常驻渲染 `SSwitch`（`count_tokens`）。新建账号及未存该键的存量老账号均默认显示为开启（`true`），未触碰开关时不向已保存对象注入多余键；切换为关闭时保存 `count_tokens: false`，再打开时保存 `count_tokens: true`。
+
+### 176.2 核心调度与协议视图（`core`、`account`、`gateway`）
+
+- **协议规则编译**：`core.ProtocolRules` 增加 `Close(protocols ...string)` 与 `Closed(protocol string) bool`（不传关闭项时原样返回，无绑定且未关闭时仍为 `nil`，`Serves` 保持 0 次内存分配）。账号属于 `anthropic` 插件且 `accounts.settings` 中 `count_tokens` 显式为 JSON 布尔 `false` 时，在单账号加载/`served_protocols`（`row.protocolBinding`）、分组调度快照（`readGroupSnap` 读取 `a.settings->'count_tokens'`）与分组开放协议统计（`GroupServedProtocols`）三处统一编译关闭 `"anthropic.count_tokens"`；修改保存后随 `account:changed` 广播立即失效各节点快照。
+- **网关调度**：`anthropic.count_tokens`（`POST /v1/messages/count_tokens`）不参与粘性会话，按普通请求经 `ineligibleReason` 选号。`count_tokens: false` 的账号在 `ProtocolRules.Serves` 中先于同族跟随规则返回 `SchedProtocolClosed`（`protocol_closed: anthropic.count_tokens`），直接跳过该账号并按正常的 `Priority → Grade → Weight` 调度给同分组其他支持 `count_tokens` 的账号（含更低优先级的账号），不会转发至该账号上游，也不会将 `anthropic.count_tokens` 请求转为该账号的本地估算；分组内所有账号都不服务该端点时按 §110.5 返回 404 `no account in this group serves this model on this endpoint`。若该账号另外开放了 `gemini.generate`，收到 `gemini.count_tokens` 的跨协议转换计数请求时因 `ProtocolRules.Closed("anthropic.count_tokens")` 为真直接走 `countFallback` 本地估算，不向其上游发送 `/v1/messages/count_tokens`。
+- **协议视图**：`count_tokens: false` 的账号在 `GET /accounts/:id`（及创建、更新返回）的 `served_protocols` 中不列出 `anthropic.count_tokens`，`GET /groups/:id` 与 `GET /me/groups` 的 `served_protocols` 中 `anthropic.count_tokens` 的账号计数亦不计入该账号。

@@ -958,3 +958,74 @@ func TestAccountRuleOneMovesDeclaredExtras(t *testing.T) {
 	require.Equal(t, []any{"openai.chat"}, data(out)["extra_protocols"])
 	require.False(t, opened(), "unticked: closed, nothing carries it back")
 }
+
+// An anthropic account with settings.count_tokens = false closes
+// anthropic.count_tokens while keeping anthropic.messages open, across
+// account views, group snapshots and group protocol counts.
+func TestAccountCountTokensSetting(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	group := testutil.InsertGroup(t, e.db, "count-switch")
+
+	create := func(name string, creds map[string]any) (int64, map[string]any) {
+		code, out := e.do("POST", "/accounts", map[string]any{
+			"name": name, "plugin_key": "anthropic", "type": "apikey",
+			"group_ids": []int64{group}, "credentials": creds,
+		})
+		require.Equal(t, 201, code, fmt.Sprint(out))
+		d := data(out)
+		return int64(d["id"].(float64)), d
+	}
+	servedNames := func(d map[string]any) []string {
+		var out []string
+		for _, item := range d["served_protocols"].([]any) {
+			out = append(out, item.(map[string]any)["protocol"].(string))
+		}
+		return out
+	}
+
+	offID, offData := create("no-count", map[string]any{"api_key": "sk-good-key-123", "count_tokens": false})
+	onID, onData := create("with-count", map[string]any{"api_key": "sk-good-key-456"})
+
+	require.Equal(t, []string{"anthropic.messages"}, servedNames(offData))
+	require.Equal(t, []string{"anthropic.messages", "anthropic.count_tokens"}, servedNames(onData))
+
+	// Group snapshot (readGroupSnap) scans both rows accurately.
+	cands, err := e.svc.Candidates(ctx, group, []core.AccountTypeKey{{PluginKey: "anthropic", Type: "apikey"}})
+	require.NoError(t, err)
+	require.Len(t, cands, 2)
+	byID := map[int64]core.AccountRef{cands[0].ID: cands[0], cands[1].ID: cands[1]}
+	reason, ok := byID[offID].ProtocolRules.Serves("claude-sonnet-4-6", "anthropic.count_tokens", false)
+	require.False(t, ok)
+	require.Equal(t, core.SchedProtocolClosed, reason)
+	_, ok = byID[offID].ProtocolRules.Serves("claude-sonnet-4-6", "anthropic.messages", false)
+	require.True(t, ok)
+	require.Nil(t, byID[onID].ProtocolRules)
+
+	// GroupServedProtocols counts count_tokens on the enabled account only.
+	gp, err := e.svc.GroupServedProtocols(ctx, []int64{group})
+	require.NoError(t, err)
+	require.Equal(t, []core.GroupServedProtocol{
+		{Protocol: "anthropic.messages", Accounts: 2},
+		{Protocol: "anthropic.count_tokens", Accounts: 1},
+	}, gp[group])
+
+	// Turning count_tokens back on invalidates the snapshot immediately.
+	code, out := e.do("PATCH", fmt.Sprintf("/accounts/%d", offID), map[string]any{
+		"credentials": map[string]any{"api_key": "****", "count_tokens": true},
+	})
+	require.Equal(t, 200, code, fmt.Sprint(out))
+	require.Equal(t, []string{"anthropic.messages", "anthropic.count_tokens"}, servedNames(data(out)))
+
+	cands, err = e.svc.Candidates(ctx, group, []core.AccountTypeKey{{PluginKey: "anthropic", Type: "apikey"}})
+	require.NoError(t, err)
+	byID = map[int64]core.AccountRef{cands[0].ID: cands[0], cands[1].ID: cands[1]}
+	require.Nil(t, byID[offID].ProtocolRules)
+
+	gp, err = e.svc.GroupServedProtocols(ctx, []int64{group})
+	require.NoError(t, err)
+	require.Equal(t, []core.GroupServedProtocol{
+		{Protocol: "anthropic.messages", Accounts: 2},
+		{Protocol: "anthropic.count_tokens", Accounts: 2},
+	}, gp[group])
+}

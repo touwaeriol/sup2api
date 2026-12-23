@@ -76,7 +76,7 @@ func (c *call) usable(ctx context.Context, ref *core.AccountRef) bool {
 	if rt == nil {
 		return false
 	}
-	if rt.conv == nil {
+	if rt.conv == nil || rt.countFallback && ref.ProtocolRules.Closed(rt.upstream) {
 		return true
 	}
 	// A count falls back to the local estimate (typeRoute.countFallback);

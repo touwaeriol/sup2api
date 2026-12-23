@@ -615,6 +615,43 @@ func TestProtocolBindingCountTokensFollowsGeneration(t *testing.T) {
 		b.accounts.bind(1, []string{}, protocolRule([]string{"openai.chat"}, otherModel))
 		b.notServed(func() result { return b.countFor(testModel) }, 1, core.SchedProtocolClosed, "anthropic.count_tokens")
 	})
+	t.Run("account count_tokens switch off skips the account like a closed protocol", func(t *testing.T) {
+		b := newBindingEnv(t)
+		// Account 1 (higher priority) has count_tokens turned off; account 2
+		// (lower priority) keeps it on. Messages still pick account 1, while
+		// count_tokens skips account 1 and forwards upstream through account 2.
+		b.accounts.groups[testGroup] = []int64{1, 2}
+		b.accounts.accounts[1].Priority = 100
+		b.accounts.accounts[2].Priority = 10
+		b.accounts.accounts[1].ProtocolRules = (*core.ProtocolRules)(nil).Close("anthropic.count_tokens")
+
+		b.served(b.messagesFor(testModel), 1, messagesProtocol)
+		r := b.countFor(testModel)
+		if string(r.body) != `{"input_tokens":42}` {
+			t.Fatalf("%d %s", r.status, r.body)
+		}
+		b.served(r, 2, "anthropic.count_tokens")
+
+		// Alone in the group with count_tokens off: messages work, count_tokens
+		// answers 404 without upstream relay or local estimation.
+		b.accounts.groups[testGroup] = []int64{1}
+		b.served(b.messagesFor(testModel), 1, messagesProtocol)
+		b.notServed(func() result { return b.countFor(testModel) }, 1, core.SchedProtocolClosed, "anthropic.count_tokens")
+
+		// When the same account opens gemini.generate, a converted Gemini
+		// countTokens request falls straight back to the local estimate without
+		// hitting the absent /v1/messages/count_tokens upstream.
+		b.accounts.accounts[1].ProtocolRules = core.NewProtocolRules(nil, []string{"gemini.generate"}, nil).Close("anthropic.count_tokens")
+		sentBefore := b.sent()
+		gr := geminiCount(b.env, geminiCountBody)
+		if gr.status != 200 || !gr.json().Get("totalTokens").Exists() {
+			t.Fatalf("gemini countTokens: %d %s", gr.status, gr.body)
+		}
+		rec := b.record()
+		if !rec.Success || *rec.AccountID != 1 || rec.UpstreamProtocol != upstreamLocal || b.sent() != sentBefore {
+			t.Fatalf("record %+v, sent delta %d", rec, b.sent()-sentBefore)
+		}
+	})
 }
 
 // (h) An account without a binding serves the protocols of its type's own

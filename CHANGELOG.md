@@ -8,6 +8,10 @@
 
 开发完成、尚未上线的改动。发布时改成发布日期的一节，补上提交、实际版本号和发布过程。
 
+### 核心与 anthropic 0.6.3（未发布）：Anthropic 账号新增 `count_tokens` 转发开关（无迁移，可滚动）
+
+- **Anthropic 账号 `count_tokens` 开关**（CONTRACTS §110.2、§176，`anthropic` 0.6.3）：`apikey` 账号类型 `settingsFields` 与 `AnthropicKeyForm` 新增布尔开关 `count_tokens`（新建与未配置的存量账号默认均为 `true`）。接入未实现 `/v1/messages/count_tokens` 的第三方 Anthropic 兼容端点时可关闭该开关：关闭后不影响 `/v1/messages`，客户端 `/v1/messages/count_tokens` 请求在选号阶段按 `protocol_closed` 跳过该账号并照常按优先级与权重调度至同分组其他支持 `count_tokens` 的账号（组内无任何可用账号时返回 404）；账号与分组的 `served_protocols` 同步反映该开关状态。
+
 ### 商店插件补丁版本：用 x/net v0.64.0 重新打包（GO-2026-7051）（未发布；不随核心内置，核心版本不变）
 
 - **插件**：不在内置清单（`build-go.sh` 的 `BUILTIN_PLUGINS`、`BUILTIN_PLUGINS_INSTALL_ONLY`）里的 5 个插件，已发布的商店包（GitHub Release `plugin-<key>-v<版本>`）仍是 `golang.org/x/net` v0.60.0 构建；它们的 `go.mod`/`go.sum` 已是 v0.64.0，升补丁版本以便重新打包、登记：azure_openai 0.3.1 → **0.3.2**、bedrock 0.3.1 → **0.3.2**、guard 0.5.0 → **0.5.1**、relay 0.6.1 → **0.6.2**、vertex 0.3.1 → **0.3.2**（商店 `index-main`、`index-develop` 里最新分别是 azure_openai 0.3.1、bedrock 0.3.1、relay 0.6.1、vertex 0.3.1；guard 不在索引里，只发过 Release，最新 0.5.0）。插件自身代码、迁移、界面与 `hostCompat`（`>=0.3.0 <0.4.0`）都不变；guardtest 构建随之改为 `0.5.1-test`（e2e `guard.go`）。

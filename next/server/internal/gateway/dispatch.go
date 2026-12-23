@@ -825,6 +825,8 @@ func (c *call) attempt(ctx context.Context, ref *core.AccountRef, n int) attempt
 	upBody := c.bodyFor(ctx, rt)
 	if rt.conv != nil {
 		switch {
+		case rt.countFallback && ref.ProtocolRules.Closed(rt.upstream):
+			return c.countFallback(ctx, rt, ref, "upstream count disabled")
 		case rt.countFallback && !c.convertsFor(ctx, rt, ref):
 			return c.countFallback(ctx, rt, ref, "request conversion refused")
 		case !c.prepareRoute(ctx, rt, ref):
