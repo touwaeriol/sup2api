@@ -20,7 +20,8 @@ const (
 // reader gets a value read longer than maxAge ago: past it, readers wait. An
 // age counts from when the read began, as the value may be that old. Unlike
 // Map, a failure is never kept nor covered by an older value: the readers
-// that waited for the read get it, and the next reader reads again.
+// that waited for the read get it, and the next reader reads again. Fresh does
+// not take the failure of a read that began before it either.
 type Shared[K comparable, V any] struct {
 	maxAge time.Duration
 	load   func(context.Context, []K) ([]V, error)
@@ -40,8 +41,9 @@ type shared[V any] struct {
 
 // sharedRead is one read of a batch of keys.
 type sharedRead struct {
-	done chan struct{} // closed when the read ended
-	err  error         // set before done closes
+	began time.Time
+	done  chan struct{} // closed when the read ended
+	err   error         // set before done closes
 }
 
 // NewShared builds a Shared; load returns the values of keys, in order.
@@ -51,12 +53,12 @@ func NewShared[K comparable, V any](maxAge time.Duration, load func(context.Cont
 
 // Get returns the values of keys, in order, each read at most maxAge ago.
 func (s *Shared[K, V]) Get(ctx context.Context, keys []K) ([]V, error) {
-	return s.readSince(ctx, keys, time.Now().Add(-s.maxAge))
+	return s.readSince(ctx, keys, time.Now().Add(-s.maxAge), false)
 }
 
 // Fresh is Get of values whose read began after the call.
 func (s *Shared[K, V]) Fresh(ctx context.Context, keys []K) ([]V, error) {
-	return s.readSince(ctx, keys, time.Now())
+	return s.readSince(ctx, keys, time.Now(), true)
 }
 
 // Peek returns the value kept for k, of any age, without reading it.
@@ -81,8 +83,9 @@ func (s *Shared[K, V]) Invalidate(keys ...K) {
 }
 
 // readSince returns the values of keys, each of a read begun at since or
-// later.
-func (s *Shared[K, V]) readSince(ctx context.Context, keys []K, since time.Time) ([]V, error) {
+// later. The failure of an earlier read it waited for is its answer too,
+// unless retry: then it looks again, and by then nothing older is in progress.
+func (s *Shared[K, V]) readSince(ctx context.Context, keys []K, since time.Time, retry bool) ([]V, error) {
 	out, missing := s.cached(keys, since)
 	if len(missing) == 0 {
 		return out, nil
@@ -104,7 +107,7 @@ func (s *Shared[K, V]) readSince(ctx context.Context, keys []K, since time.Time)
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
-			if r.err != nil {
+			if r.err != nil && !(retry && r.began.Before(since)) {
 				return nil, r.err
 			}
 		}
@@ -146,7 +149,7 @@ func (s *Shared[K, V]) join(ctx context.Context, keys []K, held []*shared[V], si
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
-	own := &sharedRead{done: make(chan struct{})}
+	own := &sharedRead{began: now, done: make(chan struct{})}
 	var missing []K
 	var entries []*shared[V]
 	var reads []*sharedRead
@@ -177,14 +180,14 @@ func (s *Shared[K, V]) join(ctx context.Context, keys []K, held []*shared[V], si
 	}
 	if len(missing) > 0 {
 		s.sweep(now)
-		go s.run(ctx, own, now, missing, entries)
+		go s.run(ctx, own, missing, entries)
 	}
 	return reads
 }
 
 // run reads keys, detached from the reader that started it, and hands the
 // outcome to entries.
-func (s *Shared[K, V]) run(ctx context.Context, r *sharedRead, began time.Time, keys []K, entries []*shared[V]) {
+func (s *Shared[K, V]) run(ctx context.Context, r *sharedRead, keys []K, entries []*shared[V]) {
 	ctx, cancel := Detach(ctx)
 	defer cancel()
 	vals, err := s.load(ctx, keys)
@@ -192,7 +195,7 @@ func (s *Shared[K, V]) run(ctx context.Context, r *sharedRead, began time.Time, 
 	for i, e := range entries {
 		e.read = nil
 		if err == nil {
-			e.val, e.at = vals[i], began
+			e.val, e.at = vals[i], r.began
 		}
 	}
 	s.mu.Unlock()
