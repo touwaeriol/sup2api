@@ -714,6 +714,7 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 	for cl.rec.Attempts < cl.attemptLimit() {
 		available, err := cl.policyCandidates(ctx, cands)
 		if err != nil {
+			cl.endFailurePolicy("no_eligible_account")
 			cl.finishSticky(ctx, 0, false)
 			return nil, fromCore(core.ErrUnavailable.WithMessage("account selection unavailable"), errTypeInternal)
 		}

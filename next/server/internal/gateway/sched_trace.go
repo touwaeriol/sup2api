@@ -42,15 +42,9 @@ type schedSkipKey struct {
 	reason string
 }
 
-// passingSchedReason reports whether reason is a state of the moment rather
-// than of the account's configuration and the request's shape.
-func passingSchedReason(reason string) bool {
-	switch reason {
-	case core.SchedRateLimited, core.SchedConcurrencyFull, core.SchedQueued, core.SchedAttemptFailed, core.SchedFailurePolicy:
-		return true
-	}
-	return false
-}
+// passingSchedReasons are the states of the moment, rather than of the account's
+// configuration and the request's shape.
+var passingSchedReasons = []string{core.SchedRateLimited, core.SchedConcurrencyFull, core.SchedQueued, core.SchedAttemptFailed, core.SchedFailurePolicy}
 
 // skipAccount notes that account id is not used for this request. An account
 // is noted once per reason; the first detail stands.
@@ -60,7 +54,7 @@ func (c *call) skipAccount(id int64, reason, detail string) {
 	if _, ok := t.seen[key]; ok {
 		return
 	}
-	if passingSchedReason(reason) {
+	if slices.Contains(passingSchedReasons, reason) {
 		t.passing++
 	}
 	if t.seen == nil {
@@ -74,12 +68,12 @@ func (c *call) skipAccount(id int64, reason, detail string) {
 	t.skips = append(t.skips, core.SchedulingSkip{AccountID: id, Reason: reason, Detail: truncateUTF8(detail, maxSchedDetail)})
 }
 
-// accountPicked drops the notes that account id, which now gets an attempt,
-// was full, queued for or at a limit, or kept out by a retry on another
-// account: it had room after all, or its turn came.
+// accountPicked drops the notes of passing reasons on account id, which now gets
+// an attempt: it had room after all, or its turn came. Should the attempt fail,
+// that is noted then.
 func (c *call) accountPicked(id int64) {
 	t := &c.sched
-	for _, reason := range []string{core.SchedRateLimited, core.SchedConcurrencyFull, core.SchedQueued, core.SchedFailurePolicy} {
+	for _, reason := range passingSchedReasons {
 		key := schedSkipKey{id, reason}
 		if _, ok := t.seen[key]; !ok {
 			continue

@@ -76,7 +76,9 @@ func clampRank(ctx context.Context, plugin, field string, id int64, v, max int32
 // nonsense is skipped, and a run that excluded every candidate is discarded
 // entirely, back to the accounts' own priority and weight.
 func (c *call) rankOverrides(ctx context.Context, cands []core.AccountRef) map[int64]rankValues {
-	if c.rankDone {
+	// A retry has its own account to choose from only: the pick that leaves it
+	// is the one to rank.
+	if c.rankDone || c.failureState.same != nil {
 		return c.ranked
 	}
 	c.rankDone = true

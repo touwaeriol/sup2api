@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
+	"github.com/Sub2API-Devs/sup2api/next/sdk/manifest"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/account"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
 )
@@ -71,6 +72,7 @@ func TestRetryWithoutRoomSwitches(t *testing.T) {
 			require.Equal(t, []string{failureReset, "retry_scheduled"}, []string{ev.Action, ev.Reason})
 			require.Nil(t, skipOf(rec.Scheduling, 2, core.SchedFailurePolicy), "the account that served is no skipped one")
 			require.NotNil(t, skipOf(rec.Scheduling, 3, core.SchedFailurePolicy))
+			require.NotNil(t, skipOf(rec.Scheduling, 1, core.SchedAttemptFailed))
 		})
 	}
 }
@@ -99,6 +101,27 @@ func TestRetryWithoutRoomStays(t *testing.T) {
 	}
 }
 
+// The plugins rank the accounts the request goes on to, not the one the retry
+// was to go to: one they leave out does not serve.
+func TestAccountsAreRankedWhenTheRetryIsOver(t *testing.T) {
+	for name, meanwhile := range map[string]func(*env, *fakeLimiter){
+		"retried": func(*env, *fakeLimiter) {},
+		"full":    noRoomForTheRetry["full"],
+		"gone":    noRoomForTheRetry["cooling down"],
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := retryEnv(t, true, meanwhile)
+			r := e.addRanker("guard", manifest.SchedulerRank{}, &fakeRanker{})
+			r.fn = func(context.Context, *pluginv1.RankAccountsRequest) ([]*pluginv1.RankedAccount, error) {
+				return []*pluginv1.RankedAccount{rank(2, 50, 0)}, nil
+			}
+			require.Equal(t, 200, e.messages(withSession(body(testModel, false), "s1")).status)
+			require.Equal(t, int64(3), *e.record().AccountID)
+			require.Equal(t, 1, r.count())
+		})
+	}
+}
+
 // The session leaves the account the retry gave up, as with any switch.
 func TestRetryWithoutRoomTakesTheSessionAlong(t *testing.T) {
 	e := retryEnv(t, true, func(e *env, _ *fakeLimiter) { e.setSlots("account:1", 5, 1) })
@@ -123,6 +146,7 @@ func TestServingAccountIsNotSkippedByTheRetry(t *testing.T) {
 	rec := e.record()
 	require.Equal(t, []string{"acc-1", "acc-1", "acc-2"}, e.up.keys())
 	require.Nil(t, skipOf(rec.Scheduling, 2, core.SchedFailurePolicy))
+	require.Equal(t, "503 upstream_error", skipOf(rec.Scheduling, 1, core.SchedAttemptFailed).Detail)
 }
 
 // candidatesUntil is an account directory whose candidates cannot be read from

@@ -86,6 +86,7 @@ func (c *call) dispatch(ctx context.Context) {
 	for attempts < c.attemptLimit() {
 		available, err := c.policyCandidates(ctx, cands)
 		if err != nil {
+			c.endFailurePolicy("no_eligible_account")
 			c.fail(fromCore(core.ErrUnavailable.WithMessage("account selection unavailable"), errTypeInternal))
 			c.finishSticky(ctx, 0, false)
 			return
@@ -205,6 +206,7 @@ func (c *call) endpointUnserved(ctx context.Context) bool {
 // account would ask the same store.
 func (c *call) admissionFailed(ctx context.Context, ref *core.AccountRef, err error) *gwError {
 	c.unclaimBinding(ctx, ref.ID)
+	c.endFailurePolicy("no_eligible_account")
 	if c.sticky != nil && c.failureState.same == nil {
 		c.sticky.hit = 0
 	}
@@ -242,11 +244,11 @@ func (c *call) notAdmitted(ctx context.Context, ref *core.AccountRef, last *gwEr
 // connection limits full) keeps the binding: this request moves on, the
 // session's next one goes back to its account (CONTRACTS §157.9).
 func (c *call) failOver(ctx context.Context, ref *core.AccountRef, res attemptResult, excluded map[int64]bool, stickyAttempt bool) (stick bool) {
+	c.skipAccount(ref.ID, core.SchedAttemptFailed, attemptFailureDetail(res.err))
 	if c.failurePolicy != nil {
 		return false
 	}
 	excluded[ref.ID] = true
-	c.skipAccount(ref.ID, core.SchedAttemptFailed, attemptFailureDetail(res.err))
 	if stickyAttempt && c.sticky.rule.OnFailure == onFailureStick {
 		return true
 	}
@@ -511,8 +513,9 @@ func (c *call) queuedAccounts(ctx context.Context) map[int64]int {
 }
 
 // tryStickyBinding honours this request's sticky binding once; the account is
-// nil when there is none to honour or it does not serve now. A bound account that is absent from the schedulable set for this
-// request loses the binding unless it is merely cooling down.
+// nil when there is none to honour or it does not serve now. A bound account that
+// is absent from the schedulable set for this request loses the binding unless
+// it is merely cooling down.
 func (c *call) tryStickyBinding(ctx context.Context, cands []core.AccountRef, excluded map[int64]bool, exhausted map[int64]bool) (*core.AccountRef, func()) {
 	s := c.sticky
 	if s == nil || s.tried {
