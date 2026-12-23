@@ -893,6 +893,8 @@ func (q *fakeQueue) Waiting(context.Context) (map[int64]int, error) {
 	return out, nil
 }
 
+func (q *fakeQueue) WaitingNow(ctx context.Context) (map[int64]int, error) { return q.Waiting(ctx) }
+
 // fill puts n placeholder waiters on account id, replacing those there.
 func (q *fakeQueue) fill(id int64, n int) {
 	q.mu.Lock()
@@ -1274,8 +1276,8 @@ type env struct {
 	accounts  *fakeAccounts
 	slots     *fakeSlots
 	queue     *fakeQueue
-	cslots    core.PickSlots    // the cluster's Slots on mr (withClusterSlots), else slots
-	cqueue    core.AccountQueue // the cluster's queue over cslots, else queue
+	cslots    core.PickSlots // the cluster's Slots on mr (withClusterSlots), else slots
+	cqueue    core.PickQueue // the cluster's queue over cslots, else queue
 	settler   *fakeSettler
 	pricer    *fakePricer
 	balance   *fakeBalance
@@ -1348,7 +1350,7 @@ func newEnv(t *testing.T, opts ...envOpt) *env {
 	}
 	e.gw = New(Deps{
 		Redis: e.rdb, Registry: e.reg, Node: fakeNode{}, Auth: e.auth, Pricer: e.pricer, Balance: e.balance,
-		Slots: cmp.Or[core.PickSlots](e.cslots, e.slots), Queue: cmp.Or[core.AccountQueue](e.cqueue, e.queue), Accounts: e.accounts, Settler: e.settler,
+		Slots: cmp.Or[core.PickSlots](e.cslots, e.slots), Queue: cmp.Or[core.PickQueue](e.cqueue, e.queue), Accounts: e.accounts, Settler: e.settler,
 		KeyWindows: ratelimit.NewMinute(e.rdb, "apikey"),
 		Config:     &config.Config{AllowPrivateUpstream: true}, Converters: e.conv,
 		Environment: fakeEnvironment{global: e.envGlobal},

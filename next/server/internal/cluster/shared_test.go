@@ -181,6 +181,10 @@ func TestSharedWaitingList(t *testing.T) {
 	require.Equal(t, 0, waiting())
 	elsewhere := e.join(e.b, claim("b", 1, ""))
 	require.Equal(t, 0, waiting(), "another node's shows later")
+	now, err := queue.WaitingNow(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, map[int64]int{7: 1}, now)
+	require.Equal(t, 1, waiting(), "Waiting takes what WaitingNow read")
 	mine := claim("a", 1, "")
 	mine.MaxWaiting = 8
 	adm, err := queue.Acquire(t.Context(), mine)

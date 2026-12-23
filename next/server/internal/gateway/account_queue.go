@@ -166,7 +166,9 @@ func (c *call) queueTarget(ctx context.Context, pool []core.AccountRef) *core.Ac
 	if err != nil {
 		return &best
 	}
-	waiting, err := c.g.d.Queue.Waiting(ctx)
+	// By an older list it could pick a queue that filled up meanwhile and
+	// answer 429 while another has room.
+	waiting, err := c.g.d.Queue.WaitingNow(ctx)
 	if err != nil {
 		return &best
 	}
