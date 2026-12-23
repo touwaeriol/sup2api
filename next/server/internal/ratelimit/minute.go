@@ -22,6 +22,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
+	"github.com/Sub2API-Devs/sup2api/next/server/internal/snapshot"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/x"
 )
 
@@ -53,6 +54,8 @@ type Minute struct {
 	scope string
 	// Now replaces Redis TIME in tests.
 	Now func() time.Time
+	// shared serves the reads of a Shared copy; nil reads Redis every time.
+	shared *snapshot.Shared[Limits, counts]
 }
 
 // Limits are a subject's caps; 0 = unlimited. Requests and tokens are counted
@@ -93,6 +96,35 @@ type Session struct {
 
 func NewMinute(rdb redis.UniversalClient, scope string) *Minute {
 	return &Minute{rdb: rdb, scope: scope}
+}
+
+// Shared is m for the readers of a busy path: the counters they read are at
+// most snapshot.LiveAge old and read once for all of them. Admissions and
+// settlements still run in Redis, one by one.
+func (m *Minute) Shared() *Minute {
+	s := *m
+	s.shared = snapshot.NewShared(snapshot.LiveAge, func(ctx context.Context, sets []Limits) ([]counts, error) {
+		return s.load(ctx, sets, "")
+	})
+	return &s
+}
+
+// counters names the counters of l, without its caps: a changed cap applies
+// to the counts already read.
+func (l Limits) counters() Limits {
+	return Limits{ID: l.ID, Sub: l.Sub, SPMWindow: l.sessionWindow()}
+}
+
+// forget drops the shared counts of sets, found or made wrong by this node.
+func (m *Minute) forget(sets []Limits) {
+	if m.shared == nil {
+		return
+	}
+	keys := make([]Limits, len(sets))
+	for i, l := range sets {
+		keys[i] = l.counters()
+	}
+	m.shared.Invalidate(keys...)
 }
 
 // Key is the Redis key of the kind (Requests, Tokens) counters of the
@@ -361,7 +393,7 @@ func (m *Minute) ReserveAll(ctx context.Context, sets []Limits, session Session,
 		if l.TPM > 0 && tokens > 0 {
 			reserve = min(tokens, l.TPM)
 		}
-		hold.Items[i] = core.RateHoldItem{Sub: l.Sub, Tokens: reserve}
+		hold.Items[i] = core.RateHoldItem{Sub: l.Sub, SPMWindow: l.sessionWindow(), Tokens: reserve}
 		keys = append(keys, m.keys(l)...)
 		args = append(args, l.RPM, l.TPM, l.SPM, l.sessionMs(), reserve)
 	}
@@ -372,6 +404,7 @@ func (m *Minute) ReserveAll(ctx context.Context, sets []Limits, session Session,
 	if len(res) > 0 && res[0] == 1 {
 		return hold, true, 0, nil
 	}
+	m.forget(sets)
 	retry := time.Second
 	if len(res) == 2 {
 		retry = max((time.Duration(res[1])*time.Millisecond + time.Second - 1).Truncate(time.Second), time.Second)
@@ -407,6 +440,16 @@ func (m *Minute) Settle(ctx context.Context, hold core.RateHold, actual int64) {
 	if err := settle.Run(ctx, m.rdb, keys, args...).Err(); err != nil {
 		slog.WarnContext(ctx, "ratelimit: settle tokens", "scope", m.scope, "id", hold.Subject, "err", err)
 	}
+	if actual > 0 {
+		return
+	}
+	// Given back whole, by a failed attempt: its retry on the same subject
+	// must not be refused for the tokens it held itself.
+	sets := make([]Limits, len(hold.Items))
+	for i, item := range hold.Items {
+		sets[i] = Limits{ID: hold.Subject, Sub: item.Sub, SPMWindow: item.SPMWindow}
+	}
+	m.forget(sets)
 }
 
 // AddTokens counts the tokens of a finished response admitted without a
@@ -447,6 +490,8 @@ func (m *Minute) ReleaseSession(ctx context.Context, sets []Limits, session Sess
 	if err != nil {
 		slog.WarnContext(ctx, "ratelimit: release session", "scope", m.scope, "id", sets[0].ID, "err", err)
 	}
+	// A retry on the same subject must not be refused for its own session.
+	m.forget(sets)
 }
 
 // Usage returns the counters of ids.
@@ -471,7 +516,7 @@ func (m *Minute) UsageOf(ctx context.Context, sets []Limits) ([]core.RateUsage, 
 	if m.rdb == nil || len(sets) == 0 {
 		return make([]core.RateUsage, len(sets)), nil
 	}
-	wins, err := m.read(ctx, sets, "")
+	wins, err := m.read(ctx, sets)
 	if err != nil {
 		return nil, err
 	}
@@ -496,34 +541,61 @@ func (m *Minute) Reached(ctx context.Context, limits []Limits, session Session) 
 	if m.rdb == nil || len(capped) == 0 {
 		return out, nil
 	}
-	remembered := session.Key
-	if session.Once {
-		remembered = ""
-	}
-	wins, err := m.read(ctx, capped, remembered)
+	wins, err := m.read(ctx, capped)
 	if err != nil {
 		return out, err
 	}
+	var full []Limits // at their SPM, which a session they hold still passes
 	for i, l := range capped {
 		w := wins[i]
-		if (l.RPM > 0 && w.requests >= int64(l.RPM)) || (l.TPM > 0 && w.tokens >= l.TPM) ||
-			(session.Key != "" && l.SPM > 0 && !w.holds && w.sessions >= int64(l.SPM)) {
+		switch {
+		case (l.RPM > 0 && w.requests >= int64(l.RPM)) || (l.TPM > 0 && w.tokens >= l.TPM):
+			out[l.ID] = true
+		case session.Key == "" || l.SPM <= 0 || w.sessions < int64(l.SPM):
+		case session.Once:
+			out[l.ID] = true
+		default:
+			full = append(full, l)
+		}
+	}
+	if len(full) == 0 {
+		return out, nil
+	}
+	// Which sets hold the session is this request's own question, so it is
+	// never shared; only the full sets need the answer.
+	if wins, err = m.load(ctx, full, session.Key); err != nil {
+		return map[int64]bool{}, err
+	}
+	for i, l := range full {
+		if w := wins[i]; !w.holds && w.sessions >= int64(l.SPM) {
 			out[l.ID] = true
 		}
 	}
 	return out, nil
 }
 
-// counts is what read found for one set.
+// counts is what load found for one set.
 type counts struct {
 	requests, tokens int64
 	sessions         int64 // sessions of the session window
 	holds            bool  // the session read along is one of them
 }
 
-// read fetches, for each set, its counters and whether it remembers session
+// read returns the counters of each set, shared when m is a Shared copy.
+func (m *Minute) read(ctx context.Context, sets []Limits) ([]counts, error) {
+	if m.shared == nil {
+		return m.load(ctx, sets, "")
+	}
+	keys := make([]Limits, len(sets))
+	for i, l := range sets {
+		keys[i] = l.counters()
+	}
+	return m.shared.Get(ctx, keys)
+}
+
+// load reads, for each set, its counters and whether it remembers session
 // ("" = none) in its session window.
-func (m *Minute) read(ctx context.Context, sets []Limits, session string) ([]counts, error) {
+func (m *Minute) load(ctx context.Context, sets []Limits, session string) ([]counts, error) {
 	now, err := m.now(ctx)
 	if err != nil {
 		return nil, err

@@ -49,7 +49,7 @@ func (s *Service) Candidates(ctx context.Context, groupID int64, types []core.Ac
 	}
 	kept := out[:0]
 	for i, r := range out {
-		if cooling[i].Val() == 0 {
+		if !cooling[i] {
 			kept = append(kept, r)
 		}
 	}
@@ -81,7 +81,7 @@ func (s *Service) Resting(ctx context.Context, groupID int64, types []core.Accou
 		return nil, err
 	}
 	for i := range cooling {
-		if cooling[i].Val() != 0 {
+		if cooling[i] {
 			out = append(out, live[i])
 		}
 	}
@@ -101,21 +101,34 @@ func ofTypes(r *core.AccountRef, types []core.AccountTypeKey) bool {
 	return len(types) == 0 || slices.Contains(types, core.AccountTypeKey{PluginKey: r.PluginKey, Type: r.Type})
 }
 
-// coolingDown reads in one pipeline whether each of refs has a cooldown
-// (Val() != 0); nil when there is nothing to read.
-func (s *Service) coolingDown(ctx context.Context, refs []core.AccountRef) ([]*redis.IntCmd, error) {
+// coolingDown reports whether each of refs has a cooldown, as the node's
+// requests share it; nil when there is nothing to read.
+func (s *Service) coolingDown(ctx context.Context, refs []core.AccountRef) ([]bool, error) {
 	if len(refs) == 0 || s.d.Redis == nil {
 		return nil, nil
 	}
-	pipe := s.d.Redis.Pipeline()
-	cmds := make([]*redis.IntCmd, len(refs))
+	ids := make([]int64, len(refs))
 	for i := range refs {
-		cmds[i] = pipe.Exists(ctx, cooldownKey(refs[i].ID))
+		ids[i] = refs[i].ID
+	}
+	return s.cooldowns.Get(ctx, ids)
+}
+
+// readCooldowns reads in one pipeline whether each of ids has a cooldown.
+func (s *Service) readCooldowns(ctx context.Context, ids []int64) ([]bool, error) {
+	pipe := s.d.Redis.Pipeline()
+	cmds := make([]*redis.IntCmd, len(ids))
+	for i, id := range ids {
+		cmds[i] = pipe.Exists(ctx, cooldownKey(id))
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		return nil, err
 	}
-	return cmds, nil
+	out := make([]bool, len(ids))
+	for i, cmd := range cmds {
+		out[i] = cmd.Val() != 0
+	}
+	return out, nil
 }
 
 // GroupHasType reports whether the group holds an account of one of types,
@@ -373,6 +386,7 @@ func (s *Service) SetCooldown(ctx context.Context, id int64, until time.Time, re
 		return nil
 	}
 	first, err := extendCooldown.Run(ctx, s.d.Redis, []string{cooldownKey(id)}, until.UnixMilli(), reason).Int()
+	s.cooldowns.Invalidate(id) // on an error too: the write may have landed
 	if err != nil {
 		return err
 	}

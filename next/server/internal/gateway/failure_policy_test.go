@@ -238,7 +238,7 @@ func TestFailurePolicyRequestSessionCountsOnce(t *testing.T) {
 	for _, exhausted := range []string{failureReset, failureSwitch} {
 		t.Run(exhausted, func(t *testing.T) {
 			e := newEnv(t)
-			e.gw.d.Limiter = account.NewLimiter(e.rdb)
+			e.gw.d.Limiter = account.NewLimiter(e.rdb).Shared()
 			e.accounts.set(1, func(acc *core.Account) { acc.SPMLimit = 1 })
 			p := testFailurePolicy()
 			p.MaxRetries = 2
@@ -249,7 +249,7 @@ func TestFailurePolicyRequestSessionCountsOnce(t *testing.T) {
 			e.record()
 			// The same-account retry fits account 1's cap of one session: its own.
 			require.Equal(t, []string{"acc-1", "acc-1", "acc-2"}, e.up.keys())
-			u, err := e.gw.d.Limiter.Usage(t.Context(), []core.AccountRef{{ID: 1}, {ID: 2}})
+			u, err := account.NewLimiter(e.rdb).Usage(t.Context(), []core.AccountRef{{ID: 1}, {ID: 2}})
 			require.NoError(t, err)
 			require.Equal(t, int64(0), u[1].Sessions, "the retry took the request off account 1")
 			require.Equal(t, int64(2), u[1].RPM, "its requests stay counted")

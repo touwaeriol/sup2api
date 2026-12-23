@@ -1,0 +1,197 @@
+package snapshot
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+const (
+	// LiveAge is how old the live state (usage, cooldowns) that a node's
+	// requests share may be: they only order accounts by it, so what another
+	// node changed may take this long to show.
+	LiveAge = 200 * time.Millisecond
+	// idleAge is how long a Shared keeps a value nothing reads.
+	idleAge = time.Minute
+)
+
+// Shared lets the node's concurrent readers of live state share one read. No
+// reader gets a value read longer than maxAge ago: past it, readers wait. An
+// age counts from when the read began, as the value may be that old. Unlike
+// Map, a failure is never kept nor covered by an older value: the readers
+// that waited for the read get it, and the next reader reads again.
+type Shared[K comparable, V any] struct {
+	maxAge time.Duration
+	load   func(context.Context, []K) ([]V, error)
+
+	mu      sync.RWMutex
+	entries map[K]*shared[V]
+	sweptAt time.Time
+}
+
+// shared is the state of one key. Readers waiting for a read hold on to it,
+// so one dropped by Invalidate still hands them the value.
+type shared[V any] struct {
+	val  V
+	at   time.Time   // when the read of val began; zero = none yet
+	read *sharedRead // the read in progress, nil = none
+}
+
+// sharedRead is one read of a batch of keys.
+type sharedRead struct {
+	done chan struct{} // closed when the read ended
+	err  error         // set before done closes
+}
+
+// NewShared builds a Shared; load returns the values of keys, in order.
+func NewShared[K comparable, V any](maxAge time.Duration, load func(context.Context, []K) ([]V, error)) *Shared[K, V] {
+	return &Shared[K, V]{maxAge: maxAge, load: load, entries: map[K]*shared[V]{}}
+}
+
+// Get returns the values of keys, in order, each read at most maxAge ago.
+func (s *Shared[K, V]) Get(ctx context.Context, keys []K) ([]V, error) {
+	return s.readSince(ctx, keys, time.Now().Add(-s.maxAge))
+}
+
+// Fresh is Get of values whose read began after the call.
+func (s *Shared[K, V]) Fresh(ctx context.Context, keys []K) ([]V, error) {
+	return s.readSince(ctx, keys, time.Now())
+}
+
+// Invalidate drops the values of keys; a read already begun does not keep its
+// own.
+func (s *Shared[K, V]) Invalidate(keys ...K) {
+	s.mu.Lock()
+	for _, k := range keys {
+		delete(s.entries, k)
+	}
+	s.mu.Unlock()
+}
+
+// readSince returns the values of keys, each of a read begun at since or
+// later.
+func (s *Shared[K, V]) readSince(ctx context.Context, keys []K, since time.Time) ([]V, error) {
+	if out, ok := s.cached(keys, since); ok {
+		return out, nil
+	}
+	held := make([]*shared[V], len(keys))
+	for {
+		reads := s.join(ctx, keys, held, since)
+		if len(reads) == 0 {
+			return s.values(held), nil
+		}
+		for _, r := range reads {
+			select {
+			case <-r.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if r.err != nil {
+				return nil, r.err
+			}
+		}
+	}
+}
+
+// cached returns the values of keys when none is older than since. It only
+// takes the read lock: nearly every reader ends here, with thousands of keys.
+func (s *Shared[K, V]) cached(keys []K, since time.Time) ([]V, bool) {
+	out := make([]V, len(keys))
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i, k := range keys {
+		e := s.entries[k]
+		if e == nil || e.at.Before(since) {
+			return nil, false
+		}
+		out[i] = e.val
+	}
+	return out, true
+}
+
+func (s *Shared[K, V]) values(held []*shared[V]) []V {
+	out := make([]V, len(held))
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i, e := range held {
+		out[i] = e.val
+	}
+	return out
+}
+
+// join points held at the entry of each key and returns the reads to wait for
+// before looking again: those in progress of the keys older than since, and
+// one it starts for the keys nobody is reading. None: every held value is
+// recent enough.
+func (s *Shared[K, V]) join(ctx context.Context, keys []K, held []*shared[V], since time.Time) []*sharedRead {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	own := &sharedRead{done: make(chan struct{})}
+	var missing []K
+	var entries []*shared[V]
+	var reads []*sharedRead
+	joined := map[*sharedRead]bool{}
+	for i, k := range keys {
+		// The value this reader waited for serves it even when it was
+		// invalidated since: the read began recently enough.
+		if held[i] != nil && !held[i].at.Before(since) {
+			continue
+		}
+		e := s.entries[k]
+		if e == nil {
+			e = &shared[V]{}
+			s.entries[k] = e
+		}
+		held[i] = e
+		if !e.at.Before(since) {
+			continue
+		}
+		if e.read == nil {
+			e.read = own
+			missing, entries = append(missing, k), append(entries, e)
+		}
+		if !joined[e.read] {
+			joined[e.read] = true
+			reads = append(reads, e.read)
+		}
+	}
+	if len(missing) > 0 {
+		s.sweep(now)
+		go s.run(ctx, own, now, missing, entries)
+	}
+	return reads
+}
+
+// run reads keys, detached from the reader that started it, and hands the
+// outcome to entries.
+func (s *Shared[K, V]) run(ctx context.Context, r *sharedRead, began time.Time, keys []K, entries []*shared[V]) {
+	ctx, cancel := Detach(ctx)
+	defer cancel()
+	vals, err := s.load(ctx, keys)
+	s.mu.Lock()
+	for i, e := range entries {
+		e.read = nil
+		if err == nil {
+			e.val, e.at = vals[i], began
+		}
+	}
+	s.mu.Unlock()
+	r.err = err
+	close(r.done)
+}
+
+// sweep drops the values nothing read for idleAge, so that deleted accounts
+// and unused models do not stay. A key in use is read again every maxAge, so
+// the age of its value tells. It scans at most once per idleAge.
+func (s *Shared[K, V]) sweep(now time.Time) {
+	if now.Sub(s.sweptAt) < idleAge {
+		return
+	}
+	s.sweptAt = now
+	for k, e := range s.entries {
+		if e.read == nil && now.Sub(e.at) >= idleAge {
+			delete(s.entries, k)
+		}
+	}
+}

@@ -331,7 +331,7 @@ func TestWeightedOrder(t *testing.T) {
 // accounts, and a request without a session is a new session.
 func TestSessionsPerMinuteFollowStickySessions(t *testing.T) {
 	e := newEnv(t)
-	e.gw.d.Limiter = account.NewLimiter(e.rdb)
+	e.gw.d.Limiter = account.NewLimiter(e.rdb).Shared()
 	e.enableSticky(onFailureFailover)
 	for id := int64(1); id <= 3; id++ {
 		e.accounts.set(id, func(acc *core.Account) { acc.SPMLimit = 1 })
@@ -361,7 +361,7 @@ func TestSessionsPerMinuteFollowStickySessions(t *testing.T) {
 			t.Fatalf("new session %q over every cap: %d %s", session, code, got)
 		}
 	}
-	u, err := e.gw.d.Limiter.Usage(context.Background(), []core.AccountRef{{ID: 1}, {ID: 2}, {ID: 4}})
+	u, err := account.NewLimiter(e.rdb).Usage(context.Background(), []core.AccountRef{{ID: 1}, {ID: 2}, {ID: 4}})
 	if err != nil || u[1].Sessions != 1 || u[2].Sessions != 1 || u[1].RPM != 3 {
 		t.Fatal(u, err)
 	}

@@ -1138,8 +1138,13 @@ func TestAccountLifecycle(t *testing.T) {
 	}
 
 	// Delete.
+	e.mr.Set(cooldownKey(id), "1")
+	keepCooldowns(t, e.svc, id)
 	if code, _ = e.do("DELETE", fmt.Sprintf("/accounts/%d", id), nil); code != 204 {
 		t.Fatalf("delete: %d", code)
+	}
+	if sharedCooldowns(t, e.svc, id)[0] {
+		t.Fatal("the node still shares the cooldown of a deleted account")
 	}
 	if code, _ = e.do("GET", fmt.Sprintf("/accounts/%d", id), nil); code != 404 {
 		t.Fatalf("get deleted: %d", code)

@@ -2048,6 +2048,7 @@ func (s *Service) clearCooldown(ctx context.Context, id int64) (bool, error) {
 		return false, nil
 	}
 	n, err := s.d.Redis.Del(ctx, cooldownKey(id)).Result()
+	s.cooldowns.Invalidate(id)
 	if err != nil {
 		return false, core.ErrUnavailable.WithCause(err)
 	}
@@ -2075,6 +2076,7 @@ func (s *Service) clearCooldownWithPrefix(ctx context.Context, id int64, prefix 
 		fenced, value = "1", *seen
 	}
 	n, err := delCooldownWithPrefix.Run(ctx, s.d.Redis, []string{cooldownKey(id)}, prefix, fenced, value).Int()
+	s.cooldowns.Invalidate(id)
 	if err != nil {
 		return false, core.ErrUnavailable.WithCause(err)
 	}
@@ -2136,6 +2138,7 @@ func (s *Service) delete(c *gin.Context) {
 	}
 	if s.d.Redis != nil {
 		_ = s.d.Redis.Del(ctx, cooldownKey(id)).Err()
+		s.cooldowns.Invalidate(id)
 	}
 	s.evictQuotaCache(ctx, id)
 	s.evictBalanceCache(ctx, id)

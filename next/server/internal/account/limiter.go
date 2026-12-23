@@ -26,6 +26,12 @@ func NewLimiter(rdb redis.UniversalClient) *Limiter {
 	return &Limiter{w: ratelimit.NewMinute(rdb, "account"), tokens: modelTokens{rdb: rdb}}
 }
 
+// Shared is l for the gateway, whose requests share their reads of the
+// counters (ratelimit.Minute.Shared).
+func (l *Limiter) Shared() *Limiter {
+	return &Limiter{w: l.w.Shared(), tokens: l.tokens}
+}
+
 // listSub names the counters of a model list within the account's.
 func listSub(key string) string { return "m:" + key }
 

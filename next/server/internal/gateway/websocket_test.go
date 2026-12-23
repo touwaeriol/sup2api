@@ -1080,7 +1080,7 @@ func TestWebSocketHandshakeEndsWhenTheClientLeaves(t *testing.T) {
 // it serves (CONTRACTS §71.3): a later turn passes a cap the connection fills.
 func TestWebSocketConnectionCountsOneSession(t *testing.T) {
 	e := newWSEnv(t)
-	e.gw.d.Limiter = account.NewLimiter(e.rdb)
+	e.gw.d.Limiter = account.NewLimiter(e.rdb).Shared()
 	e.accounts.set(11, func(a *core.Account) { a.SPMLimit = 1 })
 	c := e.mustDial()
 	for turn := range 2 {
@@ -1090,7 +1090,7 @@ func TestWebSocketConnectionCountsOneSession(t *testing.T) {
 			t.Fatalf("turn %d: %+v", turn, r)
 		}
 	}
-	u, err := e.gw.d.Limiter.Usage(t.Context(), []core.AccountRef{{ID: 11}})
+	u, err := account.NewLimiter(e.rdb).Usage(t.Context(), []core.AccountRef{{ID: 11}})
 	if err != nil || u[11].Sessions != 1 || u[11].RPM != 2 {
 		t.Fatal(u, err)
 	}
@@ -1100,7 +1100,7 @@ func TestWebSocketConnectionCountsOneSession(t *testing.T) {
 // left (CONTRACTS §71.3): only the account that serves the connection holds it.
 func TestWebSocketHandshakeFailoverReleasesTheSession(t *testing.T) {
 	e := newWSEnv(t)
-	e.gw.d.Limiter = account.NewLimiter(e.rdb)
+	e.gw.d.Limiter = account.NewLimiter(e.rdb).Shared()
 	e.wsUp.reject["oa-11"] = http.StatusUnauthorized
 	c := e.mustDial()
 	c.send(create(wsModel, "hello"))
@@ -1108,7 +1108,7 @@ func TestWebSocketHandshakeFailoverReleasesTheSession(t *testing.T) {
 	if r := e.record(); r.AccountID == nil || *r.AccountID != 12 || r.Attempts != 2 {
 		t.Fatalf("record after failover: %+v", r)
 	}
-	u, err := e.gw.d.Limiter.Usage(t.Context(), []core.AccountRef{{ID: 11}, {ID: 12}})
+	u, err := account.NewLimiter(e.rdb).Usage(t.Context(), []core.AccountRef{{ID: 11}, {ID: 12}})
 	if err != nil || u[11].Sessions != 0 || u[12].Sessions != 1 {
 		t.Fatal(u, err)
 	}
