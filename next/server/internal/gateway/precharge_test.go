@@ -23,7 +23,7 @@ type admissionSpy struct {
 }
 
 func (s *admissionSpy) PreConsumeTokens(context.Context) (int64, error) { return 1234, nil }
-func (s *admissionSpy) Precharge(_ context.Context, r *core.UsageRecord) error {
+func (s *admissionSpy) Precharge(_ context.Context, r *core.UsageRecord, _ decimal.Decimal) error {
 	s.calls++
 	s.record = r
 	return s.err
@@ -61,11 +61,42 @@ type breakerGate struct {
 	open atomic.Bool
 }
 
-func (g *breakerGate) CheckBalance(ctx context.Context, uid int64, overdraft *decimal.Decimal) error {
+func (g *breakerGate) CheckBalance(ctx context.Context, uid int64, overdraft *decimal.Decimal) (decimal.Decimal, error) {
 	if g.open.Load() {
-		return core.ErrBillingUnavailable
+		return decimal.Zero, core.ErrBillingUnavailable
 	}
 	return g.fakeBalance.CheckBalance(ctx, uid, overdraft)
+}
+
+// balanceSpy answers balance and keeps what the estimate was judged on.
+type balanceSpy struct {
+	*fakeBalance
+	balance decimal.Decimal
+	reads   int
+	judged  []decimal.Decimal
+}
+
+func (s *balanceSpy) CheckBalance(context.Context, int64, *decimal.Decimal) (decimal.Decimal, error) {
+	s.reads++
+	return s.balance, nil
+}
+
+func (s *balanceSpy) Precharge(_ context.Context, _ *core.UsageRecord, balance decimal.Decimal) error {
+	s.judged = append(s.judged, balance)
+	return nil
+}
+
+func TestEstimateIsJudgedOnTheBalanceRead(t *testing.T) {
+	e := newEnv(t)
+	spy := &balanceSpy{fakeBalance: e.balance, balance: decimal.NewFromInt(7)}
+	e.gw.d.Balance = spy
+	if r := e.messages(body(testModel, false)); r.status != http.StatusOK {
+		t.Fatalf("response %d %s", r.status, r.body)
+	}
+	if spy.reads != 1 || len(spy.judged) != 1 || !spy.judged[0].Equal(spy.balance) {
+		t.Fatalf("reads %d, judged on %v", spy.reads, spy.judged)
+	}
+	e.record()
 }
 
 // While the billing breaker is open a request is refused with 503 in the

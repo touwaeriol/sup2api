@@ -1012,8 +1012,8 @@ POST `/accounts/:id/test`（`account:test` / `account:own:test`）：
 | `rate_usage` | 只读：`{rpm, tpm, sessions, models}`（§68.4、§71.1） | 近 60 秒窗口（20 段严格口径，§68.3）的请求数和 token 数，`sessions` 按该层会话周期（§71.1）（列表与详情都有；Redis 不可用时都为 0） |
 
 - token 数口径（2026-11-04 起，参照 new-api）：**非缓存输入 + 输出**（`core.UsageTokens.Throughput`），缓存读写都不计。`inclusive` 平台（OpenAI、Gemini）的 input 含缓存，先减去。设了 TPM 上限时，准入时按估算预占，响应结束后换成实际用量（§78.3）。
-- 判断和展示都按近 60 秒的 20 段严格窗口（§68.3），时间取 Redis `TIME`。
-- 候选筛选只是预检查；拿到账号并发槽后必须调用 Redis Lua `TryHit`，在一次原子操作中检查并占用 RPM，同时预占 TPM（§78.3）。共享时间取 Redis `TIME`，Redis 出错则拒绝这次准入。
+- 判断和展示都按近 60 秒的 20 段严格窗口（§68.3），时间由脚本自己取 Redis `TIME`。
+- 候选筛选只是预检查；拿到账号并发槽后必须调用 Redis Lua `TryHit`，在一次原子操作中检查并占用 RPM，同时预占 TPM（§78.3）。共享时间由脚本自己取 Redis `TIME`，不另占一次往返；Redis 出错则拒绝这次准入。
 - 达到任一上限的账号在本窗口内不再参与调度（和冷却一样从候选中剔除，不改状态、不发事件）。候选账号都因限流或并发满而不可用时，网关返回 429 `rate_limited`（message：`all accounts are busy or rate limited, please retry later`）；候选为空仍是 503 `no_available_account`。
 - 粘性会话绑定的账号达到限流上限时，视同"没有空闲并发槽位"：`on_failure=failover` 的规则改选别的账号，**绑定不变**，`stick` 的规则返回 429。绑定在选中账号时写入（原子操作，同一会话的并发请求跟随先到的那个），命中只续期，溢出不改写；账号失败时只解除指向该账号的绑定，会话已被别的请求绑到新账号时跟随新账号；绑定账号已不在候选里（禁用、额度用完等）时解除绑定，`keep_on_account_disabled` 开启时保留；正有请求排队的账号不接受新会话（全部都在排队时才排）（2026-11-04，用户决定，[排查记录](audits/2026-11-04-sticky-load-tier.md)；2026-12-22 起改为读一次有人排队的账号名单 `queue:accounts`，只对没有绑定的请求，名单里的账号排在别的账号之后再试，由占位脚本把关，§78.5）。绑定账号并发满时先排队（§78.5）；排队已满、等满 `queue_sticky_wait_seconds` 或等待中节点开始排空时返回 429，不论 `on_failure`，绑定不变（2026-12-22，用户决定）；等待中账号进入冷却、被停用、不再参与调度或被删除时，这次请求排除该账号，按原规则换号。
 
@@ -2276,7 +2276,7 @@ Linux 上 `go test -v ./...`（`next/server`）共 **599 个 `=== RUN`，只有 
    - **请求声明了 `max_tokens`**：按 `max_tokens` 计算输出费用；
    - **未声明 `max_tokens`**：按配置的 `output_reserve_tokens`（默认 4000）计算；
    - 输出费用预留 = `output_tokens × 该模型的输出价格`。
-2. **条件**：`缓存余额 − 估算 > min_balance − 透支上限`，不满足返回 402 `insufficient_balance`。余额读 `balance:{uid}`（按 ledger id 防回退，TTL 10 分钟），未命中时按用户 singleflight 读 PostgreSQL 并写回；Valkey 出错时直接读 PostgreSQL。
+2. **条件**：`缓存余额 − 估算 > min_balance − 透支上限`，不满足返回 402 `insufficient_balance`。余额读 `balance:{uid}`（按 ledger id 防回退，TTL 10 分钟），未命中时按用户 singleflight 读 PostgreSQL 并写回；Valkey 出错时直接读 PostgreSQL。一个请求（WebSocket 每一轮）只读一次余额：估算前 `CheckBalance` 按估算 0 判断并返回读到的余额，估算后 `Precharge(ctx, record, balance)` 用同一个余额再按上式判断；余额已到线的请求仍在估算之前就被拒。两次判断都先看记账熔断（§170），计费设置各自取当时的值。
 3. **透支上限** = `COALESCE(users.overdraft_limit, settings.billing.max_overdraft_per_user)`：用户上的覆盖值（`PATCH /users/:id` 的 `overdraft_limit`，十进制字符串或 null，非负，最多 8 位小数；null 表示跟随全局）优先，否则取计费设置的全局默认（默认 `"0"`，范围 0–1,000,000，最多 8 位小数）。0 等于原来的语义：余额必须大于 `min_balance`。用户的覆盖值随 API Key 鉴权那条查询一起读出（`core.APIKeyPrincipal.OverdraftLimit`），不增加往返。
 4. **扣费**在请求结束后按实际用量异步记账（§63.7 的 `billUsageStmt`），不检查下限，所以余额可以被扣成负数。**并发透支的上限**：余额降到准入线那一刻已经放行的在途请求仍会完成并扣费，
 
@@ -3451,6 +3451,7 @@ GET `/groups/:id/models`（`group:read`）返回所有未删除成员账号的�
 - `ObservationContribution` 仅接受当前批次的 `observation_id` 和已声明指标的非负整数绝对贡献；每个值最大 `2^53-1`。账号、时间、修订版本及命名空间均由宿主绑定，插件不能指定或改写。相同批次同一 ID 只能返回一次贡献。
 - 聚合提供 `sum`、`count` 和 `per_minute = sum * 60 / window_seconds`；需要平均值的插件使用 `sum/count`。没有贡献的指标不算样本，值为零的贡献仍算一个样本。
 - 新修订替换同一事件的整组贡献，遗漏的旧指标会撤回；同版本重复及旧版本不再累计。补差仍回到第一次接受的时间桶，不能将旧请求移动到当前窗口。宿主发布修订时推进版本，插件不能自增事件修订号。
+- 写入经管道批量执行脚本 `account.applyStats`，只发摘要（`EVALSHA`）；Redis 没有这个脚本时（重启、`SCRIPT FLUSH`）载入一次，只重发没执行的那些写入，已执行的不重发，按修订版本也不会重复累计。
 - 核心命名空间为 `core.account`，插件命名空间由宿主生成 `plugin.<key>`，插件自定义指标不会覆盖核心指标。
 
 ### 56.3 内置指标与查询
@@ -3494,7 +3495,7 @@ GET `/groups/:id/models`（`group:read`）返回所有未删除成员账号的�
 
 ### 60.2 网关
 
-- 认证结果 `core.APIKeyPrincipal.KeyLimits` 携带这三个上限。HTTP、WebSocket 每一轮、资源请求都在请求钩子（§20，如内容审核）之前调用 `admitKey`（与 new-api 先限速后审核一致；只读本地的任务查询不调用），所以被钩子、计费或路由拒绝的请求也计入一次 RPM：先占 `apikey` 类并发槽（`core.KeySlots`，与账号的并发槽同一套 Valkey 有序集合，节点宕机由心跳回收），再在 `apikey` 作用域的窗口里原子地检查并计入一次请求，设了 TPM 上限时同时预占 token（`ratelimit.Minute.Reserve`，§78.3，Redis `TIME` 取时间）。
+- 认证结果 `core.APIKeyPrincipal.KeyLimits` 携带这三个上限。HTTP、WebSocket 每一轮、资源请求都在请求钩子（§20，如内容审核）之前调用 `admitKey`（与 new-api 先限速后审核一致；只读本地的任务查询不调用），所以被钩子、计费或路由拒绝的请求也计入一次 RPM：先占 `apikey` 类并发槽（`core.KeySlots`，与账号的并发槽同一套 Valkey 有序集合，节点宕机由心跳回收），再在 `apikey` 作用域的窗口里原子地检查并计入一次请求，设了 TPM 上限时同时预占 token（`ratelimit.Minute.Reserve`，§78.3，脚本自己取 Redis `TIME`）。
 - 不设上限的 Key 也计数（槽与窗口），供列表显示当前用量；Valkey 不可用时请求失败（503），与账号限速一致。
 - 超限返回 429（`rate_limited`，消息含 "API key"），并发超限 `Retry-After: 5`，RPM/TPM 超限 `Retry-After` 为最早能放行的秒数（§68.3）；不会选账号、不会请求上游，用量记录的 `error_type` 为 `rate_limited`。
 - TPM 与账号 TPM（§18）相同：准入时预占，响应结束、知道 token 数后由 `countTokens` 同时结算账号与 Key 的预占（§78.3）。
@@ -3799,6 +3800,7 @@ GET `/groups/:id/models`（`group:read`）返回所有未删除成员账号的�
 **2026-11-11 起（用户要求）改为 20 段滚动叠加计数、严格口径。** 2026-11-04 起参照 new-api 逐条记录（`common/ratelua`，每个请求一条 ZSET 成员），TPM 准入要把窗口内全部事件读出来相加，实测窗口内 10 万条时每次准入约 110ms，开销随请求量线性增长，不可接受，所以改回分段计数。与 2026-11-04 前的“按分钟桶”不同：那时只有当前和上一分钟两个桶，按比例估算，3 个请求可能显示成 1 个，真实 60 秒内可放行约 2 倍上限；现在窗口切成 20 段，且最老的一段整段过期前都算，**任意 60 秒内放行的请求数仍不超过上限**，只是额度最多晚 3 秒（一段）释放。
 
 - **分段**：段长 = 窗口 ÷ 20，RPM、TPM 的窗口固定 60 秒，段长 3 秒；段号 = Redis 毫秒时间 ÷ 段长（整除）。每层（账号自身、模型列表、按模型计数、API Key）一个 HASH：`rpmb` 的 field 是段号、value 是该段的请求数；`tpmb` 同样记 token 数（§7）。
+- **时间**：准入、结算、读用量、退回会话四个脚本各自在脚本里取 Redis `TIME`，每个操作一次往返；`ARGV[1]` 是测试时钟（毫秒），线上为 0，表示用 Redis 时间（与 `cluster` 的脚本同一约定）。准入成功返回 `{1, 所用毫秒时间}`，填入 `core.RateHold.At`；被拒返回 `{0, 等待毫秒}`。读用量分多批时各批各取时间：一层的计数总在同一批里读完，层与层之间不比较，跨段不影响结果。
 - **窗口内的段**：当前段号为 cur 时，段号在 [cur − 20, cur] 的 21 段都算（严格口径）。一个请求从准入起计 60–63 秒，所以任何 60 秒内的请求都还在计数里。
 - **准入**：同一个 Lua 脚本里把各层窗口内各段相加，同时 `HDEL` 窗口外的段，然后各层当前段 `HINCRBY`（预占的 token 记在准入那一段）。RPM 准入条件是 `已用 < 上限`，TPM 是 `已用 + 本次预占 <= 上限`，本次不预占时按 1 算。每个 HASH 最多 21 段左右，脚本开销与请求量无关（实测窗口内 1 千、1 万、10 万次准入时，单次准入 + 结算脚本的 Redis 端耗时都在 0.10–0.11ms；一层的计数 key 约 300 字节）。
 - **TTL** = 窗口 + 一段（63 秒），每次写入刷新。

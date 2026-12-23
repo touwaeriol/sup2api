@@ -547,18 +547,19 @@ func (b *fakeBalance) ClientDisconnectPolicy(context.Context) (string, error) {
 }
 
 func (b *fakeBalance) PreConsumeTokens(context.Context) (int64, error) { return 500, nil }
-func (b *fakeBalance) Precharge(ctx context.Context, r *core.UsageRecord) error {
+func (b *fakeBalance) Precharge(ctx context.Context, r *core.UsageRecord, _ decimal.Decimal) error {
 	b.mu.Lock()
 	b.precharged = append(b.precharged, r.Price)
 	b.mu.Unlock()
-	return b.CheckBalance(ctx, r.UserID, r.OverdraftLimit)
+	_, err := b.CheckBalance(ctx, r.UserID, r.OverdraftLimit)
+	return err
 }
 
-func (b *fakeBalance) CheckBalance(_ context.Context, uid int64, _ *decimal.Decimal) error {
+func (b *fakeBalance) CheckBalance(_ context.Context, uid int64, _ *decimal.Decimal) (decimal.Decimal, error) {
 	if b.broke[uid] {
-		return core.ErrInsufficientBalance
+		return decimal.Zero, core.ErrInsufficientBalance
 	}
-	return nil
+	return decimal.Zero, nil
 }
 
 type fakeAccounts struct {
