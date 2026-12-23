@@ -76,7 +76,7 @@ func (c *call) dispatch(ctx context.Context) {
 	}
 	c.sticky = c.resolveSticky(ctx)
 	if c.failureState.stickyErr != nil {
-		c.fail(fromCore(core.ErrUnavailable.WithMessage("sticky store unavailable"), errTypeInternal))
+		c.fail(stickyUnavailable(ctx))
 		return
 	}
 	c.session = c.sessionIdentity(core.RequestSession)

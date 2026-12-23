@@ -733,6 +733,8 @@ POST `/me/api-keys/:id/rotate` 强制匹配当前登录用户 ID，不设管理�
 
 ### 15.5 粘性会话（`gateway/sticky_api.go`、`gateway/sticky.go`、`gateway/settings.go`）
 
+**绑定读不到不当成新会话**（2026-12-23，讨论串 #104）：请求读绑定没有自己的时限，只随客户端离开结束，等多久由核心 Redis 客户端的超时和重试决定（§112.16）。仍失败时，不论有没有失败策略，请求都返回 503 `unavailable`（`sticky store unavailable`），不选账号、不发上游，绑定不变；此前读绑定限 200 毫秒，没有失败策略时读失败按新会话处理，会换号。读的过程中客户端离开，按客户端取消记录（499 `client_canceled`），不算 503。HTTP 与 WebSocket 新建上游连接的那一轮相同。绑定的写入、释放和统计的时限不变；没有配置 Redis 时的行为不变。
+
 **插件不参与粘性会话**（2026-10-10，审查 2026-10-09 P2-1 随之关闭）：规则只有核心随内置平台带的默认规则（`builtin`）和管理员规则（`admin`），会话值只从请求本身取（请求体字段、请求头、API Key、用户）。插件 manifest 声明 `platforms[].stickyRules` → 校验错误 `sticky_not_for_plugins`（字段 `platforms[i].stickyRules`）；能力 `scheduler.affinity.v1` 与宿主权限 `scheduler.affinity` 已删除，manifest 仍声明时同样报 `sticky_not_for_plugins`；`SchedulerService.ResolveAffinityKey` 已从 proto 与 SDK 删除（同一服务的 `RankAccounts` 保留，它不碰粘性）。迁移 `0048_sticky_rules_core_only.sql` 删除插件来源规则与引用插件取值的规则，并加约束 `sticky_rules_core_only`：`source IN ('builtin','admin')`、`plugin_key IS NULL`、`key_sources` 不含 `{"type":"plugin"}`（`plugin_key` 列保留到下一次迁移，供滚动升级中的旧核心读取，只能为 NULL）。
 
 规则对象：
@@ -8471,7 +8473,7 @@ SDK 名 `pluginsdk.Fetch`。一个有界、非流式的请求，回答交还插�
 | 插件要求按期限停用账号时写库 2 秒（`gateway/dispatch.go` 的 `AutoDisableUntil`） | 不拒绝请求：只限这次写入，写不进记 WARN、账号这次不停用，请求照常走失败处理 |
 | 协议转换下载请求里的媒体 URL（转 Gemini 内联数据）每个文件 60 秒（`gateway/convert_media.go` 的 `mediaDownloadTimeout`，大小由 `media_download_max_mb` 管） | 核心替客户端去取一个由客户端指定的外部地址，不是上游交换；下载失败只让需要它的转换用不了 |
 | 上游 401 后的立即续期（§141.2）：等账号续期锁不另设期限（只随客户端离开结束，锁的有效期 1 分钟是持锁方死掉时的自然上限），续期本身用续期已有的时限（插件调用与上游请求 30 秒，加保存 15 秒，`account/refresh.go` 的 `renewalContext`）；每个请求每个账号一次 | 不是新的请求上限：续期的时限与锁是 §48 续期本来的规则，请求只是等它做完 |
-| 核心 Redis 客户端的读写超时 5 秒、超时和断连自动重试 3 次（go-redis 默认值，`cluster.OpenRedis`；可用 Redis URL 的 `read_timeout`、`write_timeout`、`max_retries` 改） | 不是请求上的写死时限，是存储客户端自己的出错：Redis 卡住时约 20 秒报错。codex 辅助进程的共享状态没有自己的时限（§157.9），这就是它事实上的上界。不开 `ContextTimeoutEnabled`（会让“CAS 已生效、调用方却以为失败”变多）；管理员配置的响应头超时不要短于“Redis 超时 × 重试次数”（讨论串 #83 S3） |
+| 核心 Redis 客户端的读写超时 5 秒、超时和断连自动重试 3 次（go-redis 默认值，`cluster.OpenRedis`；可用 Redis URL 的 `read_timeout`、`write_timeout`、`max_retries` 改） | 不是请求上的写死时限，是存储客户端自己的出错：Redis 卡住（连着但不应答）时约 20 秒报错；连不上时每次重试还要重新拨号（每次最多 5 秒、拨 5 次，URL 的 `dial_timeout` 可改），端口拒绝连接约 2 秒报错，网络丢包最长约 100 秒。读粘性绑定也以此为上界（§15.5）。codex 辅助进程的共享状态没有自己的时限（§157.9），这就是它事实上的上界。不开 `ContextTimeoutEnabled`（会让“CAS 已生效、调用方却以为失败”变多）；管理员配置的响应头超时不要短于“Redis 超时 × 重试次数”（讨论串 #83 S3） |
 
 代码里还有几处不拒绝请求、只截断**派生副本**的常量，不在上表：交给钩子的 `prompt_text`（默认 32 KiB，清单可调）、交给 `EstimateUsage` 的提示文本 1 MiB、本地分词统计 32 MiB（§25.8）、上游的 HTTP 错误体在内存里只留前 64 KiB（`maxErrorBody`，`gateway/upstream_error.go`；更长的部分落临时文件，整份转给客户端，WebSocket 握手失败的错误体只读前 64 KiB），其中前 4 KiB 交给 `ClassifyError`（`core.ClassifyPrefixBytes`，`ClassifyErrorRequest.body_prefix`）与故障策略的关键词匹配（§58）。（`sdk/awseventstream` 的单条消息上限 4 MiB 已按上表删除。）
 

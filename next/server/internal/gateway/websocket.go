@@ -694,9 +694,10 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 	if availabilityErr != nil {
 		return nil, availabilityErr
 	}
-	cl.sticky = cl.resolveSticky(ctx)
+	// The session's context outlives the client; the read must not.
+	cl.sticky = cl.resolveSticky(s.present)
 	if cl.failureState.stickyErr != nil {
-		return nil, fromCore(core.ErrUnavailable.WithMessage("sticky store unavailable"), errTypeInternal)
+		return nil, stickyUnavailable(s.present)
 	}
 	cl.session = cl.sessionIdentity(core.ConnectionSession)
 	excluded := map[int64]bool{}
