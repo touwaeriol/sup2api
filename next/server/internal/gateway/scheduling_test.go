@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
+	"math/rand"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -52,6 +55,17 @@ func (l *fakeLimiter) Exhausted(_ context.Context, refs []core.AccountRef, model
 		if l.exhausted[r.ID] {
 			out[r.ID] = true
 		}
+	}
+	return out, nil
+}
+
+// ExhaustedNow is what Exhausted would say but for the calls it records.
+func (l *fakeLimiter) ExhaustedNow(_ context.Context, refs []core.AccountRef, _, _ string) (map[int64]bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := map[int64]bool{}
+	for _, r := range refs {
+		out[r.ID] = l.exhausted[r.ID]
 	}
 	return out, nil
 }
@@ -274,55 +288,168 @@ func TestModelLimitsSlotsAndTokens(t *testing.T) {
 }
 
 func TestWeightedOrder(t *testing.T) {
-	refs := func() []core.AccountRef {
-		return []core.AccountRef{{ID: 1, Weight: 1}, {ID: 2, Weight: 3}, {ID: 3, Weight: 6}}
+	for _, tc := range []struct {
+		name string
+		w    []float64
+		rnd  []float64 // one per account, in input order
+		want string
+	}{
+		// The test env runs on zeros and expects the input order.
+		{"zeros keep the order", []float64{1, 3, 6}, []float64{0, 0, 0}, "1,2,3"},
+		{"equal numbers rank by weight", []float64{1, 3, 6}, []float64{0.5, 0.5, 0.5}, "3,2,1"},
+		{"equal keys keep the order", []float64{2, 6, 2, 2}, []float64{0.5, 0.5, 0.5, 0.5}, "2,1,3,4"},
+		// Keys 0.105, 0.231 and 0.384.
+		{"a small number beats a weight", []float64{1, 3, 6}, []float64{0.1, 0.5, 0.9}, "1,2,3"},
+		// Keys 2.303, 0.035 and 0.116.
+		{"a cycle", []float64{1, 3, 6}, []float64{0.9, 0.1, 0.5}, "2,3,1"},
+		{"extreme weights", []float64{0.01, 1e12, 1e-12, 1}, []float64{0.5, math.Nextafter(1, 0), 0.5, 1e-300}, "4,2,1,3"},
+		{"a single account", []float64{1}, []float64{0.5}, "1"},
+		{"none", nil, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g, i := weightedRefs(len(tc.w)), -1
+			weightedOrder(g, tc.w, func() float64 { i++; return tc.rnd[i] })
+			var ids []string
+			for _, r := range g {
+				ids = append(ids, itoa(r.ID))
+			}
+			if got := strings.Join(ids, ","); got != tc.want {
+				t.Fatalf("order %s, want %s", got, tc.want)
+			}
+		})
 	}
-	ids := func(g []core.AccountRef) string {
-		var s []string
-		for _, r := range g {
-			s = append(s, itoa(r.ID))
+}
+
+// weightedRefs are n accounts with ids from 1.
+func weightedRefs(n int) []core.AccountRef {
+	g := make([]core.AccountRef, n)
+	for i := range g {
+		g[i].ID = int64(i + 1)
+	}
+	return g
+}
+
+// drawnOrder draws the accounts one by one, summing what is left before each
+// draw: the definition weightedOrder has to agree with.
+func drawnOrder(grp []core.AccountRef, w []float64, rnd func() float64) {
+	for i := 0; i < len(grp)-1; i++ {
+		total := 0.0
+		for j := i; j < len(grp); j++ {
+			total += w[j]
 		}
-		return strings.Join(s, ",")
+		r := rnd() * total
+		for j := i; j < len(grp); j++ {
+			r -= w[j]
+			if r < 0 || j == len(grp)-1 {
+				grp[i], grp[j] = grp[j], grp[i]
+				w[i], w[j] = w[j], w[i]
+				break
+			}
+		}
 	}
-	// rnd=0 keeps the input order (used by the test env).
-	g := refs()
-	weightedOrder(g, refWeights(g), func() float64 { return 0 })
-	if ids(g) != "1,2,3" {
-		t.Fatalf("rnd=0: %s", ids(g))
+}
+
+// The first account and the first two in order are distributed as drawing
+// one by one distributes them: both algorithms against the exact
+// probabilities, and against each other.
+func TestWeightedOrderDistribution(t *testing.T) {
+	const n = 100000
+	type order = func([]core.AccountRef, []float64, func() float64)
+	for name, weights := range map[string][]float64{
+		"equal":    {1, 1, 1, 1},
+		"mixed":    {1, 3, 6},
+		"lopsided": {0.01, 1, 1000},
+	} {
+		t.Run(name, func(t *testing.T) {
+			k := len(weights)
+			// count[a*k+b]: account a came first and b second.
+			sample := func(f order, seed int64) []float64 {
+				count := make([]float64, k*k)
+				random := rand.New(rand.NewSource(seed))
+				for range n {
+					g := weightedRefs(k)
+					f(g, slices.Clone(weights), random.Float64)
+					count[int(g[0].ID-1)*k+int(g[1].ID-1)]++
+				}
+				return count
+			}
+			firstOf := func(pairs []float64) []float64 {
+				first := make([]float64, k)
+				for i, v := range pairs {
+					first[i/k] += v
+				}
+				return first
+			}
+			exact := make([]float64, k*k)
+			total := sumOf(weights)
+			for a := range k {
+				for b := range k {
+					if a != b {
+						exact[a*k+b] = n * weights[a] / total * weights[b] / (total - weights[a])
+					}
+				}
+			}
+			sorted, drawn := sample(weightedOrder, 1), sample(drawnOrder, 2)
+			check := func(what string, got, want []float64, spread float64) {
+				t.Helper()
+				if x, limit := chiSquare(got, want, spread); x > limit {
+					t.Errorf("%s: chi-square %.1f over %.1f\ngot  %.0f\nwant %.0f", what, x, limit, got, want)
+				}
+			}
+			check("sorted, first", firstOf(sorted), firstOf(exact), 1)
+			check("sorted, first two", sorted, exact, 1)
+			check("drawn, first", firstOf(drawn), firstOf(exact), 1)
+			check("drawn, first two", drawn, exact, 1)
+			// Two samples of equal size: the difference has twice the variance.
+			check("sorted and drawn, first", firstOf(sorted), firstOf(drawn), 2)
+			check("sorted and drawn, first two", sorted, drawn, 2)
+		})
 	}
-	// rnd just below 1 picks the last of the remaining accounts each time.
-	g = refs()
-	weightedOrder(g, refWeights(g), func() float64 { return 0.999 })
-	if ids(g) != "3,1,2" {
-		t.Fatalf("rnd=0.999: %s", ids(g))
+}
+
+// chiSquare is the chi-square statistic of the counts got against want, whose
+// difference has spread times the variance of a count, and the limit it stays
+// under with probability 0.999. Cells expecting fewer than 5 are pooled: the
+// statistic means nothing for them one by one.
+func chiSquare(got, want []float64, spread float64) (x, limit float64) {
+	var rareGot, rareWant float64
+	cells := 0
+	add := func(g, w float64) {
+		x += (g - w) * (g - w) / (spread * w)
+		cells++
 	}
-	// 0.5*10=5 lands in account 3's [4,10) range; then 0.5*4=2 in account 2's [1,4).
-	g = refs()
-	weightedOrder(g, refWeights(g), func() float64 { return 0.5 })
-	if ids(g) != "3,2,1" {
-		t.Fatalf("rnd=0.5: %s", ids(g))
+	for i := range want {
+		if want[i] < 5 {
+			rareGot, rareWant = rareGot+got[i], rareWant+want[i]
+			continue
+		}
+		add(got[i], want[i])
 	}
-	// 0.15*10=1.5 lands in account 2's range first, then 0.15*7=1.05 in account 3's.
-	g = refs()
-	weightedOrder(g, refWeights(g), func() float64 { return 0.15 })
-	if ids(g) != "2,3,1" {
-		t.Fatalf("rnd=0.15: %s", ids(g))
+	if rareGot+rareWant > 0 {
+		add(rareGot, max(rareWant, 1))
 	}
-	// Statistically: with weights 1:3:6 account 3 comes first ~60% of the time.
-	n := 20000
-	first := map[int64]int{}
-	seq := 0.0
-	rnd := func() float64 { seq += 0.6180339887; seq -= float64(int(seq)); return seq }
-	for i := 0; i < n; i++ {
-		g = refs()
-		weightedOrder(g, refWeights(g), rnd)
-		first[g[0].ID]++
-	}
-	if p := float64(first[3]) / float64(n); p < 0.55 || p > 0.65 {
-		t.Fatalf("account 3 first %.3f, want ~0.6 (%v)", p, first)
-	}
-	if p := float64(first[1]) / float64(n); p < 0.07 || p > 0.13 {
-		t.Fatalf("account 1 first %.3f, want ~0.1 (%v)", p, first)
+	// Wilson-Hilferty approximation of the 0.999 quantile.
+	df := float64(max(cells-1, 1))
+	return x, df * math.Pow(1-2/(9*df)+3.09*math.Sqrt(2/(9*df)), 3)
+}
+
+func BenchmarkWeightedOrder(b *testing.B) {
+	const n = 5000
+	for _, bc := range []struct {
+		name string
+		f    func([]core.AccountRef, []float64, func() float64)
+	}{{"sorted", weightedOrder}, {"drawn", drawnOrder}} {
+		b.Run(bc.name, func(b *testing.B) {
+			random := rand.New(rand.NewSource(1))
+			g, w := weightedRefs(n), make([]float64, n)
+			for i := range w {
+				w[i] = float64(1 + random.Intn(1000))
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				bc.f(g, w, random.Float64)
+			}
+		})
 	}
 }
 
@@ -331,7 +458,7 @@ func TestWeightedOrder(t *testing.T) {
 // accounts, and a request without a session is a new session.
 func TestSessionsPerMinuteFollowStickySessions(t *testing.T) {
 	e := newEnv(t)
-	e.gw.d.Limiter = account.NewLimiter(e.rdb)
+	e.gw.d.Limiter = account.NewLimiter(e.rdb).Shared()
 	e.enableSticky(onFailureFailover)
 	for id := int64(1); id <= 3; id++ {
 		e.accounts.set(id, func(acc *core.Account) { acc.SPMLimit = 1 })
@@ -361,12 +488,8 @@ func TestSessionsPerMinuteFollowStickySessions(t *testing.T) {
 			t.Fatalf("new session %q over every cap: %d %s", session, code, got)
 		}
 	}
-	u, err := e.gw.d.Limiter.Usage(context.Background(), []core.AccountRef{{ID: 1}, {ID: 2}, {ID: 4}})
+	u, err := account.NewLimiter(e.rdb).Usage(context.Background(), []core.AccountRef{{ID: 1}, {ID: 2}, {ID: 4}})
 	if err != nil || u[1].Sessions != 1 || u[2].Sessions != 1 || u[1].RPM != 3 {
 		t.Fatal(u, err)
 	}
 }
-
-// refWeights are the accounts' own weights, as tierWeights gives them
-// without loads or balancing.
-func refWeights(g []core.AccountRef) []float64 { return (&call{}).tierWeights(g) }

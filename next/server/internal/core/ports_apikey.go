@@ -107,10 +107,11 @@ type RateHold struct {
 }
 
 // RateHoldItem is what a hold reserved in the counters Sub ("" = the
-// subject's own).
+// subject's own), whose sessions are counted over SPMWindow seconds.
 type RateHoldItem struct {
-	Sub    string
-	Tokens int64
+	Sub       string
+	SPMWindow int
+	Tokens    int64
 }
 
 // RateWindows counts requests and tokens of one kind of subject (API keys)

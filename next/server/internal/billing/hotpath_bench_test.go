@@ -39,14 +39,14 @@ func BenchmarkHotPrecharge(b *testing.B) {
 	price := &core.PriceRule{Expression: "flat(0.5)"}
 	one := decimal.NewFromInt(1)
 	// The first call prepares the statements; a busy node is past that.
-	if err := svc.Precharge(ctx, &core.UsageRecord{RequestID: "warmup", UserID: uid, Price: price, RateMultiplier: one}); err != nil {
+	if err := precharge(ctx, svc, &core.UsageRecord{RequestID: "warmup", UserID: uid, Price: price, RateMultiplier: one}); err != nil {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := range b.N {
 		rec := &core.UsageRecord{RequestID: "bench-" + strconv.Itoa(i), UserID: uid, Price: price, RateMultiplier: one}
-		if err := svc.Precharge(ctx, rec); err != nil {
+		if err := precharge(ctx, svc, rec); err != nil {
 			b.Fatal(err)
 		}
 	}

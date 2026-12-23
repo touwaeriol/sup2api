@@ -62,29 +62,29 @@ func TestAdmissionOverdraftBoundaries(t *testing.T) {
 	insufficient := func(err error) bool { return core.AsError(err).Code == core.ErrInsufficientBalance.Code }
 
 	// Default 0: balance 1 admits an estimate below 1, not 1 itself.
-	require.NoError(t, e.svc.Precharge(ctx, rec("0.99", nil)))
-	require.True(t, insufficient(e.svc.Precharge(ctx, rec("1", nil))), "equal to the line")
-	require.NoError(t, e.svc.CheckBalance(ctx, uid, nil))
+	require.NoError(t, precharge(ctx, e.svc, rec("0.99", nil)))
+	require.True(t, insufficient(precharge(ctx, e.svc, rec("1", nil))), "equal to the line")
+	require.NoError(t, checkBalance(ctx, e.svc, uid, nil))
 
 	// The settings' default lowers the line: 1 - 3 > 0 - 2.5 holds, 1 - 3.5 does not.
 	e.exec(`INSERT INTO settings(key, value) VALUES('billing', '{"max_overdraft_per_user":"2.5"}')
 		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`)
 	e.svc.invalidate()
-	require.NoError(t, e.svc.Precharge(ctx, rec("3", nil)))
-	require.True(t, insufficient(e.svc.Precharge(ctx, rec("3.5", nil))))
+	require.NoError(t, precharge(ctx, e.svc, rec("3", nil)))
+	require.True(t, insufficient(precharge(ctx, e.svc, rec("3.5", nil))))
 
 	// The user's own limit wins, lower or higher than the default.
-	require.True(t, insufficient(e.svc.Precharge(ctx, rec("3", dec("0")))))
-	require.NoError(t, e.svc.Precharge(ctx, rec("10", dec("9.5"))))
-	require.True(t, insufficient(e.svc.Precharge(ctx, rec("10.5", dec("9.5")))))
+	require.True(t, insufficient(precharge(ctx, e.svc, rec("3", dec("0")))))
+	require.NoError(t, precharge(ctx, e.svc, rec("10", dec("9.5"))))
+	require.True(t, insufficient(precharge(ctx, e.svc, rec("10.5", dec("9.5")))))
 
 	// A negative balance within the limit is admitted, below it is not.
 	e.mr.Del(balanceKey(uid))
 	_, err := e.svc.Apply(ctx, core.LedgerChange{UserID: uid, Amount: decimal.NewFromInt(3), Kind: core.LedgerKindAdminAdjust, IdempotencyKey: "debit"})
 	require.NoError(t, err)
-	require.NoError(t, e.svc.CheckBalance(ctx, uid, nil), "-2 > -2.5")
-	require.True(t, insufficient(e.svc.CheckBalance(ctx, uid, dec("2"))), "-2 is not above -2")
-	err = e.svc.CheckBalance(ctx, uid, dec("1"))
+	require.NoError(t, checkBalance(ctx, e.svc, uid, nil), "-2 > -2.5")
+	require.True(t, insufficient(checkBalance(ctx, e.svc, uid, dec("2"))), "-2 is not above -2")
+	err = checkBalance(ctx, e.svc, uid, dec("1"))
 	require.Equal(t, map[string]any{"balance": "-2", "min_balance": "0", "overdraft_limit": "1", "estimate": "0"}, core.AsError(err).Details)
 
 	require.Equal(t, 0, e.count(`SELECT count(*) FROM balance_ledger WHERE ref_type = 'precharge'`))
@@ -102,11 +102,11 @@ func TestAdmissionRoundTrips(t *testing.T) {
 	svc := New(db, e.rdb, e.bus, event.NewPublisher(db), nil)
 	t.Cleanup(svc.Close)
 	rec := &core.UsageRecord{RequestID: "r", UserID: uid, Price: &core.PriceRule{Expression: "flat(1)"}, RateMultiplier: decimal.NewFromInt(1)}
-	require.NoError(t, svc.Precharge(ctx, rec)) // loads the settings
+	require.NoError(t, precharge(ctx, svc, rec)) // loads the settings
 	trace.Take()
 	for range 5 {
-		require.NoError(t, svc.CheckBalance(ctx, uid, nil))
-		require.NoError(t, svc.Precharge(ctx, rec))
+		require.NoError(t, checkBalance(ctx, svc, uid, nil))
+		require.NoError(t, precharge(ctx, svc, rec))
 	}
 	require.Empty(t, trace.Take(), "admission on a cached balance")
 
@@ -117,7 +117,7 @@ func TestAdmissionRoundTrips(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, 50)
 	for range 50 {
-		wg.Go(func() { errs <- svc.CheckBalance(ctx, uid, nil) })
+		wg.Go(func() { errs <- checkBalance(ctx, svc, uid, nil) })
 	}
 	e.waitForLockWaiters(1)
 	time.Sleep(200 * time.Millisecond) // the other 49 join the flight
@@ -148,11 +148,11 @@ func TestAdmissionHonoursTheRequestContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	err := e.svc.CheckBalance(ctx, uid, nil)
+	err := checkBalance(ctx, e.svc, uid, nil)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Less(t, time.Since(start), 2*time.Second)
 	require.NoError(t, lock.Commit().Error)
 	// The flight finishes after the lock and fills the cache.
 	require.Eventually(t, func() bool { return e.mr.Exists(balanceKey(uid)) }, 5*time.Second, 10*time.Millisecond)
-	require.NoError(t, e.svc.CheckBalance(context.Background(), uid, nil))
+	require.NoError(t, checkBalance(context.Background(), e.svc, uid, nil))
 }

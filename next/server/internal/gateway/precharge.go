@@ -7,6 +7,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/shopspring/decimal"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -34,7 +35,8 @@ func localTokenizerEstimate(ctx context.Context, prompt string, floor int64) (*p
 
 // precharge runs only after billing type admission and before scheduling.
 // The plugin reports units; the core owns the price snapshot and ledger.
-func (c *call) precharge(ctx context.Context) error {
+// balance is what the request was admitted on so far.
+func (c *call) precharge(ctx context.Context, balance decimal.Decimal) error {
 	gate := c.g.d.Balance
 	if gate == nil {
 		return errors.New("billing precharger unavailable")
@@ -135,7 +137,7 @@ func (c *call) precharge(ctx context.Context) error {
 	}
 	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if err := gate.Precharge(pctx, &rec); err != nil {
+	if err := gate.Precharge(pctx, &rec, balance); err != nil {
 		return err
 	}
 	c.precharged = &prechargeEstimate{tokens: rec.Tokens, semantics: rec.UsageSemantics, additional: rec.Additional, metrics: rec.Metrics}

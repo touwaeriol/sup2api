@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/Sub2API-Devs/sup2api/next/sdk/manifest"
-	"github.com/Sub2API-Devs/sup2api/next/server/internal/cluster"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
 )
 
@@ -15,8 +14,7 @@ import (
 // someone queues for it.
 func TestWebSocketTurnsIgnoreTheQueue(t *testing.T) {
 	e := newWSEnv(t)
-	slots := cluster.NewSlots(e.rdb, fakeNode{}, cluster.SlotOptions{})
-	e.cslots, e.cqueue = slots, cluster.NewAccountQueue(slots)
+	e.cslots, e.cqueue = clusterQueue(e.rdb, fakeNode{})
 	e.gw.d.Slots, e.gw.d.Queue = e.cslots, e.cqueue
 	for _, id := range []int64{11, 12} {
 		e.accounts.set(id, func(a *core.Account) { a.MaxConcurrency = 1 })

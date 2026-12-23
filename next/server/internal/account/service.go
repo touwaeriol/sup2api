@@ -100,6 +100,10 @@ type Service struct {
 	groups   *snapshot.Map[int64, groupSnap]
 	accounts *snapshot.Map[int64, *core.Account] // nil: no live account
 
+	// cooldowns tells the node's requests until when an account cools down
+	// (coolingDown); what sets or clears a cooldown here drops the account's.
+	cooldowns *snapshot.Shared[int64, time.Time]
+
 	touchMu sync.Mutex
 	touched map[int64]time.Time
 
@@ -144,6 +148,7 @@ func New(d Deps) *Service {
 		return readGroupSnap(store.G(ctx, s.d.DB.Gorm), id)
 	})
 	s.accounts = snapshot.NewMap("accounts", snapshotTTL, s.readAccount)
+	s.cooldowns = snapshot.NewShared(snapshot.LiveAge, s.readCooldowns)
 	s.quota = newQuotaRecorder(func(ctx context.Context, id int64, w map[string]store.QuotaWindow) error {
 		if err := s.d.DB.SaveAccountQuota(ctx, id, store.QuotaPassive, w); err != nil {
 			return err

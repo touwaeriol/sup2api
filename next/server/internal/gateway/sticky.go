@@ -20,6 +20,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/Sub2API-Devs/sup2api/next/sdk/manifest"
+	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/snapshot"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/store"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/store/model"
@@ -35,7 +36,10 @@ const (
 	onFailureFailover = "failover"
 	onFailureStick    = "stick"
 
-	rulesTTL             = 30 * time.Second
+	rulesTTL = 30 * time.Second
+	// stickyRedisTimeout bounds calls made outside the request's context,
+	// which may have ended. Reading a binding is not one of them: given up
+	// on early, its session would move to another account.
 	stickyRedisTimeout   = 200 * time.Millisecond
 	maxStickyValueBytes  = 4 << 10
 	stickyStatsKeyPrefix = "sticky:stats:"
@@ -304,7 +308,9 @@ type stickySession struct {
 }
 
 // resolveSticky finds the first enabled rule that matches the request and
-// yields a session value, and reads its binding.
+// yields a session value, and reads its binding. A failed read is left in
+// failureState.stickyErr (stickyUnavailable): the session may well be bound,
+// so it is not a new one.
 func (c *call) resolveSticky(ctx context.Context) *stickySession {
 	g := c.g
 	if !c.stickyCfg.Enabled || c.tokenCounting() {
@@ -325,17 +331,25 @@ func (c *call) resolveSticky(ctx context.Context) *stickySession {
 		ttl = c.stickyCfg.DefaultTTLSeconds
 	}
 	s := &stickySession{rule: r, key: key, ttl: time.Duration(ttl) * time.Second, keep: c.stickyCfg.KeepOnAccountDisabled}
-	rctx, cancel := context.WithTimeout(ctx, stickyRedisTimeout)
-	raw, err := g.d.Redis.Get(rctx, s.key).Result()
-	cancel()
+	raw, err := g.d.Redis.Get(ctx, s.key).Result()
 	switch {
 	case err == nil:
 		s.bound = bindingAccount(raw)
 		s.initialBound = s.bound
-	case !errors.Is(err, redis.Nil) && c.failurePolicy != nil:
+	case !errors.Is(err, redis.Nil):
 		c.failureState.stickyErr = err
 	}
 	return s
+}
+
+// stickyUnavailable answers a request whose binding could not be read. ctx is
+// the read's: a client that leaves fails the read too, with whatever error it
+// ended in, and that is no fault of the store.
+func stickyUnavailable(ctx context.Context) *gwError {
+	if ctx.Err() != nil {
+		return canceledErr()
+	}
+	return fromCore(core.ErrUnavailable.WithMessage("sticky store unavailable"), errTypeInternal)
 }
 
 // stickyMatched is a stickyMatch answer and the model and body it was

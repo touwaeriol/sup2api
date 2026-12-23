@@ -64,6 +64,7 @@ func (s *Service) PurgePluginAccounts(ctx context.Context, pluginKey string) (in
 		if err := s.d.Redis.Del(ctx, keys...).Err(); err != nil {
 			slog.WarnContext(ctx, "account: clear cooldowns of purged accounts", "plugin_key", pluginKey, "err", err)
 		}
+		s.cooldowns.Invalidate(ids...)
 	}
 	s.purged(ctx, pluginKey, len(ids))
 	slog.InfoContext(ctx, "account: purged plugin accounts", "plugin_key", pluginKey, "count", len(ids))

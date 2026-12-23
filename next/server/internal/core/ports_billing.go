@@ -133,14 +133,15 @@ type ClientDisconnectSource interface {
 }
 
 // BalanceGate admits a request on the cached balance (CONTRACTS §63.7):
-// CheckBalance before pricing the request, Precharge with its estimate.
+// CheckBalance reads it before the request is estimated and returns it,
+// Precharge judges the estimate on that same reading.
 // Neither writes anything; both refuse with ErrBillingUnavailable while the
 // billing circuit breaker is open (CONTRACTS §170). overdraft is the user's own overdraft limit
 // (APIKeyPrincipal.OverdraftLimit, UsageRecord.OverdraftLimit); nil takes
 // the billing settings' max_overdraft_per_user.
 type BalanceGate interface {
 	RequestPrecharger
-	CheckBalance(ctx context.Context, userID int64, overdraft *decimal.Decimal) error
+	CheckBalance(ctx context.Context, userID int64, overdraft *decimal.Decimal) (decimal.Decimal, error)
 }
 
 // QuoteInputs holds the parameters for calculating a price quote.

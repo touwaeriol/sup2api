@@ -466,7 +466,7 @@ func (w *wsEventWriter) Pusher() http.Pusher { return nil }
 // excluded, routed and usable, under its rate limits. nil sends the turn to
 // the scheduler.
 func (c *call) preferredAccount(ctx context.Context, cands []core.AccountRef, excluded, exhausted map[int64]bool) (*core.AccountRef, func()) {
-	if c.preferAccount == 0 || excluded[c.preferAccount] || exhausted[c.preferAccount] {
+	if c.preferAccount == 0 || excluded[c.preferAccount] {
 		return nil, nil
 	}
 	for i := range cands {
@@ -475,6 +475,9 @@ func (c *call) preferredAccount(ctx context.Context, cands []core.AccountRef, ex
 			continue
 		}
 		if !c.routed(ref) || !c.usable(ctx, ref) {
+			return nil, nil
+		}
+		if exhausted[ref.ID] && c.stillExhausted(ctx, ref) {
 			return nil, nil
 		}
 		if release, v := c.acquireAccount(ctx, ref); v == core.AdmissionGranted {

@@ -203,12 +203,19 @@ func (c *call) notServed(ctx context.Context, verdict unserved) *gwError {
 	return nil
 }
 
-// noteDropped notes the accounts of before that are not in after.
+// noteDropped notes the accounts of before that are not in after, a subset
+// of it.
 func (c *call) noteDropped(before, after []core.AccountRef, reason string) {
+	if len(after) == len(before) {
+		return
+	}
+	kept := make(map[int64]struct{}, len(after))
+	for i := range after {
+		kept[after[i].ID] = struct{}{}
+	}
 	for i := range before {
-		id := before[i].ID
-		if !slices.ContainsFunc(after, func(r core.AccountRef) bool { return r.ID == id }) {
-			c.skipAccount(id, reason, "")
+		if _, ok := kept[before[i].ID]; !ok {
+			c.skipAccount(before[i].ID, reason, "")
 		}
 	}
 }

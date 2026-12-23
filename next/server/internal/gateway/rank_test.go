@@ -174,13 +174,13 @@ func TestRankWeightChangesTheDraw(t *testing.T) {
 	samePriority(e)
 	e.gw.randFloat = func() float64 { return 0.5 }
 
-	// Equal weights: 0.5 of the total lands on the second account.
+	// One random number for all: equal weights tie and keep the input order.
 	if r := e.messages(body(testModel, false)); r.status != 200 {
 		t.Fatalf("status %d %s", r.status, r.body)
 	}
 	e.record()
-	if k := strings.Join(e.up.keys(), ","); k != "acc-2" {
-		t.Fatalf("without ranking: %s, want acc-2", k)
+	if k := strings.Join(e.up.keys(), ","); k != "acc-1" {
+		t.Fatalf("without ranking: %s, want acc-1", k)
 	}
 
 	e.addRanker("guard", manifest.SchedulerRank{}, &fakeRanker{

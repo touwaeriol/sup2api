@@ -44,7 +44,7 @@ type Deps struct {
 	Auth        core.APIKeyAuthenticator
 	Pricer      core.Pricer
 	Balance     core.BalanceGate
-	Slots       core.Slots
+	Slots       core.PickSlots
 	// Queue hands out the accounts' slots (docs/GATEWAY-CONCURRENCY-DESIGN.md §3.6).
 	Queue    core.AccountQueue
 	Accounts core.AccountDirectory
@@ -57,7 +57,7 @@ type Deps struct {
 	Tasks         core.AsyncTasks
 	// Limiter enforces per-account rpm/tpm limits (CONTRACTS §18);
 	// nil = no limits.
-	Limiter core.AccountLimiter
+	Limiter core.PickLimiter
 	// KeyWindows counts and caps the API keys' requests and tokens per
 	// minute (CONTRACTS §60); nil = not counted.
 	KeyWindows core.RateWindows

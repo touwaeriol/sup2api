@@ -237,6 +237,15 @@ type Slots interface {
 	InUseMany(ctx context.Context, kind string, ids []int64) (map[int64]int, error)
 }
 
+// PickSlots are the Slots the gateway picks accounts by. Its InUseMany may
+// miss what changed a moment ago, which is good enough to choose what to try;
+// that nothing is free takes InUseNow.
+type PickSlots interface {
+	Slots
+	// InUseNow is InUseMany counted after the call.
+	InUseNow(ctx context.Context, kind string, ids []int64) (map[int64]int, error)
+}
+
 // LeasedSlots additionally returns a context that ends when the slot is
 // released. Callers must use it for all work admitted by the slot, and release
 // it before another attempt. A Redis failure must not silently admit uncounted
@@ -303,6 +312,8 @@ type AccountQueue interface {
 	// taken. Once the claim is held it returns at once: only Release gives
 	// its slots back.
 	Leave(claim AccountClaim)
-	// Waiting counts the requests queueing for each account that has some.
+	// Waiting counts the requests queueing for each account that has some;
+	// the gateway's may miss what changed a moment ago. Callers only read the
+	// map.
 	Waiting(ctx context.Context) (map[int64]int, error)
 }
