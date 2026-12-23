@@ -290,14 +290,14 @@ func TestAdmitSessions(t *testing.T) {
 	if u, err := m.UsageOf(ctx, own); err != nil || u[0].Sessions != 2 || u[0].RPM != 4 {
 		t.Fatal(u, err)
 	}
-	reached, err := m.Reached(ctx, own, Session{Key: "s1"})
+	reached, err := m.ReachedNow(ctx, own, Session{Key: "s1"})
 	if err != nil || reached[9] {
 		t.Fatal("precheck refused a held session", reached, err)
 	}
 	if reached, _ = m.Reached(ctx, own, Session{Key: "s9"}); !reached[9] {
 		t.Fatal("precheck admitted a new session over the cap")
 	}
-	if reached, _ = m.Reached(ctx, own, Session{Key: "s1", Once: true}); !reached[9] {
+	if reached, _ = m.ReachedNow(ctx, own, Session{Key: "s1", Once: true}); !reached[9] {
 		t.Fatal("precheck let a request alone hold a remembered session")
 	}
 	if reached, _ = m.Reached(ctx, own, Session{}); reached[9] {
@@ -397,7 +397,7 @@ func TestAdmitSessionLevelsAreIndependent(t *testing.T) {
 	if !reached[5] {
 		t.Fatal("precheck ignored the list's cap")
 	}
-	if reached, _ = m.Reached(ctx, []Limits{own, listA}, a); reached[5] {
+	if reached, _ = m.ReachedNow(ctx, []Limits{own, listA}, a); reached[5] {
 		t.Fatal("precheck refused the list's own session")
 	}
 }
@@ -465,12 +465,15 @@ func TestSessionWindows(t *testing.T) {
 	if ok, retry, _ := m.AdmitAll(ctx, five, Session{Key: "s2"}); ok || retry != 284*time.Second {
 		t.Fatal("s1 seen again at 290 s holds its slot until 600 s", ok, retry)
 	}
-	if r, _ := m.Reached(ctx, five, Session{Key: "s1"}); r[2] {
+	if r, _ := m.ReachedNow(ctx, five, Session{Key: "s1"}); r[2] {
 		t.Fatal("precheck: s1 is held within the 5 minutes")
 	}
 	at(600 * time.Second)
 	if ok, _, _ := m.AdmitAll(ctx, five, Session{Key: "s2"}); !ok {
 		t.Fatal("s1 left the window")
+	}
+	if r, _ := m.ReachedNow(ctx, five, Session{Key: "s1"}); !r[2] {
+		t.Fatal("precheck: s1 left the window")
 	}
 	if u, _ := m.UsageOf(ctx, five); u[0].Sessions != 1 {
 		t.Fatal(u)

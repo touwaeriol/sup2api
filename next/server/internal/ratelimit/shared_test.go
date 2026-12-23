@@ -41,6 +41,14 @@ func reached(t *testing.T, m *Minute, l Limits, s Session) bool {
 	return out[l.ID]
 }
 
+func reachedNow(t *testing.T, m *Minute, l Limits, s Session) bool {
+	t.Helper()
+	time.Sleep(time.Nanosecond) // the fake clock stands still: a read just made is not before now
+	out, err := m.ReachedNow(t.Context(), []Limits{l}, s)
+	require.NoError(t, err)
+	return out[l.ID]
+}
+
 func admit1(t *testing.T, m *Minute, l Limits, s Session, tokens int64) (core.RateHold, bool) {
 	t.Helper()
 	hold, ok, _, err := m.ReserveAll(t.Context(), []Limits{l}, s, tokens)
@@ -79,8 +87,8 @@ func TestSharedCountsDropOnRefusal(t *testing.T) {
 	})
 }
 
-// At its SPM a set passes the sessions it holds and refuses new ones,
-// whichever of them the shared counts were read for.
+// At its SPM a set is reached for every session by the shared counts; asked
+// now, it passes those it holds.
 func TestSharedSessionsAtTheCap(t *testing.T) {
 	sharedTest(t, func(t *testing.T, _ *miniredis.Miniredis, node, _ *Minute) {
 		own := Limits{ID: 1, SPM: 1}
@@ -88,9 +96,12 @@ func TestSharedSessionsAtTheCap(t *testing.T) {
 		require.True(t, ok)
 		for range 2 {
 			require.True(t, reached(t, node, own, Session{Key: "new"}))
-			require.False(t, reached(t, node, own, Session{Key: "held"}))
-			require.True(t, reached(t, node, own, Session{Key: "held", Once: true}))
+			require.True(t, reached(t, node, own, Session{Key: "held"}))
 			require.False(t, reached(t, node, own, Session{}))
+			require.True(t, reachedNow(t, node, own, Session{Key: "new"}))
+			require.False(t, reachedNow(t, node, own, Session{Key: "held"}))
+			require.True(t, reachedNow(t, node, own, Session{Key: "held", Once: true}))
+			require.False(t, reachedNow(t, node, own, Session{}))
 		}
 	})
 }
@@ -130,9 +141,10 @@ func TestSharedReadFailureIsReportedAndNotKept(t *testing.T) {
 		require.Error(t, err)
 		mr.SetError("")
 		require.True(t, reached(t, node, own, Session{}))
-		// The counts are shared, the session's own question cannot be answered.
 		mr.SetError("ERR down")
-		out, err = node.Reached(t.Context(), []Limits{{ID: 1, SPM: 1}}, Session{Key: "a"})
+		require.True(t, reached(t, node, Limits{ID: 1, SPM: 1}, Session{Key: "a"}), "the shared counts still serve")
+		time.Sleep(time.Nanosecond)
+		out, err = node.ReachedNow(t.Context(), []Limits{{ID: 1, SPM: 1}}, Session{Key: "a"})
 		require.Error(t, err)
 		require.Empty(t, out)
 	})
@@ -148,21 +160,45 @@ func TestReachedNow(t *testing.T) {
 		require.True(t, reached(t, node, own, Session{}))
 		node.Settle(t.Context(), hold, 5)
 		require.True(t, reached(t, node, own, Session{}), "a settlement drops nothing")
-		time.Sleep(time.Nanosecond) // the fake clock stands still: a read just made is not before now
-		for _, m := range []*Minute{node, other} {
-			out, err := m.ReachedNow(t.Context(), []Limits{own}, Session{})
-			require.NoError(t, err)
-			require.False(t, out[1])
-		}
+		require.False(t, reachedNow(t, node, own, Session{}))
+		require.False(t, reachedNow(t, other, own, Session{}))
 		require.False(t, reached(t, node, own, Session{}))
 
 		spm := Limits{ID: 2, SPM: 1}
 		_, ok = admit1(t, other, spm, Session{Key: "held"}, 0)
 		require.True(t, ok)
 		for key, want := range map[string]bool{"held": false, "new": true} {
-			out, err := node.ReachedNow(t.Context(), []Limits{spm}, Session{Key: key})
-			require.NoError(t, err)
-			require.Equal(t, want, out[2], key)
+			require.Equal(t, want, reachedNow(t, node, spm, Session{Key: key}), key)
 		}
 	})
+}
+
+// Whether a set holds a session is judged as admission judges it, by the
+// segment the session was last seen in, on Redis's clock or a test's.
+func TestHoldingFollowsAdmission(t *testing.T) {
+	for _, window := range []int{0, 300} {
+		m, _, at := newMinute(t, "account")
+		own := Limits{ID: 1, SPM: 1, SPMWindow: window}
+		length := time.Duration(own.sessionWindow()) * time.Second
+		_, ok := admit1(t, m, own, Session{Key: "held"}, 0)
+		require.True(t, ok)
+		for _, after := range []time.Duration{0, length - time.Millisecond, length, length + length/Segments - time.Millisecond, length + length/Segments} {
+			at(after)
+			held, err := m.holding(t.Context(), []Limits{own, {ID: 2, SPM: 1}}, "held")
+			require.NoError(t, err)
+			require.Equal(t, []bool{after < length+length/Segments, false}, held, after)
+		}
+	}
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+	mr.SetTime(base)
+	m, own := NewMinute(rdb, "account"), Limits{ID: 1, SPM: 1}
+	_, ok := admit1(t, m, own, Session{Key: "held"}, 0)
+	require.True(t, ok)
+	require.False(t, reachedNow(t, m, own, Session{Key: "held"}))
+	mr.SetTime(base.Add(2 * time.Minute))
+	held, err := m.holding(t.Context(), []Limits{own}, "held")
+	require.NoError(t, err)
+	require.Equal(t, []bool{false}, held)
 }

@@ -19,7 +19,7 @@ import (
 )
 
 // readCounter counts what is read of the accounts: cooldown keys and sets of
-// rate counters (4 keys each).
+// rate counters (3 keys each).
 type readCounter struct{ cooldowns, sets atomic.Int64 }
 
 func (c *readCounter) DialHook(next redis.DialHook) redis.DialHook {
@@ -30,7 +30,7 @@ func (c *readCounter) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
 		err := next(ctx, cmd)
 		if strings.HasPrefix(cmd.Name(), "eval") && err == nil {
-			c.sets.Add(int64(cmd.Args()[2].(int)) / 4)
+			c.sets.Add(int64(cmd.Args()[2].(int)) / 3)
 		}
 		return err
 	}

@@ -225,7 +225,7 @@ func ConnectionSession(requestID string) string { return connectionSessionPrefix
 // (tasks, downloads) is neither checked against SPM nor counted.
 type AccountLimiter interface {
 	// Exhausted returns the ids among refs that reached a limit for model
-	// and session; an account already holding the session passes its SPM.
+	// and session, those at their SPM whether or not they hold the session.
 	// Accounts without limits are never listed.
 	Exhausted(ctx context.Context, refs []AccountRef, model, session string) (map[int64]bool, error)
 	// TryHit atomically checks the limits for model and session and counts an
@@ -270,7 +270,8 @@ type AccountLimiter interface {
 // choose what to try; turning an account down for good takes ExhaustedNow.
 type PickLimiter interface {
 	AccountLimiter
-	// ExhaustedNow is Exhausted by counters read after the call.
+	// ExhaustedNow is Exhausted by counters read after the call, and an
+	// account already holding the session passes its SPM.
 	ExhaustedNow(ctx context.Context, refs []AccountRef, model, session string) (map[int64]bool, error)
 }
 

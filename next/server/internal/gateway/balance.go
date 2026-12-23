@@ -358,7 +358,8 @@ func (b *balanceState) applyTraffic(tier []core.AccountRef, w []float64) {
 // recordBalance records, in the core's usage_logs.sched_decisions entry, each
 // account whose weight the core changed and whose share of the tier changed
 // with it: the effective weight ×100 (at least 1, as 0 reads as excluded) and
-// the load. Only the first ordering of a request records (orderPool).
+// the load. Only the first ordering of a request that has
+// accounts to order records (orderPick).
 func (c *call) recordBalance(tier []core.AccountRef, base, w, loads []float64) {
 	b := c.balance
 	if b == nil || b.recorded || c.rec == nil {

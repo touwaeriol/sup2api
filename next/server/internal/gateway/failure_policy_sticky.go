@@ -95,6 +95,22 @@ func (c *call) releaseBinding(ctx context.Context, id int64) error {
 	return nil
 }
 
+// unclaimBinding takes back the binding this request made to account id, which
+// then did not admit it: the session goes to the account that serves it. One
+// the session had before stays.
+func (c *call) unclaimBinding(ctx context.Context, id int64) {
+	s := c.sticky
+	if s == nil || s.claimed != id {
+		return
+	}
+	released := s.released
+	if err := c.releaseBinding(ctx, id); err != nil {
+		slog.WarnContext(ctx, "gateway: release sticky binding", "err", err)
+	}
+	// The session was never served there, so leaving is no rebind.
+	s.released = released
+}
+
 // releaseSession takes the request's session off the active sessions of the
 // account a retry leaves (session caps, CONTRACTS §71.3): the session moves
 // to the next account with its binding, and counting it on both would hold a

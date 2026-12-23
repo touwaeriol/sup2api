@@ -115,6 +115,9 @@ func (c *call) dispatch(ctx context.Context) {
 		defer release()
 		if c.g.d.Limiter != nil {
 			admitted, err := c.admitRate(ref)
+			if err != nil || !admitted {
+				c.unclaimBinding(ctx, ref.ID)
+			}
 			if err != nil {
 				release()
 				c.fail(fromCore(core.ErrUnavailable.WithMessage("account limits unavailable").WithCause(err), errTypeInternal))
@@ -298,9 +301,6 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 	}
 	queued := c.queuedAccounts(ctx)
 	pool = c.orderPick(pool, queued)
-	if c.balance != nil {
-		c.balance.recorded = true // failover orders again without recording
-	}
 	ref, release := c.take(ctx, pool)
 	if ref == nil && len(limited) > 0 {
 		// One of them may be under its limits again: only what is at them now
@@ -333,16 +333,19 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 // last: admission lets the request in only where those queueing cannot use
 // the room, say held back by their model's cap.
 func (c *call) orderPick(pool []core.AccountRef, queued map[int64]int) []core.AccountRef {
-	if len(queued) == 0 {
-		c.orderPool(pool)
-		return pool
+	var last []core.AccountRef
+	if len(queued) > 0 {
+		waitedFor := func(r core.AccountRef) bool { return queued[r.ID] > 0 }
+		last = slices.DeleteFunc(slices.Clone(pool), func(r core.AccountRef) bool { return !waitedFor(r) })
+		pool = slices.DeleteFunc(pool, waitedFor)
 	}
-	waitedFor := func(r core.AccountRef) bool { return queued[r.ID] > 0 }
-	last := slices.DeleteFunc(slices.Clone(pool), func(r core.AccountRef) bool { return !waitedFor(r) })
-	pool = slices.DeleteFunc(pool, waitedFor)
 	c.orderPool(pool)
 	c.orderPool(last)
-	return append(pool, last...)
+	pool = append(pool, last...)
+	if c.balance != nil && len(pool) > 0 {
+		c.balance.recorded = true // later orderings of the request do not record
+	}
+	return pool
 }
 
 // take takes the first account of pool, in order, that has room; nil when
@@ -562,9 +565,13 @@ func (c *call) offeredNow(ctx context.Context, id int64) (*core.AccountRef, erro
 	if i < 0 || !c.candidateEligible(&refs[i]) {
 		return nil, nil
 	}
-	// Out by the availability check, not a cooldown. An account that comes
-	// back is checked before its attempt (guardAvailability).
-	if _, blocked := c.sched.seen[schedSkipKey{id, core.SchedAvailabilityBlocked}]; blocked {
+	// The precheck of the request's accounts did not see this one; its trace
+	// stays that of those.
+	verdict := c.judgeAvailability(ctx, refs[i:i+1])[id]
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if verdict.blocked {
 		return nil, nil
 	}
 	// The failure policy may keep a retry off it.
