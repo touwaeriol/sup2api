@@ -75,10 +75,11 @@ func (c *call) skipAccount(id int64, reason, detail string) {
 }
 
 // accountPicked drops the notes that account id, which now gets an attempt,
-// was full, queued for or at a limit: it had room after all.
+// was full, queued for or at a limit, or kept out by a retry on another
+// account: it had room after all, or its turn came.
 func (c *call) accountPicked(id int64) {
 	t := &c.sched
-	for _, reason := range []string{core.SchedRateLimited, core.SchedConcurrencyFull, core.SchedQueued} {
+	for _, reason := range []string{core.SchedRateLimited, core.SchedConcurrencyFull, core.SchedQueued, core.SchedFailurePolicy} {
 		key := schedSkipKey{id, reason}
 		if _, ok := t.seen[key]; !ok {
 			continue

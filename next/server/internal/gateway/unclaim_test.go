@@ -178,9 +178,7 @@ func TestRefusedSessionLeavesNoBinding(t *testing.T) {
 		e.assertNotServed(t, http.StatusTooManyRequests)
 		e.assertBound(t, 0)
 		e.lim.err = errors.New("redis down")
-		if status, rec := e.send(); status == http.StatusOK {
-			t.Fatalf("served by %d", *rec.AccountID)
-		}
+		e.assertNotServed(t, http.StatusServiceUnavailable)
 		e.assertBound(t, 0)
 	})
 }
@@ -232,16 +230,18 @@ func TestBoundAccountAtItsLimitElsewhere(t *testing.T) {
 	}
 }
 
-// An admission that fails is no refusal: over HTTP the request ends as
-// unavailable, a WebSocket goes to another account, whatever the rule.
+// An admission that fails is no refusal: the request ends as unavailable
+// after the first one, whatever the rule, and keeps the rule in its record.
 func TestFailedAdmissionOfABoundSession(t *testing.T) {
 	eachSession(t, func(t *testing.T, e *sessionEnv) {
 		e.assertServed(t, e.ids[0])
 		e.lim.err, e.lim.errOn = errors.New("redis down"), e.ids[0]
-		if e.ids[0] == 1 { // HTTP
-			e.assertNotServed(t, http.StatusServiceUnavailable)
-		} else if rec := e.assertServed(t, e.ids[1]); rec.StickyHit {
-			t.Fatal("a request served elsewhere counts as a hit")
+		status, rec := e.send()
+		if status != http.StatusServiceUnavailable || rec.AccountID != nil || rec.ErrorType != errTypeInternal {
+			t.Fatalf("%d %s by %v", status, rec.ErrorType, rec.AccountID)
+		}
+		if rec.StickyHit || rec.StickyRule == "" {
+			t.Fatalf("hit %v of rule %q", rec.StickyHit, rec.StickyRule)
 		}
 		e.assertBound(t, e.ids[0])
 	})

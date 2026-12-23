@@ -70,7 +70,7 @@ func TestStaleWhileRevalidate(t *testing.T) {
 	src := &source{val: 1}
 	v := New("test", time.Hour, src.load)
 	require.Equal(t, 1, get(t, v))
-	v.SetTTL(time.Nanosecond)
+	v.SetTTL(0)
 	src.set(2, nil)
 	gate := src.hold()
 	var wg sync.WaitGroup
@@ -120,7 +120,7 @@ func TestInvalidateNextReadLoads(t *testing.T) {
 	v.Invalidate()
 	require.Equal(t, 2, get(t, v))
 
-	v.SetTTL(time.Nanosecond)
+	v.SetTTL(0)
 	src.set(3, nil)
 	v.Invalidate()
 	require.Equal(t, 3, get(t, v), "stale and invalidated: waits, no stale answer")
@@ -172,7 +172,7 @@ func TestFailedRefreshKeepsValue(t *testing.T) {
 	src := &source{val: 1}
 	v := New("test", time.Hour, src.load)
 	require.Equal(t, 1, get(t, v))
-	v.SetTTL(time.Nanosecond)
+	v.SetTTL(0)
 	src.set(0, errors.New("down"))
 	require.Equal(t, 1, get(t, v))
 	require.Eventually(t, func() bool { return src.calls.Load() == 2 }, time.Second, time.Millisecond)

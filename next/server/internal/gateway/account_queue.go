@@ -149,8 +149,8 @@ func (c *call) unlessCooling(ctx context.Context, ref *core.AccountRef, adm core
 }
 
 // queueTarget chooses the account to queue for when every candidate in pool
-// is full or queued for: the least loaded of the highest priority. Load is in
-// use plus waiting over the account's cap.
+// is full or queued for: of the highest priority, the least loaded whose queue
+// has room, if any has. Load is in use plus waiting over the account's cap.
 func (c *call) queueTarget(ctx context.Context, pool []core.AccountRef) *core.AccountRef {
 	if len(pool) == 0 || c.gw.QueueFallbackMaxWaiting <= 0 || c.gw.QueueFallbackWaitSecond <= 0 || !c.queueable() {
 		return nil
@@ -162,6 +162,9 @@ func (c *call) queueTarget(ctx context.Context, pool []core.AccountRef) *core.Ac
 		ids[i] = tier[i].ID
 	}
 	best := tier[0]
+	if len(tier) == 1 {
+		return &best
+	}
 	inUse, err := c.g.d.Slots.InUseMany(ctx, "account", ids)
 	if err != nil {
 		return &best
@@ -176,11 +179,10 @@ func (c *call) queueTarget(ctx context.Context, pool []core.AccountRef) *core.Ac
 		// An uncapped account here is full because of its model list.
 		return float64(inUse[r.ID]+waiting[r.ID]) / float64(max(r.MaxConcurrency, 1))
 	}
-	lowest := load(&tier[0])
-	for i := 1; i < len(tier); i++ {
-		if l := load(&tier[i]); l < lowest {
-			best, lowest = tier[i], l
-		}
+	room := func(r core.AccountRef) bool { return waiting[r.ID] < c.gw.QueueFallbackMaxWaiting }
+	if slices.ContainsFunc(tier, room) {
+		tier = slices.DeleteFunc(tier, func(r core.AccountRef) bool { return !room(r) })
 	}
+	best = slices.MinFunc(tier, func(a, b core.AccountRef) int { return cmp.Compare(load(&a), load(&b)) })
 	return &best
 }
