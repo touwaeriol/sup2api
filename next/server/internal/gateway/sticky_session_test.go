@@ -83,19 +83,27 @@ func TestStickySessionStaysTogether(t *testing.T) {
 		}
 	})
 
-	t.Run("a new session is not bound to an account being queued for", func(t *testing.T) {
-		e := newEnv(t)
+	t.Run("a new request does not take an account being queued for", func(t *testing.T) {
+		e := newEnv(t, withClusterQueue)
 		e.enableSticky(onFailureFailover)
 		e.accounts.set(1, func(acc *core.Account) { acc.Priority = 99 })
 		e.accounts.set(2, func(acc *core.Account) { acc.Priority = 98 })
 		e.accounts.set(3, func(acc *core.Account) { acc.Priority = 97 })
-		e.setSlots(core.AccountWaitSlots+":1", 1, 0)
-		if r := e.messages(sess); r.status != 200 {
-			t.Fatalf("%d %s", r.status, r.body)
-		}
-		e.record()
-		if k := e.up.last().key; k != "acc-2" {
-			t.Fatalf("served by %s", k)
+		// Someone queues for account 1, which has room for it.
+		e.queueFor(1)
+		// Account 2 is full; the trace tells the two apart.
+		defer e.occupy(2)()
+		for _, req := range []map[string]any{sess, body(testModel, false)} {
+			if r := e.messages(req); r.status != 200 {
+				t.Fatalf("%d %s", r.status, r.body)
+			}
+			tr := e.record().Scheduling
+			if k := e.up.last().key; k != "acc-3" {
+				t.Fatalf("served by %s", k)
+			}
+			if tr == nil || skipOf(tr, 1, core.SchedQueued) == nil || skipOf(tr, 2, core.SchedConcurrencyFull) == nil {
+				t.Fatalf("trace %+v", tr)
+			}
 		}
 	})
 

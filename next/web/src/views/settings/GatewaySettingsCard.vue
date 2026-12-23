@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { SInput, SSettingRow, SSettingsGroup, SSpinner, SSwitch } from '@sub2api/ui'
+import { SField, SHint, SInput, SSectionTitle, SSettingRow, SSettingsGroup, SSpinner, SSwitch } from '@sub2api/ui'
 import { CLAUDE_MAX_TOKENS, GATEWAY_SETTINGS_RANGES, GATEWAY_TIMEOUT_RANGE, type GatewayNumberSetting, type GatewaySettings, type GatewayTimeoutSetting } from '@/api/types'
 import SettingsSaveBar from '@/components/SettingsSaveBar.vue'
 import { useSettingsForm } from '@/composables/useSettingsForm'
@@ -26,30 +26,36 @@ const DEFAULTS: Required<Omit<GatewaySettings, typeof MAX_TOKENS>> = {
   platform_call_timeout_ms: 2000,
   default_hook_timeout_ms: 300,
   platform_hotpath_timeout_ms: 300,
-  queue_sticky_max_waiting: 3,
+  queue_sticky_max_waiting: 8,
   queue_sticky_wait_seconds: 120,
-  queue_fallback_max_waiting: 100,
-  queue_fallback_wait_seconds: 30,
+  queue_fallback_max_waiting: 0,
+  queue_fallback_wait_seconds: 0,
   media_download_max_mb: 64,
   max_request_body_mb: 128,
   plugin_answer_idle_timeout_ms: 0,
   converter_call_timeout_ms: 0
 }
-/** `limit` marks a time limit: 0 is no limit, any other value lies within GATEWAY_TIMEOUT_RANGE. */
-type Field = { key: Key; unit?: string; limit?: boolean }
+/**
+ * `limit` marks a time limit: 0 is no limit, any other value lies within GATEWAY_TIMEOUT_RANGE.
+ * `queue` puts the field in that group of the queue section.
+ */
+type Queue = 'sticky' | 'fallback'
+type Field = { key: Key; unit?: string; limit?: boolean; queue?: Queue }
 const fields: Field[] = [
   { key: 'platform_call_timeout_ms', unit: 'ms' },
   { key: 'default_hook_timeout_ms', unit: 'ms' },
   { key: 'platform_hotpath_timeout_ms', unit: 'ms' },
-  { key: 'queue_sticky_max_waiting' },
-  { key: 'queue_sticky_wait_seconds', unit: 's' },
-  { key: 'queue_fallback_max_waiting' },
-  { key: 'queue_fallback_wait_seconds', unit: 's' },
+  { key: 'queue_sticky_max_waiting', queue: 'sticky' },
+  { key: 'queue_sticky_wait_seconds', unit: 's', queue: 'sticky' },
+  { key: 'queue_fallback_max_waiting', queue: 'fallback' },
+  { key: 'queue_fallback_wait_seconds', unit: 's', queue: 'fallback' },
   { key: 'max_request_body_mb', unit: 'MB' },
   { key: 'media_download_max_mb', unit: 'MB' },
   { key: 'plugin_answer_idle_timeout_ms', unit: 'ms', limit: true },
   { key: 'converter_call_timeout_ms', unit: 'ms', limit: true }
 ]
+const rowFields = fields.filter((f) => !f.queue)
+const queues = (['sticky', 'fallback'] as const).map((queue) => ({ queue, fields: fields.filter((f) => f.queue === queue) }))
 const isLimit = (k: Key): k is GatewayTimeoutSetting => fields.some(f => f.key === k && f.limit)
 /** The range a value lies in; a time limit may also be 0. */
 const rangeOf = (k: Key) => (isLimit(k) ? GATEWAY_TIMEOUT_RANGE : GATEWAY_SETTINGS_RANGES[k])
@@ -82,10 +88,22 @@ const { form, loading, saving, dirty, errors, isLoaded, load, save, reset } = us
   }
 })
 
-function description(f: Field): string {
+function range(f: Field): string {
   const [min, max] = rangeOf(f.key)
-  return `${t(`settings.gateway.hints.${f.key}`)} ${t(f.limit ? 'settings.gateway.limitRange' : 'settings.gateway.range', { min, max })}`
+  return t(f.limit ? 'settings.gateway.limitRange' : 'settings.gateway.range', { min, max })
 }
+
+const description = (f: Field) => `${t(`settings.gateway.hints.${f.key}`)} ${range(f)}`
+
+const inputProps = (f: Field) => ({
+  type: 'number' as const,
+  step: '1',
+  min: f.limit ? 0 : rangeOf(f.key)[0],
+  max: rangeOf(f.key)[1],
+  suffix: f.unit,
+  name: f.key,
+  disabled: !canManage.value
+})
 
 onMounted(load)
 </script>
@@ -95,18 +113,26 @@ onMounted(load)
     <template v-if="canManage" #actions><SettingsSaveBar :dirty="dirty" :saving="saving" :can-manage="canManage" @save="save" @reset="reset" /></template>
     <SSpinner v-if="loading && !isLoaded" block />
     <template v-else>
-      <SSettingRow v-for="f in fields" :key="f.key" :label="t(`settings.gateway.fields.${f.key}`)" :description="description(f)" :error="errors[f.key]">
-        <SInput
-          v-model="form[f.key]"
-          type="number"
-          step="1"
-          :min="f.limit ? 0 : rangeOf(f.key)[0]"
-          :max="rangeOf(f.key)[1]"
-          :suffix="f.unit"
-          :name="f.key"
-          class="w-full sm:w-48"
-          :disabled="!canManage"
-        />
+      <SSettingRow v-for="f in rowFields" :key="f.key" :label="t(`settings.gateway.fields.${f.key}`)" :description="description(f)" :error="errors[f.key]">
+        <SInput v-model="form[f.key]" v-bind="inputProps(f)" class="w-full sm:w-48" />
+      </SSettingRow>
+      <div class="py-3" data-testid="gateway-queue">
+        <SSectionTitle tag="h4" class="!mb-0.5" :title="t('settings.gateway.queue.title')" />
+        <SHint size="xs">{{ t('settings.gateway.queue.hint') }}</SHint>
+      </div>
+      <SSettingRow
+        v-for="q in queues"
+        :key="q.queue"
+        :label="t(`settings.gateway.queue.${q.queue}.title`)"
+        :description="t(`settings.gateway.queue.${q.queue}.hint`)"
+        stacked
+        :data-testid="`gateway-queue-${q.queue}`"
+      >
+        <div class="grid max-w-xl gap-3 sm:grid-cols-2">
+          <SField v-for="f in q.fields" :key="f.key" :label="t(`settings.gateway.fields.${f.key}`)" :hint="range(f)" :error="errors[f.key]" size="sm">
+            <SInput v-model="form[f.key]" v-bind="inputProps(f)" class="w-full" />
+          </SField>
+        </div>
       </SSettingRow>
       <SSettingRow
         :label="t('settings.gateway.fields.claude_max_tokens')"

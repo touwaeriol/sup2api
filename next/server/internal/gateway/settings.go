@@ -46,7 +46,13 @@ type GatewaySettings struct {
 	// A request finding its account full queues for it
 	// (docs/GATEWAY-CONCURRENCY-DESIGN.md §3). Sticky: its session's bound
 	// account. Fallback: the least loaded candidate when all are full. 0 for
-	// either number turns that queue off.
+	// either number turns that queue off. The fallback queue is off by
+	// default (user decision 2026-12-22): a request without a bound account
+	// gets 429 at once when every candidate is full; only a bound sticky
+	// request waits. Waiters are served first come first served across nodes;
+	// a sticky request that finds the queue full or waits out
+	// QueueStickyWaitSeconds gets 429, keeping its binding, whatever the
+	// rule's on_failure.
 	QueueStickyMaxWaiting   int `json:"queue_sticky_max_waiting"`
 	QueueStickyWaitSeconds  int `json:"queue_sticky_wait_seconds"`
 	QueueFallbackMaxWaiting int `json:"queue_fallback_max_waiting"`
@@ -85,7 +91,7 @@ type StickySettings struct {
 func defaultGatewaySettings() GatewaySettings {
 	return GatewaySettings{MaxAttempts: 3, PlatformCallTimeoutMs: 2000, DefaultHookTimeoutMs: 300,
 		PlatformHotpathTimeoutMs: 300, QueueStickyMaxWaiting: 8, QueueStickyWaitSeconds: 120,
-		QueueFallbackMaxWaiting: 100, QueueFallbackWaitSecond: 30, MediaDownloadMaxMB: 64,
+		QueueFallbackMaxWaiting: 0, QueueFallbackWaitSecond: 0, MediaDownloadMaxMB: 64,
 		MaxRequestBodyMB: 128}
 }
 
@@ -224,6 +230,12 @@ func (s GatewaySettings) queueStickyWait() time.Duration {
 
 func (s GatewaySettings) queueFallbackWait() time.Duration {
 	return time.Duration(s.QueueFallbackWaitSecond) * time.Second
+}
+
+// queueing says whether a request may queue for an account at all.
+func (s GatewaySettings) queueing() bool {
+	return (s.QueueStickyMaxWaiting > 0 && s.QueueStickyWaitSeconds > 0) ||
+		(s.QueueFallbackMaxWaiting > 0 && s.QueueFallbackWaitSecond > 0)
 }
 
 type settingsSnapshot struct {

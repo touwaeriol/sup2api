@@ -146,28 +146,62 @@ func (s *Slots) AcquireLease(ctx context.Context, kind string, id int64, limit i
 	if n != 1 {
 		return ctx, func() {}, false, nil
 	}
+	leaseCtx, release := s.hold(ctx, slotID{key, member})
+	return leaseCtx, release, true, nil
+}
+
+// hold keeps the slots just added refreshed until the returned release, which
+// removes them; the context ends with the release.
+func (s *Slots) hold(ctx context.Context, ids ...slotID) (context.Context, func()) {
 	leaseCtx, cancel := context.WithCancelCause(ctx)
-	ident := slotID{key, member}
 	s.mu.Lock()
-	s.held[ident] = struct{}{}
+	for _, id := range ids {
+		s.held[id] = struct{}{}
+	}
 	s.mu.Unlock()
 	var once sync.Once
 	return leaseCtx, func() {
 		once.Do(func() {
 			s.mu.Lock()
-			delete(s.held, ident)
+			for _, id := range ids {
+				delete(s.held, id)
+			}
 			s.mu.Unlock()
 			cancel(context.Canceled)
 			rctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			if err := s.rdb.ZRem(rctx, key, member).Err(); err != nil {
-				s.log.Warn("slot release failed, will retry", "key", key, "err", err)
-				s.mu.Lock()
-				s.unreleased[ident] = time.Now().Add(s.opts.TTL)
-				s.mu.Unlock()
+			cmds, _ := s.rdb.Pipelined(rctx, func(p redis.Pipeliner) error {
+				for _, id := range ids {
+					p.ZRem(rctx, id.key, id.member)
+				}
+				return nil
+			})
+			for i, id := range ids {
+				if err := cmds[i].Err(); err != nil {
+					s.log.Warn("slot release failed, will retry", "key", id.key, "err", err)
+					s.releaseLater(id)
+				}
 			}
 		})
-	}, true, nil
+	}
+}
+
+// holds reports whether id is held: released only by its release.
+func (s *Slots) holds(id slotID) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.held[id]
+	return ok
+}
+
+// releaseLater has the refresh loop remove ids, whose removal failed or whose
+// taking is unknown, until they expire by themselves.
+func (s *Slots) releaseLater(ids ...slotID) {
+	s.mu.Lock()
+	for _, id := range ids {
+		s.unreleased[id] = time.Now().Add(s.opts.TTL)
+	}
+	s.mu.Unlock()
 }
 
 // InUse counts unexpired slots of (kind, id).

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 
@@ -94,11 +95,11 @@ func (c *call) dispatch(ctx context.Context) {
 		ref, release, busy := c.pick(ctx, available, excluded)
 		if ref == nil {
 			c.endFailurePolicy("no_eligible_account")
-			if last == nil {
-				if ctx.Err() != nil {
-					// The client left while queueing for an account.
-					last = canceledErr()
-				} else if busy {
+			if ctx.Err() != nil {
+				// The client left, say while queueing for an account.
+				last = canceledErr()
+			} else if last == nil {
+				if busy {
 					last = fromCore(core.ErrRateLimited.WithMessage("all accounts are busy or rate limited, please retry later"), errTypeNoAccount)
 				} else if e := c.unsupportedConversion(); e != nil {
 					// Every candidate was of a type the request does not
@@ -179,10 +180,11 @@ func (c *call) dispatch(ctx context.Context) {
 		}
 	}
 	if last == nil || (last.RecordType != errTypeUpstream && last.RecordType != errTypeInvalidRequest && last.RecordType != errTypeModelAvailability &&
-		last.Status != http.StatusTooManyRequests && last.Code != codeConverterFailed) {
+		last.RecordType != errTypeClientCanceled && last.Status != http.StatusTooManyRequests && last.Code != codeConverterFailed) {
 		// Only upstream answers (and requests no upstream protocol can
-		// express, or a plugin's converter failed on) are worth relaying;
-		// plugin or account problems surface as "no available account".
+		// express, or a plugin's converter failed on) are worth relaying, and
+		// a client that left is recorded as such; plugin or account problems
+		// surface as "no available account".
 		last = fromCore(core.ErrNoAvailableAccount, errTypeNoAccount)
 	}
 	if lastAccount != 0 && c.rec.AccountID == nil {
@@ -247,8 +249,13 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 	if ref, release, _ := c.tryStickyBinding(ctx, cands, excluded, exhausted); ref != nil {
 		return ref, release, false
 	}
+	// The client left while queueing for its bound account.
+	if ctx.Err() != nil {
+		return nil, nil, false
+	}
 	// CONTRACTS §18.1: a stick rule does not leave a bound account that has no
-	// room, it answers 429.
+	// room, it answers 429; nor does a request that queued for its bound
+	// account and could not get in, whatever the rule.
 	if c.sticky != nil && c.sticky.refused {
 		return nil, nil, true
 	}
@@ -264,7 +271,8 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 	// wants a tier it zeroed entirely split evenly gives each account 1.
 	over := c.rankOverrides(ctx, cands)
 	c.readBalance(ctx, cands)
-	var pool, limited []core.AccountRef
+	queued := c.queuedAccounts(ctx)
+	var pool, limited, waitedFor []core.AccountRef
 	for i := range cands {
 		if excluded[cands[i].ID] {
 			continue
@@ -286,33 +294,44 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 			limited = append(limited, ref)
 			continue
 		}
-		pool = append(pool, ref)
-	}
-	c.orderPool(pool)
-	queued := c.queuedAccounts(ctx, pool)
-	for i := range pool {
-		ref := pool[i]
-		if queued[ref.ID] {
-			c.skipAccount(ref.ID, core.SchedQueued, "")
+		if queued[ref.ID] > 0 {
+			waitedFor = append(waitedFor, ref)
 			continue
 		}
+		pool = append(pool, ref)
+	}
+	// Accounts others queue for come last, in their own order: admission
+	// lets the request in only where those queueing cannot use the room,
+	// say held back by their model's cap.
+	c.orderPool(pool)
+	c.orderPool(waitedFor)
+	if c.balance != nil {
+		c.balance.recorded = true // failover orders again without recording
+	}
+	pool = append(pool, waitedFor...)
+	for i := range pool {
+		ref := pool[i]
 		if !c.usable(ctx, &ref) {
 			c.skipAccount(ref.ID, core.SchedConversionRefused, "")
 			continue
 		}
-		if release, ok := c.acquireAccount(ctx, &ref); ok {
+		release, v := c.acquireAccount(ctx, &ref)
+		if v == core.AdmissionGranted {
 			return c.finishPick(ctx, &ref, release, cands, excluded)
 		}
-		c.skipAccount(ref.ID, core.SchedConcurrencyFull, "")
+		c.skipAccount(ref.ID, skipReason(v), "")
 	}
-	// Busy only when an account that could serve the request is full or
-	// rate limited, not when every one was refused for its conversion.
+	// Busy only when an account that could serve the request is full, queued
+	// for or rate limited, not when every one was refused for its conversion.
 	usable := func(r core.AccountRef) bool { return c.usable(ctx, &r) }
-	if pool = slices.DeleteFunc(pool, func(r core.AccountRef) bool { return !usable(r) }); len(pool) == 0 {
+	pool = slices.DeleteFunc(pool, func(r core.AccountRef) bool { return !usable(r) })
+	if len(pool) == 0 {
 		return nil, nil, slices.ContainsFunc(limited, usable)
 	}
 	if ref := c.queueTarget(ctx, pool); ref != nil {
-		if release, ok := c.waitForAccount(ctx, ref, c.gw.QueueFallbackMaxWaiting, c.gw.queueFallbackWait()); ok {
+		claim := c.accountClaim(ref)
+		claim.MaxWaiting = c.gw.QueueFallbackMaxWaiting
+		if release, _, w := c.waitForAccount(ctx, ref, claim, c.gw.queueFallbackWait()); w == waitGranted {
 			return c.finishPick(ctx, ref, release, cands, excluded)
 		}
 	}
@@ -335,9 +354,6 @@ func (c *call) orderPool(pool []core.AccountRef) {
 		weightedOrder(pool[i:j], c.tierWeights(pool[i:j]), c.g.randFloat)
 		i = j
 	}
-	if c.balance != nil {
-		c.balance.recorded = true // failover orders again without recording
-	}
 }
 
 // finishPick settles an account picked outside the binding: a session without
@@ -354,30 +370,21 @@ func (c *call) finishPick(ctx context.Context, ref *core.AccountRef, release fun
 	return ref, release, false
 }
 
-// queuedAccounts are the accounts a new session must not be bound to because
-// requests are queueing for them: it would only add to their queue while other
-// accounts are free. Every account being queued for still takes it in
-// queueTarget.
-func (c *call) queuedAccounts(ctx context.Context, pool []core.AccountRef) map[int64]bool {
-	if s := c.sticky; s == nil || s.bound != 0 || !c.queueable() {
+// queuedAccounts are the accounts requests queue for, which a request without
+// a binding tries last rather than add to their queue while other accounts
+// have room. With both queues off nobody queues; a bound request, a retry on
+// its account and a token count do not read them; a failed read leaves none
+// out: admission has the last word.
+func (c *call) queuedAccounts(ctx context.Context) map[int64]int {
+	if c.tokenCounting() || c.failureState.sameID != 0 || (c.sticky != nil && c.sticky.bound != 0) || !c.gw.queueing() {
 		return nil
 	}
-	ids := make([]int64, len(pool))
-	for i := range pool {
-		ids[i] = pool[i].ID
-	}
-	waiting, err := c.g.d.Slots.InUseMany(ctx, core.AccountWaitSlots, ids)
+	waiting, err := c.g.d.Queue.Waiting(ctx)
 	if err != nil {
 		slog.WarnContext(ctx, "gateway: read account queues", "err", err)
 		return nil
 	}
-	queued := map[int64]bool{}
-	for id, n := range waiting {
-		if n > 0 {
-			queued[id] = true
-		}
-	}
-	return queued
+	return waiting
 }
 
 // tryStickyBinding honours this request's sticky binding once. ok reports
@@ -401,22 +408,34 @@ func (c *call) tryStickyBinding(ctx context.Context, cands []core.AccountRef, ex
 		// An unusable type (request not convertible, or refused by the
 		// account's loss policy) keeps the binding; an exhausted rate window
 		// counts as "no free slot".
-		if c.usable(ctx, bound) {
-			if !exhausted[bound.ID] {
-				release, ok := c.acquireAccount(ctx, bound)
-				if !ok {
-					release, ok = c.waitForAccount(ctx, bound, c.gw.QueueStickyMaxWaiting, c.gw.queueStickyWait())
-				}
-				if ok {
-					s.hit = true
-					return bound, release, true
-				}
-				c.skipAccount(bound.ID, core.SchedConcurrencyFull, "")
-			} else {
-				c.skipAccount(bound.ID, core.SchedRateLimited, "")
-			}
-			s.refused = s.rule.OnFailure == onFailureStick
+		if !c.usable(ctx, bound) {
+			return nil, nil, true
 		}
+		if exhausted[bound.ID] {
+			c.skipAccount(bound.ID, core.SchedRateLimited, "")
+			s.refused = s.rule.OnFailure == onFailureStick
+			return nil, nil, true
+		}
+		claim := c.accountClaim(bound)
+		claim.MaxWaiting = c.gw.QueueStickyMaxWaiting
+		// A WebSocket turn cannot wait, nor go to another account mid-session.
+		claim.IgnoreQueue = claim.IgnoreQueue || c.ep.WebSocket()
+		release, v, w := c.waitForAccount(ctx, bound, claim, c.gw.queueStickyWait())
+		if w == waitGranted {
+			s.hit = true
+			return bound, release, true
+		}
+		if w == waitUnavailable {
+			c.skipAccount(bound.ID, core.SchedNotSchedulable, "")
+			excluded[bound.ID] = true
+			return nil, nil, true
+		}
+		c.skipAccount(bound.ID, skipReason(v), "")
+		// A request that queued for its account and could not get in (the
+		// queue was full, the wait ran out, the node began draining)
+		// answers 429 whatever the rule: the session stays where its
+		// prompt cache is (2026-12-22).
+		s.refused = w.gaveUp() || s.rule.OnFailure == onFailureStick
 		return nil, nil, true
 	}
 	if cooling, err := c.g.d.Accounts.IsCoolingDown(ctx, s.bound); err == nil && !cooling {
@@ -486,50 +505,61 @@ func (c *call) tokenCounting() bool {
 	return strings.HasSuffix(c.ep.Protocol, ".count_tokens")
 }
 
-// slotSpec is one concurrency slot a request takes on an account.
-type slotSpec struct {
-	kind  string
-	limit int // 0 = uncapped
-}
-
 // accountSlots are the slots a request for the call's model takes on ref:
 // the account's, that of the model list holding the model (CONTRACTS §68),
 // and the model's own, uncapped, which only counts it for the per-model
 // breakdown of GET /accounts/:id/rate-models.
-func (c *call) accountSlots(ref *core.AccountRef) []slotSpec {
-	out := []slotSpec{{kind: "account", limit: ref.MaxConcurrency}}
+func (c *call) accountSlots(ref *core.AccountRef) []core.SlotSpec {
+	out := []core.SlotSpec{{Kind: "account", Limit: ref.MaxConcurrency}}
 	if l := ref.ModelLimitFor(c.model); l != nil {
-		out = append(out, slotSpec{kind: core.ModelLimitSlots(l.Key()), limit: l.MaxConcurrency})
+		out = append(out, core.SlotSpec{Kind: core.ModelLimitSlots(l.Key()), Limit: l.MaxConcurrency})
 	}
 	if c.model != "" {
-		out = append(out, slotSpec{kind: core.ModelSlots(c.model)})
+		out = append(out, core.SlotSpec{Kind: core.ModelSlots(c.model)})
 	}
 	return out
 }
 
-// acquireAccount takes every slot of accountSlots, in order; one being full
-// makes the account busy and gives back those already taken. The release
-// gives them back in reverse order.
-func (c *call) acquireAccount(ctx context.Context, ref *core.AccountRef) (func(), bool) {
+// accountClaim is a new claim to ref's slots. A retry on the account the
+// request was just on had its turn: it does not queue behind others.
+func (c *call) accountClaim(ref *core.AccountRef) core.AccountClaim {
+	return core.AccountClaim{ID: c.rid + ":" + uuid.NewString(), AccountID: ref.ID, Slots: c.accountSlots(ref),
+		IgnoreQueue: c.failureState.sameID == ref.ID}
+}
+
+// acquireAccount takes ref's slots unless one is full or the room belongs to
+// requests queueing for it.
+func (c *call) acquireAccount(ctx context.Context, ref *core.AccountRef) (func(), core.AdmissionVerdict) {
+	release, adm, _ := c.admit(ctx, c.accountClaim(ref))
+	return release, adm.Verdict
+}
+
+// admit asks for claim's slots and keeps the context of their lease. A claim
+// whose answer failed is given up: the slots it may have taken go back.
+func (c *call) admit(ctx context.Context, claim core.AccountClaim) (func(), core.Admission, error) {
 	if c.tokenCounting() {
 		c.slotCtx = ctx
-		return func() {}, true
+		return func() {}, core.Admission{Verdict: core.AdmissionGranted}, nil
 	}
-	release := func() {}
-	for _, spec := range c.accountSlots(ref) {
-		leaseCtx, releaseSlot, ok, err := core.AcquireSlot(ctx, c.g.d.Slots, spec.kind, ref.ID, spec.limit, c.rid)
-		if err != nil {
-			slog.WarnContext(ctx, "gateway: acquire account slot", "account", ref.ID, "slot", spec.kind, "err", err)
-		}
-		if err != nil || !ok {
-			release()
-			return nil, false
-		}
-		releaseOuter := release
-		ctx, release = leaseCtx, func() { releaseSlot(); releaseOuter() }
+	adm, err := c.g.d.Queue.Acquire(ctx, claim)
+	if err != nil {
+		slog.WarnContext(ctx, "gateway: acquire account slots", "account", claim.AccountID, "err", err)
+		c.g.d.Queue.Leave(claim)
+		return nil, adm, err
 	}
-	c.slotCtx = ctx
-	return release, true
+	if adm.Verdict != core.AdmissionGranted {
+		return nil, adm, nil
+	}
+	c.slotCtx = adm.Lease
+	return adm.Release, adm, nil
+}
+
+// skipReason is the scheduling trace's reason for an account not admitted.
+func skipReason(v core.AdmissionVerdict) string {
+	if v == core.AdmissionQueued {
+		return core.SchedQueued
+	}
+	return core.SchedConcurrencyFull
 }
 
 // admitRate asks the limiter to admit one request of the call's model and

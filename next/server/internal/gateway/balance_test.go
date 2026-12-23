@@ -502,3 +502,28 @@ func TestBalanceTrafficByModelSlots(t *testing.T) {
 		t.Fatalf("core decision %+v", d)
 	}
 }
+
+// Accounts others queue for are ordered, and recorded, like the others: with
+// every account queued for, the core's decision lists as many changes as with
+// none.
+func TestBalanceRecordedWhenEveryAccountIsQueuedFor(t *testing.T) {
+	changes := func(queued bool) int {
+		cfg := SchedulingSettings{Metric: balanceMetricRPM}
+		e, _ := balanceEnv(t, cfg, map[int64]core.RateUsage{1: {RPM: 60}})
+		e.setSettings(queueSettings(nil), StickySettings{})
+		e.setScheduling(cfg)
+		if queued {
+			for _, id := range []string{"1", "2", "3"} {
+				e.setWaiting(id, 1)
+			}
+		}
+		_, recs := serve(t, e, 1)
+		if d := coreDecision(recs[0]); d != nil {
+			return len(d.Changed)
+		}
+		return 0
+	}
+	if none, all := changes(false), changes(true); none == 0 || all != none {
+		t.Fatalf("changes recorded: %d with none queued for, %d with all", none, all)
+	}
+}
