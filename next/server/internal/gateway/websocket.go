@@ -729,6 +729,7 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 			admitted, err := cl.admitRate(ref)
 			if err != nil || !admitted {
 				release()
+				cl.unclaimBinding(ctx, ref.ID)
 				excluded[ref.ID] = true
 				cl.skipAccount(ref.ID, core.SchedRateLimited, "")
 				last = fromCore(core.ErrRateLimited.WithMessage("all accounts are busy or rate limited, please retry later"), errTypeNoAccount)

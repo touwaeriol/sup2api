@@ -115,6 +115,9 @@ func (c *call) dispatch(ctx context.Context) {
 		defer release()
 		if c.g.d.Limiter != nil {
 			admitted, err := c.admitRate(ref)
+			if err != nil || !admitted {
+				c.unclaimBinding(ctx, ref.ID)
+			}
 			if err != nil {
 				release()
 				c.fail(fromCore(core.ErrUnavailable.WithMessage("account limits unavailable").WithCause(err), errTypeInternal))
