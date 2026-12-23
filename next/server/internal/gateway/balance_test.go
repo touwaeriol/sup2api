@@ -527,3 +527,28 @@ func TestBalanceRecordedWhenEveryAccountIsQueuedFor(t *testing.T) {
 		t.Fatalf("changes recorded: %d with none queued for, %d with all", none, all)
 	}
 }
+
+// When every account seemed at its limits, the ordering of those that are not
+// after all is the one recorded.
+func TestBalanceRecordsTheOrderingThatCounts(t *testing.T) {
+	e, lim := balanceEnv(t, SchedulingSettings{Metric: balanceMetricRPM}, map[int64]core.RateUsage{1: {RPM: 60}})
+	e.gw.d.Limiter = staleLimiter{lim}
+	for id := int64(1); id <= 3; id++ {
+		e.accounts.set(id, func(acc *core.Account) { acc.RPMLimit = 100 })
+	}
+	_, recs := serve(t, e, 1)
+	if d := coreDecision(recs[0]); d == nil || len(d.Changed) == 0 {
+		t.Fatalf("sched decisions %+v", recs[0].SchedDecisions)
+	}
+}
+
+// staleLimiter finds every account at its limits at first sight.
+type staleLimiter struct{ *fakeLimiter }
+
+func (l staleLimiter) Exhausted(_ context.Context, refs []core.AccountRef, _, _ string) (map[int64]bool, error) {
+	out := map[int64]bool{}
+	for _, r := range refs {
+		out[r.ID] = true
+	}
+	return out, nil
+}

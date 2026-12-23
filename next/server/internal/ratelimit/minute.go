@@ -15,6 +15,7 @@ package ratelimit
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strconv"
 	"time"
@@ -103,9 +104,7 @@ func NewMinute(rdb redis.UniversalClient, scope string) *Minute {
 // settlements still run in Redis, one by one.
 func (m *Minute) Shared() *Minute {
 	s := *m
-	s.shared = snapshot.NewShared(snapshot.LiveAge, func(ctx context.Context, sets []Limits) ([]counts, error) {
-		return s.load(ctx, sets, "")
-	})
+	s.shared = snapshot.NewShared(snapshot.LiveAge, m.load)
 	return &s
 }
 
@@ -317,20 +316,17 @@ end
 return 1`)
 
 // readWindows returns, per set, the requests, tokens and sessions of its
-// windows and 1 when it remembers session in its session window. KEYS: as
-// admit. ARGV: clock, rate window ms, session ("" = none), then per set its
-// session window ms.
+// windows. KEYS: per set its requests, tokens and session counts keys. ARGV:
+// clock, rate window ms, then per set its session window ms.
 var readWindows = redis.NewScript(segments + `
 local cur=span(tonumber(ARGV[2]))
-local session=ARGV[3]
 local out={}
-for i=0,#KEYS/4-1 do
-  local k=4*i
-  local scur=span(tonumber(ARGV[4+i]))
+for i=0,#KEYS/3-1 do
+  local k=3*i
+  local scur=span(tonumber(ARGV[3+i]))
   out[#out+1]=window(KEYS[k+1],cur)
   out[#out+1]=window(KEYS[k+2],cur)
   out[#out+1]=window(KEYS[k+3],scur)
-  out[#out+1]=(session~='' and held(KEYS[k+4],session,scur)) and 1 or 0
 end
 return out`)
 
@@ -523,59 +519,99 @@ func (m *Minute) UsageOf(ctx context.Context, sets []Limits) ([]core.RateUsage, 
 	return out, nil
 }
 
-// Reached returns the ids of which a set reached one of its caps for the
-// session (Key "" = none): a set at its SPM refuses a session it does not
-// hold. Sets without caps are never read.
+// Reached returns the ids of which a set reached one of its caps for a
+// request with session (Key "" = none). A set at its SPM counts as reached
+// even when it holds the session: that is the session's own question, which
+// ReachedNow asks. Sets without caps are never read.
 func (m *Minute) Reached(ctx context.Context, limits []Limits, session Session) (map[int64]bool, error) {
-	return m.reached(ctx, limits, session, m.read)
+	out, atSPM, err := m.reached(ctx, limits, session, m.read)
+	for _, l := range atSPM {
+		out[l.ID] = true
+	}
+	return out, err
 }
 
 // ReachedNow is Reached by counters read after the call, which on a Shared
-// copy the callers of the moment still read together.
+// copy the callers of the moment still read together, and a set at its SPM
+// passes a session it holds.
 func (m *Minute) ReachedNow(ctx context.Context, limits []Limits, session Session) (map[int64]bool, error) {
-	return m.reached(ctx, limits, session, m.readNow)
+	out, atSPM, err := m.reached(ctx, limits, session, m.readNow)
+	if err != nil {
+		return out, err
+	}
+	held := make([]bool, len(atSPM))
+	if !session.Once && len(atSPM) > 0 {
+		if held, err = m.holding(ctx, atSPM, session.Key); err != nil {
+			return map[int64]bool{}, err
+		}
+	}
+	for i, l := range atSPM {
+		if !held[i] {
+			out[l.ID] = true
+		}
+	}
+	return out, nil
 }
 
-func (m *Minute) reached(ctx context.Context, limits []Limits, session Session, read func(context.Context, []Limits) ([]counts, error)) (map[int64]bool, error) {
+// reached returns the ids at their RPM or TPM by what read finds, and the
+// other sets that are at the SPM session is checked against.
+func (m *Minute) reached(ctx context.Context, limits []Limits, session Session, read func(context.Context, []Limits) ([]counts, error)) (map[int64]bool, []Limits, error) {
 	out := map[int64]bool{}
-	var capped []Limits
+	var capped, atSPM []Limits
 	for _, l := range limits {
 		if l.RPM > 0 || l.TPM > 0 || (session.Key != "" && l.SPM > 0) {
 			capped = append(capped, l)
 		}
 	}
 	if m.rdb == nil || len(capped) == 0 {
-		return out, nil
+		return out, nil, nil
 	}
-	wins, err := read(ctx, capped)
+	used, err := read(ctx, capped)
 	if err != nil {
-		return out, err
+		return out, nil, err
 	}
-	var full []Limits // at their SPM, which a session they hold still passes
 	for i, l := range capped {
-		w := wins[i]
+		w := used[i]
 		switch {
 		case (l.RPM > 0 && w.requests >= int64(l.RPM)) || (l.TPM > 0 && w.tokens >= l.TPM):
 			out[l.ID] = true
-		case session.Key == "" || l.SPM <= 0 || w.sessions < int64(l.SPM):
-		case session.Once:
-			out[l.ID] = true
-		default:
-			full = append(full, l)
+		case session.Key != "" && l.SPM > 0 && w.sessions >= int64(l.SPM):
+			atSPM = append(atSPM, l)
 		}
 	}
-	if len(full) == 0 {
-		return out, nil
-	}
-	// Which sets hold the session is this request's own question, so it is
-	// never shared; only the full sets need the answer.
-	if wins, err = m.load(ctx, full, session.Key); err != nil {
-		return map[int64]bool{}, err
-	}
-	for i, l := range full {
-		if w := wins[i]; !w.holds && w.sessions >= int64(l.SPM) {
-			out[l.ID] = true
+	return out, atSPM, nil
+}
+
+// holding reports which of sets remember session inside their session window,
+// by the rule of held in the scripts.
+func (m *Minute) holding(ctx context.Context, sets []Limits, session string) ([]bool, error) {
+	var clock *redis.TimeCmd
+	seen := make([]*redis.FloatCmd, len(sets))
+	_, err := m.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+		clock = p.Time(ctx)
+		for i, l := range sets {
+			_, members := SessionKeys(m.scope, l.ID, l.Sub, l.sessionWindow())
+			seen[i] = p.ZScore(ctx, members, session)
 		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return nil, err
+	}
+	now := clock.Val().UnixMilli()
+	if m.Now != nil {
+		now = m.clock()
+	}
+	out := make([]bool, len(sets))
+	for i, l := range sets {
+		segment, err := seen[i].Result()
+		if errors.Is(err, redis.Nil) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out[i] = int64(segment) >= now/(l.sessionMs()/Segments)-Segments
 	}
 	return out, nil
 }
@@ -584,13 +620,12 @@ func (m *Minute) reached(ctx context.Context, limits []Limits, session Session, 
 type counts struct {
 	requests, tokens int64
 	sessions         int64 // sessions of the session window
-	holds            bool  // the session read along is one of them
 }
 
 // read returns the counters of each set, shared when m is a Shared copy.
 func (m *Minute) read(ctx context.Context, sets []Limits) ([]counts, error) {
 	if m.shared == nil {
-		return m.load(ctx, sets, "")
+		return m.load(ctx, sets)
 	}
 	return m.shared.Get(ctx, countersOf(sets))
 }
@@ -598,24 +633,23 @@ func (m *Minute) read(ctx context.Context, sets []Limits) ([]counts, error) {
 // readNow is read of counters read after the call.
 func (m *Minute) readNow(ctx context.Context, sets []Limits) ([]counts, error) {
 	if m.shared == nil {
-		return m.load(ctx, sets, "")
+		return m.load(ctx, sets)
 	}
 	return m.shared.Fresh(ctx, countersOf(sets))
 }
 
-// load reads, for each set, its counters and whether it remembers session
-// ("" = none) in its session window. Each batch takes its own time: a set is
-// read whole in one batch and never compared with another, so a segment that
-// ends between two batches makes no set's counts wrong.
-func (m *Minute) load(ctx context.Context, sets []Limits, session string) ([]counts, error) {
+// load reads the counters of each set. Each batch takes its own time: a set
+// is read whole in one batch and never compared with another, so a segment
+// that ends between two batches makes no set's counts wrong.
+func (m *Minute) load(ctx context.Context, sets []Limits) ([]counts, error) {
 	out := make([]counts, 0, len(sets))
 	for start := 0; start < len(sets); start += readBatch {
 		batch := sets[start:min(start+readBatch, len(sets))]
-		keys := make([]string, 0, 4*len(batch))
-		args := make([]any, 0, 3+len(batch))
-		args = append(args, m.clock(), rateWindow.Milliseconds(), session)
+		keys := make([]string, 0, 3*len(batch))
+		args := make([]any, 0, 2+len(batch))
+		args = append(args, m.clock(), rateWindow.Milliseconds())
 		for _, l := range batch {
-			keys = append(keys, m.keys(l)...)
+			keys = append(keys, m.keys(l)[:3]...)
 			args = append(args, l.sessionMs())
 		}
 		res, err := readWindows.Run(ctx, m.rdb, keys, args...).Int64Slice()
@@ -623,7 +657,7 @@ func (m *Minute) load(ctx context.Context, sets []Limits, session string) ([]cou
 			return nil, err
 		}
 		for i := range batch {
-			out = append(out, counts{requests: res[4*i], tokens: res[4*i+1], sessions: res[4*i+2], holds: res[4*i+3] == 1})
+			out = append(out, counts{requests: res[3*i], tokens: res[3*i+1], sessions: res[3*i+2]})
 		}
 	}
 	return out, nil

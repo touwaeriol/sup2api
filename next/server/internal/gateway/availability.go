@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"regexp"
@@ -248,13 +249,10 @@ func (c *call) readQuota(ctx context.Context, ids []int64, budget time.Duration)
 	return r
 }
 
-// filterAvailability is the model availability precheck: it removes the
-// candidates the plugin of their account type says cannot serve the model
-// now (MODEL-AVAILABILITY-PRECHECK-DESIGN §5.1). Only a definite UNAVAILABLE
-// removes an account; a check that cannot be made lets it through, so the
-// precheck answers 429 when every candidate is unavailable and never 503.
-// A client that went away ends it as canceled.
-func (c *call) filterAvailability(ctx context.Context, refs []core.AccountRef) ([]core.AccountRef, *gwError) {
+// judgeAvailability asks the plugins about those of refs whose account type
+// has the check, and records nothing of it on the request; nil when none has.
+// Verdicts are missing once the client went away.
+func (c *call) judgeAvailability(ctx context.Context, refs []core.AccountRef) map[int64]availabilityVerdict {
 	groups := map[string][]core.AccountRef{}
 	var order []string
 	var ids []int64
@@ -270,22 +268,34 @@ func (c *call) filterAvailability(ctx context.Context, refs []core.AccountRef) (
 		ids = append(ids, ref.ID)
 	}
 	if len(ids) == 0 {
-		return refs, nil
+		return nil
 	}
 	read := c.readQuota(ctx, ids, c.g.availabilitySnapshotBudget())
-	if ctx.Err() != nil {
-		return nil, canceledErr()
-	}
 	pctx, cancel := context.WithTimeout(ctx, c.g.availabilityPluginBudget())
 	defer cancel()
 	verdicts := make(map[int64]availabilityVerdict, len(ids))
 	for _, key := range order {
-		for id, v := range c.checkAvailability(ctx, pctx, groups[key], &read) {
-			verdicts[id] = v
-		}
 		if ctx.Err() != nil {
-			return nil, canceledErr()
+			return verdicts
 		}
+		maps.Copy(verdicts, c.checkAvailability(ctx, pctx, groups[key], &read))
+	}
+	return verdicts
+}
+
+// filterAvailability is the model availability precheck: it removes the
+// candidates the plugin of their account type says cannot serve the model
+// now (MODEL-AVAILABILITY-PRECHECK-DESIGN §5.1). Only a definite UNAVAILABLE
+// removes an account; a check that cannot be made lets it through, so the
+// precheck answers 429 when every candidate is unavailable and never 503.
+// A client that went away ends it as canceled.
+func (c *call) filterAvailability(ctx context.Context, refs []core.AccountRef) ([]core.AccountRef, *gwError) {
+	verdicts := c.judgeAvailability(ctx, refs)
+	if verdicts == nil {
+		return refs, nil
+	}
+	if ctx.Err() != nil {
+		return nil, canceledErr()
 	}
 	out := make([]core.AccountRef, 0, len(refs))
 	var entries []availabilityEntry
@@ -310,8 +320,8 @@ func (c *call) filterAvailability(ctx context.Context, refs []core.AccountRef) (
 	if !retryKnown {
 		retryAt = 0
 	}
-	c.availabilityChecked, c.availabilityAdmitted = len(ids), len(ids)-blocked
-	tr := buildAvailabilityTrace(entries, len(ids), len(ids)-blocked, retryAt)
+	c.availabilityChecked, c.availabilityAdmitted = len(verdicts), len(verdicts)-blocked
+	tr := buildAvailabilityTrace(entries, len(verdicts), len(verdicts)-blocked, retryAt)
 	c.setAvailabilityTrace(tr)
 	c.logAvailability(ctx, entries, tr, len(out) == 0)
 	if len(out) > 0 {
