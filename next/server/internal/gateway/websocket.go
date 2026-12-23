@@ -729,13 +729,11 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 			admitted, err := cl.admitRate(ref)
 			if err != nil || !admitted {
 				release()
-				cl.unclaimBinding(ctx, ref.ID)
-				excluded[ref.ID] = true
-				cl.skipAccount(ref.ID, core.SchedRateLimited, "")
-				last = fromCore(core.ErrRateLimited.WithMessage("all accounts are busy or rate limited, please retry later"), errTypeNoAccount)
+				last = cl.notAdmitted(ctx, ref, err, excluded)
 				continue
 			}
 		}
+		cl.accountPicked(ref.ID)
 		cl.rec.Attempts++
 		stickyAttempt := cl.sticky != nil && cl.sticky.hit && cl.sticky.bound == ref.ID
 		cl.startObservationAttempt(ref)

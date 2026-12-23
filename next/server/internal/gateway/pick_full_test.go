@@ -66,7 +66,7 @@ func (h *holders) add(id int64, n int) {
 
 // pickQueue counts the tries of a gateway and what they were granted.
 type pickQueue struct {
-	core.AccountQueue
+	core.PickQueue
 	tries   atomic.Int64
 	holders *holders
 	// together, when set, holds the first try of each request until all came.
@@ -96,7 +96,7 @@ func (q *pickQueue) Acquire(ctx context.Context, claim core.AccountClaim) (core.
 	if q.together != nil {
 		q.together.wait()
 	}
-	adm, err := q.AccountQueue.Acquire(ctx, claim)
+	adm, err := q.PickQueue.Acquire(ctx, claim)
 	if adm.Verdict != core.AdmissionGranted {
 		return adm, err
 	}
@@ -143,7 +143,7 @@ type pickEnv struct {
 func newPickEnv(t *testing.T, rdb *redis.Client, node pickNode, n int64, limit int) *pickEnv {
 	shared, queue := clusterQueue(rdb, node)
 	p := &pickEnv{slots: &pickSlots{SharedSlots: shared}, holders: &holders{}}
-	p.queue = &pickQueue{AccountQueue: queue, holders: p.holders}
+	p.queue = &pickQueue{PickQueue: queue, holders: p.holders}
 	p.env = newEnv(t, func(e *env) {
 		e.cslots, e.cqueue = p.slots, p.queue
 		for id := int64(4); id <= n; id++ {

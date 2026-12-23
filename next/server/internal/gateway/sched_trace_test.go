@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Sub2API-Devs/sup2api/next/server/internal/account"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
 )
 
@@ -173,6 +174,62 @@ func TestSchedulingTracePassingReasons(t *testing.T) {
 	}
 }
 
+// An account outdated state called full or limited, which then served, is not
+// recorded as passed over; the others are.
+func TestSchedulingTraceLeavesOutTheAccountPicked(t *testing.T) {
+	t.Run("rate limited", func(t *testing.T) {
+		for name, build := range map[string]func(*testing.T, string) *sessionEnv{"http": httpSession, "websocket": wsSessionEnv} {
+			t.Run(name, func(t *testing.T) {
+				e := build(t, onFailureFailover)
+				lim := account.NewLimiter(e.rdb).Shared()
+				e.gw.d.Limiter = lim
+				ref := core.AccountRef{ID: e.ids[0], TPMLimit: 1_000_000}
+				e.accounts.groups[testGroup] = []int64{ref.ID}
+				e.accounts.set(ref.ID, func(a *core.Account) { a.TPMLimit = ref.TPMLimit })
+				hold, ok, err := lim.Reserve(t.Context(), ref, "", "", ref.TPMLimit)
+				if err != nil || !ok {
+					t.Fatal(ok, err)
+				}
+				if full, err := lim.Exhausted(t.Context(), []core.AccountRef{ref}, "", ""); err != nil || !full[ref.ID] {
+					t.Fatal(full, err)
+				}
+				lim.Settle(t.Context(), hold, 1)
+				if tr := e.assertServed(t, ref.ID).Scheduling; tr != nil {
+					t.Fatalf("trace %+v", tr)
+				}
+			})
+		}
+	})
+	full := func(t *testing.T) *pickEnv {
+		rdb := scaleRedis(t)
+		p := newPickEnv(t, rdb, "a", 3, 1)
+		p.slots.stale = map[int64]int{1: 1, 2: 1, 3: 1}
+		fill(t, rdb, "account", 1, 3)
+		p.gw.randFloat = func() float64 { return 0 } // account 1 comes first
+		return p
+	}
+	t.Run("full", func(t *testing.T) {
+		p := full(t)
+		if r := p.messages(body(testModel, false)); r.status != 200 || p.up.last().key != "acc-2" {
+			t.Fatalf("%d %s", r.status, r.body)
+		}
+		if tr := p.record().Scheduling; tr == nil || len(tr.Skipped) != 2 || tr.Counts[core.SchedConcurrencyFull] != 2 ||
+			skipOf(tr, 2, core.SchedConcurrencyFull) != nil {
+			t.Fatalf("trace %+v", tr)
+		}
+	})
+	t.Run("a failed attempt stays", func(t *testing.T) {
+		p := full(t)
+		p.up.set("acc-2", &upstreamRule{status: 503})
+		if r := p.messages(body(testModel, false)); r.status == 200 {
+			t.Fatalf("%d %s", r.status, r.body)
+		}
+		if tr := p.record().Scheduling; skipOf(tr, 2, core.SchedAttemptFailed) == nil || skipOf(tr, 2, core.SchedConcurrencyFull) != nil {
+			t.Fatalf("trace %+v", tr)
+		}
+	})
+}
+
 // The trace is bounded: skips past the cap are counted, not listed.
 func TestSchedulingTraceBounds(t *testing.T) {
 	c := &call{rec: &core.UsageRecord{ErrorType: errTypeNoAccount, StatusCode: 529}}
@@ -184,5 +241,15 @@ func TestSchedulingTraceBounds(t *testing.T) {
 	tr := c.schedulingTrace()
 	if len(tr.Skipped) != maxSchedSkips || tr.Omitted != 6 || tr.Counts[core.SchedModelNotServed] != maxSchedSkips || tr.Skipped[0].Detail != "m" {
 		t.Fatalf("trace %d skipped, %d omitted, counts %v", len(tr.Skipped), tr.Omitted, tr.Counts)
+	}
+	// So is an account past the cap that is picked after all.
+	c = &call{}
+	for id := int64(1); id <= maxSchedSkips+5; id++ {
+		c.skipAccount(id, core.SchedConcurrencyFull, "")
+	}
+	c.accountPicked(maxSchedSkips + 1)
+	c.accountPicked(1)
+	if tr = c.schedulingTrace(); len(tr.Skipped) != maxSchedSkips-1 || tr.Omitted != 4 || skipOf(tr, 1, core.SchedConcurrencyFull) != nil {
+		t.Fatalf("trace %+v", tr)
 	}
 }

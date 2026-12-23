@@ -299,7 +299,7 @@ type stickySession struct {
 	ttl          time.Duration
 	bound        int64 // account id bound before this request, 0 = none
 	tried        bool  // the bound account was considered
-	refused      bool  // a stick rule found the bound account without room
+	refused      bool  // the bound account has no room and the session does not leave it
 	hit          bool  // the bound account served (or is serving) the request
 	keep         bool  // keep bindings of disabled accounts
 	claimed      int64 // the account this request bound the session to

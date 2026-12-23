@@ -46,7 +46,7 @@ type Deps struct {
 	Balance     core.BalanceGate
 	Slots       core.PickSlots
 	// Queue hands out the accounts' slots (docs/GATEWAY-CONCURRENCY-DESIGN.md §3.6).
-	Queue    core.AccountQueue
+	Queue    core.PickQueue
 	Accounts core.AccountDirectory
 	// NetworkAccess is the administrator's plugin network access (CONTRACTS
 	// §113), which a relay's host must pass as well (allowHost); nil = no

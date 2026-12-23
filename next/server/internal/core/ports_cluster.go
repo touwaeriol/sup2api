@@ -312,8 +312,16 @@ type AccountQueue interface {
 	// taken. Once the claim is held it returns at once: only Release gives
 	// its slots back.
 	Leave(claim AccountClaim)
-	// Waiting counts the requests queueing for each account that has some;
-	// the gateway's may miss what changed a moment ago. Callers only read the
-	// map.
+	// Waiting counts the requests queueing for each account that has some.
+	// Callers only read the map.
 	Waiting(ctx context.Context) (map[int64]int, error)
+}
+
+// PickQueue is the AccountQueue the gateway picks accounts by. Its Waiting
+// may miss what changed a moment ago, which is good enough to choose what to
+// try; choosing the account to queue for takes WaitingNow.
+type PickQueue interface {
+	AccountQueue
+	// WaitingNow is Waiting counted after the call.
+	WaitingNow(ctx context.Context) (map[int64]int, error)
 }
