@@ -39,7 +39,7 @@ func (c *readCounter) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 func (c *readCounter) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
 	return func(ctx context.Context, cmds []redis.Cmder) error {
 		for _, cmd := range cmds {
-			if cmd.Name() == "exists" {
+			if cmd.Name() == "pttl" {
 				c.cooldowns.Add(1)
 			}
 		}
@@ -135,9 +135,6 @@ func TestCooldownAppliesAtOnceOnItsNode(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, resting, 1)
 		require.Equal(t, []int64{1, 2}, candidates(t, other))
-		cooling, err := other.IsCoolingDown(ctx, 1)
-		require.NoError(t, err)
-		require.True(t, cooling, "a single account is asked for exactly")
 		time.Sleep(snapshot.LiveAge + time.Millisecond)
 		require.Equal(t, []int64{2}, candidates(t, other))
 
@@ -152,6 +149,66 @@ func TestCooldownAppliesAtOnceOnItsNode(t *testing.T) {
 	})
 }
 
+// A cooldown that runs out while its account's state is shared ends then, not
+// when the state is read again.
+func TestSharedCooldownEndsOnTime(t *testing.T) {
+	mr := miniredis.RunT(t)
+	synctest.Test(t, func(t *testing.T) {
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		defer rdb.Close()
+		s, _ := sharedNode(rdb, core.AccountRef{ID: 1}, core.AccountRef{ID: 2})
+		require.NoError(t, rdb.Set(t.Context(), cooldownKey(1), "x", snapshot.LiveAge/2).Err())
+		require.NoError(t, rdb.Set(t.Context(), cooldownKey(2), "x", 0).Err())
+		require.Empty(t, candidates(t, s))
+		time.Sleep(snapshot.LiveAge / 2)
+		require.Equal(t, []int64{1}, candidates(t, s), "a key without an expiry cools for good")
+		resting, err := s.Resting(t.Context(), 1, nil)
+		require.NoError(t, err)
+		require.Len(t, resting, 1)
+	})
+}
+
+// IsCoolingDown sees at once what another node did, and Candidates after it.
+func TestIsCoolingDownIsNow(t *testing.T) {
+	mr := miniredis.RunT(t)
+	synctest.Test(t, func(t *testing.T) {
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		defer rdb.Close()
+		s, _ := sharedNode(rdb, core.AccountRef{ID: 1}, core.AccountRef{ID: 2})
+		asks := func(want bool) {
+			t.Helper()
+			time.Sleep(time.Nanosecond) // the bubble's clock stands still: a read just made is not before now
+			cooling, err := s.IsCoolingDown(t.Context(), 1)
+			require.NoError(t, err)
+			require.Equal(t, want, cooling)
+		}
+		require.Equal(t, []int64{1, 2}, candidates(t, s))
+		require.NoError(t, rdb.Set(t.Context(), cooldownKey(1), "x", time.Minute).Err())
+		require.Equal(t, []int64{1, 2}, candidates(t, s), "another node's cooldown shows later")
+		asks(true)
+		require.Equal(t, []int64{2}, candidates(t, s))
+		require.NoError(t, rdb.Del(t.Context(), cooldownKey(1)).Err())
+		require.Equal(t, []int64{2}, candidates(t, s))
+		asks(false)
+		require.Equal(t, []int64{1, 2}, candidates(t, s))
+	})
+}
+
+// Another node ended the cooldown of the only account: the request gets it.
+func TestCandidatesConfirmsThatAllCoolDown(t *testing.T) {
+	mr := miniredis.RunT(t)
+	synctest.Test(t, func(t *testing.T) {
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		defer rdb.Close()
+		s, _ := sharedNode(rdb, core.AccountRef{ID: 1})
+		require.NoError(t, rdb.Set(t.Context(), cooldownKey(1), "x", time.Minute).Err())
+		require.Empty(t, candidates(t, s))
+		require.NoError(t, rdb.Del(t.Context(), cooldownKey(1)).Err())
+		time.Sleep(time.Nanosecond) // the bubble's clock stands still: a read just made is not before now
+		require.Equal(t, []int64{1}, candidates(t, s))
+	})
+}
+
 // keepCooldowns makes the service of a database test share cooldowns for an
 // hour, so that only an invalidation shows a change, and reads those of ids:
 // all cooling.
@@ -163,7 +220,11 @@ func keepCooldowns(t *testing.T, s *Service, ids ...int64) {
 
 func sharedCooldowns(t *testing.T, s *Service, ids ...int64) []bool {
 	t.Helper()
-	out, err := s.cooldowns.Get(t.Context(), ids)
+	refs := make([]core.AccountRef, len(ids))
+	for i, id := range ids {
+		refs[i].ID = id
+	}
+	out, err := s.coolingDown(t.Context(), refs, s.cooldowns.Get)
 	require.NoError(t, err)
 	return out
 }

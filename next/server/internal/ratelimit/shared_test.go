@@ -137,3 +137,32 @@ func TestSharedReadFailureIsReportedAndNotKept(t *testing.T) {
 		require.Empty(t, out)
 	})
 }
+
+// ReachedNow sees what the shared counts miss, and leaves it to the readers
+// after it.
+func TestReachedNow(t *testing.T) {
+	sharedTest(t, func(t *testing.T, _ *miniredis.Miniredis, node, other *Minute) {
+		own := Limits{ID: 1, TPM: 100}
+		hold, ok := admit1(t, node, own, Session{}, 100)
+		require.True(t, ok)
+		require.True(t, reached(t, node, own, Session{}))
+		node.Settle(t.Context(), hold, 5)
+		require.True(t, reached(t, node, own, Session{}), "a settlement drops nothing")
+		time.Sleep(time.Nanosecond) // the fake clock stands still: a read just made is not before now
+		for _, m := range []*Minute{node, other} {
+			out, err := m.ReachedNow(t.Context(), []Limits{own}, Session{})
+			require.NoError(t, err)
+			require.False(t, out[1])
+		}
+		require.False(t, reached(t, node, own, Session{}))
+
+		spm := Limits{ID: 2, SPM: 1}
+		_, ok = admit1(t, other, spm, Session{Key: "held"}, 0)
+		require.True(t, ok)
+		for key, want := range map[string]bool{"held": false, "new": true} {
+			out, err := node.ReachedNow(t.Context(), []Limits{spm}, Session{Key: key})
+			require.NoError(t, err)
+			require.Equal(t, want, out[2], key)
+		}
+	})
+}

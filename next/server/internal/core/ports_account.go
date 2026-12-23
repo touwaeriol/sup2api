@@ -265,6 +265,15 @@ type AccountLimiter interface {
 	ModelRates(ctx context.Context, ref AccountRef, midnight time.Time) ([]ModelRates, error)
 }
 
+// PickLimiter is the AccountLimiter the gateway picks accounts by. Its
+// Exhausted may miss what changed a moment ago, which is good enough to
+// choose what to try; turning an account down for good takes ExhaustedNow.
+type PickLimiter interface {
+	AccountLimiter
+	// ExhaustedNow is Exhausted by counters read after the call.
+	ExhaustedNow(ctx context.Context, refs []AccountRef, model, session string) (map[int64]bool, error)
+}
+
 // ModelRates are the figures of one client model of an account ("" = the
 // account itself): requests in flight, the last minute's requests, tokens
 // and sessions, and the tokens since midnight (TPD).
@@ -368,6 +377,9 @@ type AccountDirectory interface {
 	// outside the account service takes its client here; the service itself
 	// goes by the account row it has just read.
 	Egress(ctx context.Context, id int64) (Egress, error)
+	// IsCoolingDown reports whether the account cools down, read after the
+	// call. Candidates may miss a cooldown another node ended a moment ago;
+	// asked after IsCoolingDown it does not.
 	IsCoolingDown(ctx context.Context, id int64) (bool, error)
 	SetCooldown(ctx context.Context, id int64, until time.Time, reason string) error
 	// AutoDisable sets status=auto_disabled with a reason and emits

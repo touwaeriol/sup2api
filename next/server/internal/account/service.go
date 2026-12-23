@@ -100,9 +100,9 @@ type Service struct {
 	groups   *snapshot.Map[int64, groupSnap]
 	accounts *snapshot.Map[int64, *core.Account] // nil: no live account
 
-	// cooldowns tells the node's requests whether an account cools down
+	// cooldowns tells the node's requests until when an account cools down
 	// (coolingDown); what sets or clears a cooldown here drops the account's.
-	cooldowns *snapshot.Shared[int64, bool]
+	cooldowns *snapshot.Shared[int64, time.Time]
 
 	touchMu sync.Mutex
 	touched map[int64]time.Time

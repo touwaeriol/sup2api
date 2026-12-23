@@ -20,7 +20,7 @@ type Limiter struct {
 	tokens modelTokens
 }
 
-var _ core.AccountLimiter = (*Limiter)(nil)
+var _ core.PickLimiter = (*Limiter)(nil)
 
 func NewLimiter(rdb redis.UniversalClient) *Limiter {
 	return &Limiter{w: ratelimit.NewMinute(rdb, "account"), tokens: modelTokens{rdb: rdb}}
@@ -78,11 +78,19 @@ func sessionOf(session string) ratelimit.Session {
 }
 
 func (l *Limiter) Exhausted(ctx context.Context, refs []core.AccountRef, model, session string) (map[int64]bool, error) {
+	return l.w.Reached(ctx, limitsOfAll(refs, model), sessionOf(session))
+}
+
+func (l *Limiter) ExhaustedNow(ctx context.Context, refs []core.AccountRef, model, session string) (map[int64]bool, error) {
+	return l.w.ReachedNow(ctx, limitsOfAll(refs, model), sessionOf(session))
+}
+
+func limitsOfAll(refs []core.AccountRef, model string) []ratelimit.Limits {
 	limits := make([]ratelimit.Limits, 0, len(refs))
 	for _, r := range refs {
 		limits = append(limits, limitsOf(r, model)...)
 	}
-	return l.w.Reached(ctx, limits, sessionOf(session))
+	return limits
 }
 
 func (l *Limiter) TryHit(ctx context.Context, ref core.AccountRef, model, session string) (bool, error) {

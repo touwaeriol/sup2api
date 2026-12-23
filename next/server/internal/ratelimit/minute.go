@@ -115,16 +115,20 @@ func (l Limits) counters() Limits {
 	return Limits{ID: l.ID, Sub: l.Sub, SPMWindow: l.sessionWindow()}
 }
 
+func countersOf(sets []Limits) []Limits {
+	out := make([]Limits, len(sets))
+	for i, l := range sets {
+		out[i] = l.counters()
+	}
+	return out
+}
+
 // forget drops the shared counts of sets, found or made wrong by this node.
 func (m *Minute) forget(sets []Limits) {
 	if m.shared == nil {
 		return
 	}
-	keys := make([]Limits, len(sets))
-	for i, l := range sets {
-		keys[i] = l.counters()
-	}
-	m.shared.Invalidate(keys...)
+	m.shared.Invalidate(countersOf(sets)...)
 }
 
 // Key is the Redis key of the kind (Requests, Tokens) counters of the
@@ -523,6 +527,16 @@ func (m *Minute) UsageOf(ctx context.Context, sets []Limits) ([]core.RateUsage, 
 // session (Key "" = none): a set at its SPM refuses a session it does not
 // hold. Sets without caps are never read.
 func (m *Minute) Reached(ctx context.Context, limits []Limits, session Session) (map[int64]bool, error) {
+	return m.reached(ctx, limits, session, m.read)
+}
+
+// ReachedNow is Reached by counters read after the call, which on a Shared
+// copy the callers of the moment still read together.
+func (m *Minute) ReachedNow(ctx context.Context, limits []Limits, session Session) (map[int64]bool, error) {
+	return m.reached(ctx, limits, session, m.readNow)
+}
+
+func (m *Minute) reached(ctx context.Context, limits []Limits, session Session, read func(context.Context, []Limits) ([]counts, error)) (map[int64]bool, error) {
 	out := map[int64]bool{}
 	var capped []Limits
 	for _, l := range limits {
@@ -533,7 +547,7 @@ func (m *Minute) Reached(ctx context.Context, limits []Limits, session Session) 
 	if m.rdb == nil || len(capped) == 0 {
 		return out, nil
 	}
-	wins, err := m.read(ctx, capped)
+	wins, err := read(ctx, capped)
 	if err != nil {
 		return out, err
 	}
@@ -578,11 +592,15 @@ func (m *Minute) read(ctx context.Context, sets []Limits) ([]counts, error) {
 	if m.shared == nil {
 		return m.load(ctx, sets, "")
 	}
-	keys := make([]Limits, len(sets))
-	for i, l := range sets {
-		keys[i] = l.counters()
+	return m.shared.Get(ctx, countersOf(sets))
+}
+
+// readNow is read of counters read after the call.
+func (m *Minute) readNow(ctx context.Context, sets []Limits) ([]counts, error) {
+	if m.shared == nil {
+		return m.load(ctx, sets, "")
 	}
-	return m.shared.Get(ctx, keys)
+	return m.shared.Fresh(ctx, countersOf(sets))
 }
 
 // load reads, for each set, its counters and whether it remembers session

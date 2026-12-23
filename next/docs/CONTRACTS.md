@@ -1023,7 +1023,13 @@ POST `/accounts/:id/test`（`account:test` / `account:own:test`）：
 
 **满号跳过（2026-12-23，讨论串 #104）**：第一次占位就成功的请求不读在用数。第一次被拒后读一次候选的在用数（同节点请求共用，最多旧 200 毫秒，§167.7），之后已知满的账号（账号并发上限，或请求模型所在列表的上限）不再去占位，调度记录仍是 `concurrency_full`。一轮没拿到、又有跳过的账号时，用调用之后才读的在用数（`core.PickSlots.InUseNow`）对跳过的账号再来一轮，仍拿不到才算忙（429，或去兜底排队），所以旧数据不会造成误报。在用数读不到时退回逐个占位。能不能用始终由占位脚本决定；有人排队的账号仍排在最后。
 
-选号读的冷却、rpm/tpm/会话用量、在用数和排队名单由同一节点的请求共用，最多是 200 毫秒前的状态（`snapshot.LiveAge`，§167.7）。它们只影响先试哪个账号；能不能用仍由 Redis 脚本实时判断，不会超上限。本节点设置或解除的冷却立即生效；别的节点设置的冷却最多晚 200 毫秒知道，可能多撞一次上游错误，再照常换号。请求间隔超过 200 毫秒时每次都读到最新状态。
+选号读的冷却、rpm/tpm/会话用量、在用数和排队名单由同一节点的请求共用，最多是 200 毫秒前的状态（`snapshot.LiveAge`，§167.7）。它们只用来决定先试哪个账号；能不能用仍由 Redis 脚本实时判断，不会超上限。因为账号满、限流而返回 429，或解除会话绑定之前，先按最新状态（调用之后才开始读，同时来确认的请求合用一次）再判一次：
+
+- **限流已满**：绑定账号（以及 WebSocket 桥接的上一轮账号）仍满才算满；其余账号都没选到时，被判限流的账号按最新用量（`core.PickLimiter.ExhaustedNow`）重判，不再满的按同样的顺序规则再试一轮，还不行才是忙。所以 TPM 预占结算成小用量后，下一个请求立即可用。读不到最新用量时，绑定账号由准入脚本决定，其余账号仍按已满处理。
+- **绑定账号不在候选里**：`IsCoolingDown` 读最新的冷却；已不在冷却的，再问一次候选，重新出现就由它服务、绑定不变，仍不在（停用、删除、移出分组等）才解除绑定。
+- **冷却**：共用的是冷却结束的时刻，自然到期立即生效；本节点设置或解除的也立即生效。别的节点设置的冷却最多晚 200 毫秒知道，可能多撞一次上游错误，再照常换号；别的节点提前解除的，没有绑定的请求最多晚 200 毫秒才会选到它；候选全都显示在冷却时，`Candidates` 先读一次最新的冷却再判断。
+
+请求间隔超过 200 毫秒时每次都读到最新状态。
 
 排序用的 `priority` / `weight` **可能已被插件为本次请求改写**（§24：粘性绑定不服务的挑选（未命中，或绑定账号失败后的切换）会先过一遍 `SchedulerService.RankAccounts`，`weight=0` 的账号本次不用）。候选集合的筛选、并发槽位、限流、冷却仍完全由核心把关，插件改不到。
 
@@ -11628,16 +11634,16 @@ var ErrKVCASUnsupported = errors.New("pluginsdk: KV compare-and-swap is not supp
 
 | 共用的状态 | 键 | 本节点何时丢掉 |
 |---|---|---|
-| 冷却（`account.Service.coolingDown`，`Candidates`、`Resting` 用） | 账号 ID | 设置冷却、解除冷却、删除账号、清理插件账号之后 |
+| 冷却结束的时刻（`account.Service.coolingDown`，`Candidates`、`Resting` 用；用的时候和当前时间比，自然到期没有延迟） | 账号 ID | 设置冷却、解除冷却、删除账号、清理插件账号之后 |
 | 用量（`ratelimit.Minute.Shared()`，经 `account.Limiter.Shared()`） | （账号 ID，计数器 `Sub`，会话周期），不含上限值，所以改上限立即生效 | 准入脚本拒绝之后；失败的尝试退回会话名额（`ReleaseSession`）或整笔 TPM 预占（`Settle(hold, 0)`）之后，否则同账号重试会被自己刚退回的名额挡住 |
 | 在用数（`cluster.Slots.Shared()`，2026-12-23） | （槽位 kind，账号 ID） | 占位被拒为“满”，而保留的在用数都显示有空位时。在用数本来就显示满，或还没读到时不丢：全满时每次拒绝都丢，会让请求互相重读 |
 | 排队名单（`cluster.AccountQueue.Shared(slots)`，2026-12-23） | 整个名单一个值 | 本节点有请求入队，或排到后离队。别的节点的变化最多晚 200 毫秒看到，顺序仍由占位脚本把关 |
 
-`Settle(hold, 0)` 靠 `core.RateHoldItem.SPMWindow` 找到要丢的键。`IsCoolingDown` 每次精确读取。`app` 只把 `Limiter.Shared()`、`Slots.Shared()`、`Queue.Shared(slots)` 交给网关；控制台、统计、API Key 列表、后台任务用原来的实现，不共用。
+`Settle(hold, 0)` 靠 `core.RateHoldItem.SPMWindow` 找到要丢的键。`IsCoolingDown` 只认调用之后开始的读取（`Fresh`），读到的值留在共用数据里，之后的 `Candidates` 与它一致；同一账号同时来问的合用一次读取。`app` 只把 `Limiter.Shared()`、`Slots.Shared()`、`Queue.Shared(slots)` 交给网关；控制台、统计、API Key 列表、后台任务用原来的实现，不共用。
 
-网关的槽位接口是 `core.PickSlots`（`Slots` 加 `InUseNow`）：`InUseMany` 可能漏掉刚发生的变化，用来决定先试谁；`InUseNow` 只认调用之后开始的读取（`Fresh`，同时来的请求合用），用来确认都满了。`InUseMany` 的读法也换了（所有调用方，结果不变）：先取一次 Redis 时间，再用一个管道批量 `ZCOUNT`，不再每个账号执行一次脚本。`Peek(key)` 只看保留的值，不读取，供占位被拒时判断在用数是否有错。
+网关的槽位接口是 `core.PickSlots`（`Slots` 加 `InUseNow`）：`InUseMany` 可能漏掉刚发生的变化，用来决定先试谁；`InUseNow` 只认调用之后开始的读取（`Fresh`，同时来的请求合用），用来确认都满了。限流用同样的做法：网关的限流接口是 `core.PickLimiter`（`AccountLimiter` 加 `ExhaustedNow`），`ratelimit.Minute.ReachedNow` 用 `Fresh` 读共用的计数；会话是否已占名额仍是每个请求自己的精确读取，只读会话数已到上限的层。`InUseMany` 的读法也换了（所有调用方，结果不变）：先取一次 Redis 时间，再用一个管道批量 `ZCOUNT`，不再每个账号执行一次脚本。`Peek(key)` 只看保留的值，不读取，供占位被拒时判断在用数是否有错。
 
-测试：`snapshot/shared_test.go`（上面每条规则）、`ratelimit/shared_test.go`、`account/shared_test.go`（1000 个账号、100 个并发请求，冷却与每组计数器各只读一次；本节点的冷却立即生效）、`cluster/shared_test.go`、`gateway/pick_full_test.go`（全满时的占位和读取次数、别的节点刚释放的名额、两个节点不超上限、在用数读不到）。
+测试：`snapshot/shared_test.go`（上面每条规则）、`ratelimit/shared_test.go`、`account/shared_test.go`（1000 个账号、100 个并发请求，冷却与每组计数器各只读一次；本节点的冷却立即生效）、`cluster/shared_test.go`、`gateway/pick_full_test.go`（全满时的占位和读取次数、别的节点刚释放的名额、两个节点不超上限、在用数读不到）、`gateway/confirm_test.go`（冷却刚结束的绑定账号、结算后立即可用、全部限流时的读取次数）。
 
 ## 168. API Key 鉴权的节点缓存与 `apikey:changed` 失效（2026-12-16，讨论串 #66 优化②；无迁移，可滚动；插件协议（4）、Host API（11）不变；改契约：`internal/core` 加 `APIKeyChange`、`APIKeyInvalidator`、`InvalidateAPIKeys`、广播频道 `ChannelAPIKeyChanged`（`apikey:changed`））
 

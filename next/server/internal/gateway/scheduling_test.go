@@ -59,6 +59,17 @@ func (l *fakeLimiter) Exhausted(_ context.Context, refs []core.AccountRef, model
 	return out, nil
 }
 
+// ExhaustedNow is what Exhausted would say but for the calls it records.
+func (l *fakeLimiter) ExhaustedNow(_ context.Context, refs []core.AccountRef, _, _ string) (map[int64]bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := map[int64]bool{}
+	for _, r := range refs {
+		out[r.ID] = l.exhausted[r.ID]
+	}
+	return out, nil
+}
+
 func (l *fakeLimiter) TryHit(_ context.Context, ref core.AccountRef, model, session string) (bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

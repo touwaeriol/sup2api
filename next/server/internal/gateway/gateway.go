@@ -57,7 +57,7 @@ type Deps struct {
 	Tasks         core.AsyncTasks
 	// Limiter enforces per-account rpm/tpm limits (CONTRACTS §18);
 	// nil = no limits.
-	Limiter core.AccountLimiter
+	Limiter core.PickLimiter
 	// KeyWindows counts and caps the API keys' requests and tokens per
 	// minute (CONTRACTS §60); nil = not counted.
 	KeyWindows core.RateWindows

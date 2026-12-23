@@ -272,8 +272,7 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 	// wants a tier it zeroed entirely split evenly gives each account 1.
 	over := c.rankOverrides(ctx, cands)
 	c.readBalance(ctx, cands)
-	queued := c.queuedAccounts(ctx)
-	var pool, limited, waitedFor []core.AccountRef
+	var pool, limited []core.AccountRef
 	for i := range cands {
 		if excluded[cands[i].ID] {
 			continue
@@ -295,25 +294,20 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 			limited = append(limited, ref)
 			continue
 		}
-		if queued[ref.ID] > 0 {
-			waitedFor = append(waitedFor, ref)
-			continue
-		}
 		pool = append(pool, ref)
 	}
-	// Accounts others queue for come last, in their own order: admission
-	// lets the request in only where those queueing cannot use the room,
-	// say held back by their model's cap.
-	c.orderPool(pool)
-	c.orderPool(waitedFor)
+	queued := c.queuedAccounts(ctx)
+	pool = c.orderPick(pool, queued)
 	if c.balance != nil {
 		c.balance.recorded = true // failover orders again without recording
 	}
-	pool = append(pool, waitedFor...)
-	ref, release, skipped := c.tryAccounts(ctx, pool, pool, c.g.d.Slots.InUseMany)
-	if ref == nil && len(skipped) > 0 {
-		// One of them may have just got room: only what is full now is busy.
-		ref, release, _ = c.tryAccounts(ctx, skipped, pool, c.g.d.Slots.InUseNow)
+	ref, release := c.take(ctx, pool)
+	if ref == nil && len(limited) > 0 {
+		// One of them may be under its limits again: only what is at them now
+		// is busy.
+		again := c.orderPick(c.underLimits(ctx, limited), queued)
+		ref, release = c.take(ctx, again)
+		pool = append(pool, again...)
 	}
 	if ref != nil {
 		return c.finishPick(ctx, ref, release, cands, excluded)
@@ -335,14 +329,41 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 	return nil, nil, true
 }
 
+// orderPick orders pool as orderPool does, the accounts others queue for
+// last: admission lets the request in only where those queueing cannot use
+// the room, say held back by their model's cap.
+func (c *call) orderPick(pool []core.AccountRef, queued map[int64]int) []core.AccountRef {
+	if len(queued) == 0 {
+		c.orderPool(pool)
+		return pool
+	}
+	waitedFor := func(r core.AccountRef) bool { return queued[r.ID] > 0 }
+	last := slices.DeleteFunc(slices.Clone(pool), func(r core.AccountRef) bool { return !waitedFor(r) })
+	pool = slices.DeleteFunc(pool, waitedFor)
+	c.orderPool(pool)
+	c.orderPool(last)
+	return append(pool, last...)
+}
+
+// take takes the first account of pool, in order, that has room; nil when
+// none has.
+func (c *call) take(ctx context.Context, pool []core.AccountRef) (*core.AccountRef, func()) {
+	ref, release, skipped := c.tryAccounts(ctx, pool, pool, c.g.d.Slots.InUseMany)
+	if ref == nil && len(skipped) > 0 {
+		// One of them may have just got room: only what is full now is busy.
+		ref, release, _ = c.tryAccounts(ctx, skipped, pool, c.g.d.Slots.InUseNow)
+	}
+	return ref, release
+}
+
 // slotCounts reads the slots of kind in use of each of ids.
 type slotCounts func(ctx context.Context, kind string, ids []int64) (map[int64]int, error)
 
 // tryAccounts takes the first account of tries, in order, that has room. Once
 // one was refused it passes over those inUse finds full and returns them;
 // when that cannot be read it tries every account. It asks for all of pool,
-// not only what is left to try: requests that ask for the same accounts at
-// once share one read.
+// not only what is left to try, so that requests picking from the same
+// accounts ask the same question.
 func (c *call) tryAccounts(ctx context.Context, tries, pool []core.AccountRef, inUse slotCounts) (*core.AccountRef, func(), []core.AccountRef) {
 	var skipped []core.AccountRef
 	var full map[int64]bool
@@ -466,54 +487,93 @@ func (c *call) tryStickyBinding(ctx context.Context, cands []core.AccountRef, ex
 	if s.bound == 0 || excluded[s.bound] {
 		return nil, nil, true
 	}
-	for i := range cands {
-		if cands[i].ID != s.bound {
-			continue
-		}
-		bound := &cands[i]
-		// An unusable type (request not convertible, or refused by the
-		// account's loss policy) keeps the binding; an exhausted rate window
-		// counts as "no free slot".
-		if !c.usable(ctx, bound) {
-			return nil, nil, true
-		}
-		if exhausted[bound.ID] {
-			c.skipAccount(bound.ID, core.SchedRateLimited, "")
-			s.refused = s.rule.OnFailure == onFailureStick
-			return nil, nil, true
-		}
-		claim := c.accountClaim(bound)
-		claim.MaxWaiting = c.gw.QueueStickyMaxWaiting
-		// A WebSocket turn cannot wait, nor go to another account mid-session.
-		claim.IgnoreQueue = claim.IgnoreQueue || c.ep.WebSocket()
-		release, v, w := c.waitForAccount(ctx, bound, claim, c.gw.queueStickyWait())
-		if w == waitGranted {
-			s.hit = true
-			return bound, release, true
-		}
-		if w == waitUnavailable {
-			c.skipAccount(bound.ID, core.SchedNotSchedulable, "")
-			excluded[bound.ID] = true
-			return nil, nil, true
-		}
-		c.skipAccount(bound.ID, skipReason(v), "")
-		// A request that queued for its account and could not get in (the
-		// queue was full, the wait ran out, the node began draining)
-		// answers 429 whatever the rule: the session stays where its
-		// prompt cache is (2026-12-22).
-		s.refused = w.gaveUp() || s.rule.OnFailure == onFailureStick
+	var bound *core.AccountRef
+	if i := slices.IndexFunc(cands, func(r core.AccountRef) bool { return r.ID == s.bound }); i >= 0 {
+		bound = &cands[i]
+	} else if bound = c.boundNow(ctx, s); bound == nil {
+		return nil, nil, true
+	} else {
+		exhausted = c.exhausted(ctx, []core.AccountRef{*bound}, nil)
+	}
+	// An unusable type (request not convertible, or refused by the
+	// account's loss policy) keeps the binding; an exhausted rate window
+	// counts as "no free slot".
+	if !c.usable(ctx, bound) {
 		return nil, nil, true
 	}
-	if cooling, err := c.g.d.Accounts.IsCoolingDown(ctx, s.bound); err == nil && !cooling {
-		// Not in the group's schedulable set for this request and
-		// not merely cooling down: disabled, deleted, unschedulable,
-		// moved, out of quota, or of a type that cannot serve this
-		// endpoint. The next account takes the session; only the binding
-		// keeps its requests from scattering, and a request that overflows
-		// does not move it.
+	if exhausted[bound.ID] && c.stillExhausted(ctx, bound) {
+		c.skipAccount(bound.ID, core.SchedRateLimited, "")
+		s.refused = s.rule.OnFailure == onFailureStick
+		return nil, nil, true
+	}
+	delete(exhausted, bound.ID)
+	claim := c.accountClaim(bound)
+	claim.MaxWaiting = c.gw.QueueStickyMaxWaiting
+	// A WebSocket turn cannot wait, nor go to another account mid-session.
+	claim.IgnoreQueue = claim.IgnoreQueue || c.ep.WebSocket()
+	release, v, w := c.waitForAccount(ctx, bound, claim, c.gw.queueStickyWait())
+	if w == waitGranted {
+		s.hit = true
+		return bound, release, true
+	}
+	if w == waitUnavailable {
+		c.skipAccount(bound.ID, core.SchedNotSchedulable, "")
+		excluded[bound.ID] = true
+		return nil, nil, true
+	}
+	c.skipAccount(bound.ID, skipReason(v), "")
+	// A request that queued for its account and could not get in (the
+	// queue was full, the wait ran out, the node began draining)
+	// answers 429 whatever the rule: the session stays where its
+	// prompt cache is (2026-12-22).
+	s.refused = w.gaveUp() || s.rule.OnFailure == onFailureStick
+	return nil, nil, true
+}
+
+// boundNow is the session's account when the request was not offered it but
+// would be now, its cooldown over. Otherwise, unless it is merely cooling
+// down, the account is out of the set for this request: disabled, deleted,
+// unschedulable, moved, out of quota, or of a type that cannot serve this
+// endpoint. The next account takes the session; only the binding keeps its
+// requests from scattering, and a request that overflows does not move it.
+func (c *call) boundNow(ctx context.Context, s *stickySession) *core.AccountRef {
+	if cooling, err := c.g.d.Accounts.IsCoolingDown(ctx, s.bound); err != nil || cooling {
+		return nil
+	}
+	ref, err := c.offeredNow(ctx, s.bound)
+	if err != nil {
+		slog.WarnContext(ctx, "gateway: read the bound account again", "account", s.bound, "err", err)
+		return nil
+	}
+	if ref == nil {
 		c.dropBinding(ctx, s)
 	}
-	return nil, nil, true
+	return ref
+}
+
+// offeredNow is account id as the request would be offered it now, nil when
+// it would not.
+func (c *call) offeredNow(ctx context.Context, id int64) (*core.AccountRef, error) {
+	refs, err := c.g.d.Accounts.Candidates(ctx, c.principal.Group.ID, c.routeKeys)
+	if err != nil {
+		return nil, err
+	}
+	i := slices.IndexFunc(refs, func(r core.AccountRef) bool { return r.ID == id })
+	if i < 0 || !c.candidateEligible(&refs[i]) {
+		return nil, nil
+	}
+	// Out by the availability check, not a cooldown. An account that comes
+	// back is checked before its attempt (guardAvailability).
+	if _, blocked := c.sched.seen[schedSkipKey{id, core.SchedAvailabilityBlocked}]; blocked {
+		return nil, nil
+	}
+	// The failure policy may keep a retry off it.
+	allowed, err := c.policyCandidates(ctx, refs[i:i+1])
+	if err != nil || len(allowed) == 0 {
+		return nil, err
+	}
+	picked := allowed[0]
+	return &picked, nil
 }
 
 // exhausted asks the limiter which candidates reached a rate limit. Limiter
@@ -538,6 +598,26 @@ func (c *call) exhausted(ctx context.Context, cands []core.AccountRef, excluded 
 		return nil
 	}
 	return out
+}
+
+// stillExhausted asks again, for what happened since exhausted did, whether
+// ref reached a limit. When that cannot be read, admission has the last word.
+func (c *call) stillExhausted(ctx context.Context, ref *core.AccountRef) bool {
+	out, err := c.g.d.Limiter.ExhaustedNow(ctx, []core.AccountRef{*ref}, c.model, c.session)
+	if err != nil {
+		slog.WarnContext(ctx, "gateway: read rate limits", "account", ref.ID, "err", err)
+	}
+	return out[ref.ID]
+}
+
+// underLimits are the accounts of limited that are under their limits by now.
+func (c *call) underLimits(ctx context.Context, limited []core.AccountRef) []core.AccountRef {
+	out, err := c.g.d.Limiter.ExhaustedNow(ctx, limited, c.model, c.session)
+	if err != nil {
+		slog.WarnContext(ctx, "gateway: read rate limits", "err", err)
+		return nil
+	}
+	return slices.DeleteFunc(slices.Clone(limited), func(r core.AccountRef) bool { return out[r.ID] })
 }
 
 // weightedDraw is an account's sort key in weightedOrder and the index the
