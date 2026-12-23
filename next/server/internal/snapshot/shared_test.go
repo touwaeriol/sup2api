@@ -283,3 +283,28 @@ func TestSharedPeek(t *testing.T) {
 		}
 	})
 }
+
+// BenchmarkSharedOneExpired has 100 readers of 5000 keys find one of them
+// expired at once, the read of it taking a millisecond.
+func BenchmarkSharedOneExpired(b *testing.B) {
+	s := NewShared(time.Hour, func(_ context.Context, keys []int) ([]int, error) {
+		time.Sleep(time.Millisecond)
+		return keys, nil
+	})
+	keys := make([]int, 5000)
+	for i := range keys {
+		keys[i] = i
+	}
+	for b.Loop() {
+		s.Invalidate(42)
+		var wg sync.WaitGroup
+		for range 100 {
+			wg.Go(func() {
+				if _, err := s.Get(b.Context(), keys); err != nil {
+					b.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+	}
+}

@@ -7,9 +7,10 @@ import (
 )
 
 const (
-	// LiveAge is how old the live state (usage, cooldowns) that a node's
-	// requests share may be: they only order accounts by it, so what another
-	// node changed may take this long to show.
+	// LiveAge is how old the live state (cooldowns, usage, slots in use,
+	// queued accounts) that a node's requests share may be. It chooses which
+	// account to try first; what turns a request away or moves a session is
+	// read again first (Fresh).
 	LiveAge = 200 * time.Millisecond
 	// idleAge is how long a Shared keeps a value nothing reads.
 	idleAge = time.Minute
@@ -82,14 +83,20 @@ func (s *Shared[K, V]) Invalidate(keys ...K) {
 // readSince returns the values of keys, each of a read begun at since or
 // later.
 func (s *Shared[K, V]) readSince(ctx context.Context, keys []K, since time.Time) ([]V, error) {
-	if out, ok := s.cached(keys, since); ok {
+	out, missing := s.cached(keys, since)
+	if len(missing) == 0 {
 		return out, nil
 	}
-	held := make([]*shared[V], len(keys))
+	old := make([]K, len(missing))
+	for i, at := range missing {
+		old[i] = keys[at]
+	}
+	held := make([]*shared[V], len(old))
 	for {
-		reads := s.join(ctx, keys, held, since)
+		reads := s.join(ctx, old, held, since)
 		if len(reads) == 0 {
-			return s.values(held), nil
+			s.fill(out, missing, held)
+			return out, nil
 		}
 		for _, r := range reads {
 			select {
@@ -104,30 +111,31 @@ func (s *Shared[K, V]) readSince(ctx context.Context, keys []K, since time.Time)
 	}
 }
 
-// cached returns the values of keys when none is older than since. It only
-// takes the read lock: nearly every reader ends here, with thousands of keys.
-func (s *Shared[K, V]) cached(keys []K, since time.Time) ([]V, bool) {
-	out := make([]V, len(keys))
+// cached returns the values of keys that are not older than since, and the
+// indexes of the others. With thousands of keys nearly every reader has few
+// others or none, so the walk over all of them only takes the read lock.
+func (s *Shared[K, V]) cached(keys []K, since time.Time) (out []V, missing []int) {
+	out = make([]V, len(keys))
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for i, k := range keys {
 		e := s.entries[k]
 		if e == nil || e.at.Before(since) {
-			return nil, false
+			missing = append(missing, i)
+			continue
 		}
 		out[i] = e.val
 	}
-	return out, true
+	return out, missing
 }
 
-func (s *Shared[K, V]) values(held []*shared[V]) []V {
-	out := make([]V, len(held))
+// fill sets the values of held in out, at the indexes missing.
+func (s *Shared[K, V]) fill(out []V, missing []int, held []*shared[V]) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for i, e := range held {
-		out[i] = e.val
+		out[missing[i]] = e.val
 	}
-	return out
 }
 
 // join points held at the entry of each key and returns the reads to wait for
