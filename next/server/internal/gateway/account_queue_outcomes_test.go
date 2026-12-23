@@ -215,9 +215,9 @@ func TestClaimsThatIgnoreTheQueue(t *testing.T) {
 	c := &call{rid: "r"}
 	ref := &core.AccountRef{ID: 4}
 	require.False(t, c.accountClaim(ref).IgnoreQueue)
-	c.failureState.sameID = 4
+	c.failureState.same = &core.AccountRef{ID: 4}
 	require.True(t, c.accountClaim(ref).IgnoreQueue)
-	c.failureState.sameID = 5
+	c.failureState.same = &core.AccountRef{ID: 5}
 	require.False(t, c.accountClaim(ref).IgnoreQueue)
 }
 

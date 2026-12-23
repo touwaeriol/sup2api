@@ -128,7 +128,7 @@ func trafficWeights(w, used []float64) []float64 {
 // when the request counts tokens or a single candidate has nothing to be
 // balanced against. A later pick (failover) reuses the read.
 func (c *call) readBalance(ctx context.Context, cands []core.AccountRef) {
-	if c.balanceDone {
+	if c.balanceDone || c.failureState.same != nil { // as rankOverrides
 		return
 	}
 	c.balanceDone = true

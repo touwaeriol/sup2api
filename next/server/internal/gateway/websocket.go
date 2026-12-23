@@ -683,6 +683,9 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 	if err != nil {
 		return nil, fromCore(core.ErrUnavailable.WithCause(err), errTypeInternal)
 	}
+	if len(all) == 0 && cl.endpointUnserved(ctx) {
+		return nil, errEndpointNotServed
+	}
 	cands, verdict := cl.eligibleAccounts(all)
 	if e := cl.notServed(ctx, verdict); e != nil {
 		return nil, e
@@ -711,10 +714,15 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 	for cl.rec.Attempts < cl.attemptLimit() {
 		available, err := cl.policyCandidates(ctx, cands)
 		if err != nil {
+			cl.endFailurePolicy("no_eligible_account")
+			cl.finishSticky(ctx, 0, false)
 			return nil, fromCore(core.ErrUnavailable.WithMessage("account selection unavailable"), errTypeInternal)
 		}
 		ref, release, busy := cl.pick(ctx, available, excluded)
 		if ref == nil {
+			if cl.leaveRetry(ctx, cl.rec.Attempts, excluded) {
+				continue
+			}
 			cl.endFailurePolicy("no_eligible_account")
 			if last == nil {
 				last = fromCore(core.ErrNoAvailableAccount, errTypeNoAccount)
@@ -727,15 +735,21 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 		pendingRelease = release
 		if s.g.d.Limiter != nil {
 			admitted, err := cl.admitRate(ref)
-			if err != nil || !admitted {
+			if err != nil {
 				release()
-				last = cl.notAdmitted(ctx, ref, err, excluded)
+				e := cl.admissionFailed(ctx, ref, err)
+				cl.finishSticky(ctx, 0, false)
+				return nil, e
+			}
+			if !admitted {
+				release()
+				last = cl.notAdmitted(ctx, ref, last, excluded)
 				continue
 			}
 		}
 		cl.accountPicked(ref.ID)
 		cl.rec.Attempts++
-		stickyAttempt := cl.sticky != nil && cl.sticky.hit && cl.sticky.bound == ref.ID
+		stickyAttempt := cl.stickyAttempt(ref.ID)
 		cl.startObservationAttempt(ref)
 		cl.beginFailureAttempt(ref)
 		begun := cl.g.now()
@@ -754,6 +768,7 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 		release()
 		res = cl.planFailure(ctx, ref, res, cl.rec.Attempts, excluded)
 		cl.observeAttemptResult(ref, res)
+		cl.releaseAccountHold(ctx)
 		switch res.kind {
 		case attemptFailover:
 			last = res.err
@@ -934,6 +949,7 @@ func (s *wsSession) reuse(ctx context.Context, cl *call) (func(), *gwError) {
 		}
 	}()
 	for {
+		var failed error // why the limits could not be read, nil when they were
 		// The connection cannot move to another account, so its turns do not
 		// give way to requests queueing for this one. Each try is a new
 		// claim: a released one may still be retried away in the background.
@@ -945,7 +961,7 @@ func (s *wsSession) reuse(ctx context.Context, cl *call) (func(), *gwError) {
 			pendingRelease = release
 			if s.g.d.Limiter != nil {
 				admitted, err := cl.admitRate(s.ref)
-				if err != nil || !admitted {
+				if failed = err; err != nil || !admitted {
 					release()
 					ok = false
 				}
@@ -957,6 +973,9 @@ func (s *wsSession) reuse(ctx context.Context, cl *call) (func(), *gwError) {
 			return release, nil
 		}
 		if time.Now().After(deadline) {
+			if failed != nil {
+				return nil, cl.admissionFailed(ctx, s.ref, failed)
+			}
 			return nil, fromCore(core.ErrRateLimited.WithMessage("the account of this connection is busy or rate limited, please retry later"), errTypeRateLimited)
 		}
 		select {

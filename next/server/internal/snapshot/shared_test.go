@@ -171,6 +171,25 @@ func TestSharedFreshTakesOnlyLaterReads(t *testing.T) {
 	})
 }
 
+// The clock may not have moved since an earlier read began (here it stands
+// still): neither its value nor its failure is Fresh's.
+func TestSharedFreshInTheSameTick(t *testing.T) {
+	sharedTest(t, func(t *testing.T, src *live, s *Shared[string, int]) {
+		src.set(1, 0, nil)
+		require.Equal(t, answer{vals: []int{1}}, <-async(s.Get, t.Context(), "a"))
+		src.set(2, 0, nil)
+		require.Equal(t, answer{vals: []int{2}}, <-async(s.Fresh, t.Context(), "a"))
+
+		src.set(3, time.Second, errors.New("down"))
+		s.Invalidate("a")
+		get := async(s.Get, t.Context(), "a")
+		src.set(4, 0, nil)
+		fresh := async(s.Fresh, t.Context(), "a")
+		require.Error(t, (<-get).err)
+		require.Equal(t, answer{vals: []int{4}}, <-fresh)
+	})
+}
+
 // A read that began before Fresh was called and failed says nothing of the
 // one Fresh waits for; a failure of that one is told, and Get is told of any.
 func TestSharedFreshOutlivesAnEarlierFailure(t *testing.T) {
