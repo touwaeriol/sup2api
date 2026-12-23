@@ -126,8 +126,8 @@ func TestRankCalledOnStickyFailover(t *testing.T) {
 	if res := e.messages(sess); res.status != 200 {
 		t.Fatalf("status %d %s", res.status, res.body)
 	}
-	if rec := e.record(); !rec.StickyHit || rec.Attempts != 2 {
-		t.Fatalf("expected a failed sticky hit then a failover: %+v", rec)
+	if rec := e.record(); rec.StickyHit || rec.Attempts != 2 {
+		t.Fatalf("expected a failover off the bound account, no hit: %+v", rec)
 	}
 	if k := strings.Join(e.up.keys(), ","); k != "acc-1,acc-1,acc-3" {
 		t.Fatalf("upstream order %s, want the bound acc-1 then the ranked acc-3", k)

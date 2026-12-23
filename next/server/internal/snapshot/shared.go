@@ -29,6 +29,7 @@ type Shared[K comparable, V any] struct {
 	mu      sync.RWMutex
 	entries map[K]*shared[V]
 	sweptAt time.Time
+	last    time.Time // the latest stamp
 }
 
 // shared is the state of one key. Readers waiting for a read hold on to it,
@@ -58,7 +59,10 @@ func (s *Shared[K, V]) Get(ctx context.Context, keys []K) ([]V, error) {
 
 // Fresh is Get of values whose read began after the call.
 func (s *Shared[K, V]) Fresh(ctx context.Context, keys []K) ([]V, error) {
-	return s.readSince(ctx, keys, time.Now(), true)
+	s.mu.Lock()
+	since := s.stamp()
+	s.mu.Unlock()
+	return s.readSince(ctx, keys, since, true)
 }
 
 // Peek returns the value kept for k, of any age, without reading it.
@@ -148,7 +152,7 @@ func (s *Shared[K, V]) fill(out []V, missing []int, held []*shared[V]) {
 func (s *Shared[K, V]) join(ctx context.Context, keys []K, held []*shared[V], since time.Time) []*sharedRead {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now()
+	now := s.stamp()
 	own := &sharedRead{began: now, done: make(chan struct{})}
 	var missing []K
 	var entries []*shared[V]
@@ -183,6 +187,17 @@ func (s *Shared[K, V]) join(ctx context.Context, keys []K, held []*shared[V], si
 		go s.run(ctx, own, missing, entries)
 	}
 	return reads
+}
+
+// stamp is the time, later than every stamp before it however coarse the clock:
+// a read begun before a call to Fresh never looks begun after it. s.mu is held.
+func (s *Shared[K, V]) stamp() time.Time {
+	now := time.Now()
+	if !now.After(s.last) {
+		now = s.last.Add(1)
+	}
+	s.last = now
+	return now
 }
 
 // run reads keys, detached from the reader that started it, and hands the

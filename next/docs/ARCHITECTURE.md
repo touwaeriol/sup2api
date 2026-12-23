@@ -781,7 +781,7 @@ sequenceDiagram
   GW->>R: 余额检查（缓存，未命中回源 PG）→ 不足返回 402
   loop 失败切换（最多 3 次）
     GW->>R: 查粘性会话绑定（规则命中时）
-    GW->>GW: 绑定的账号可用就直接用；否则选账号：分组内 · 平台插件已启用 · 启用 · 可调度 · 未冷却 · 未排除<br/>按 priority 排序，同优先级按 weight 加权随机<br/>未命中粘性时 priority/weight 可能先被插件改写，见 6.2
+    GW->>GW: 绑定的账号可用就直接用；没有空位或到了限流上限时，stick 规则返回 429（CONTRACTS §18.1）；否则选账号：分组内 · 平台插件已启用 · 启用 · 可调度 · 未冷却 · 未排除<br/>按 priority 排序，同优先级按 weight 加权随机<br/>未命中粘性时 priority/weight 可能先被插件改写，见 6.2
     GW->>R: 获取账号并发槽位，原子检查并计入 RPM 和会话，预占 TPM，超限换下一个账号
     GW->>P: Execute（完整请求体）
     P->>GW: RelayUpstream（最终请求，不等待）

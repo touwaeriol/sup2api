@@ -275,6 +275,29 @@ func TestAllFullQueuesOnTheLeastLoaded(t *testing.T) {
 	e.awaitWaiting(t, "2", 0)
 }
 
+// A queue with no room left is passed over for one that has some, though its
+// account is the less loaded: held back by its model's cap, not its own.
+func TestAllFullPassesOverAFullQueue(t *testing.T) {
+	e := newEnv(t)
+	e.setSettings(queueSettings(func(g *GatewaySettings) { fallbackQueue(g); g.QueueFallbackMaxWaiting = 2 }), StickySettings{})
+	e.accounts.groups[testGroup] = []int64{1, 2}
+	for id, c := range map[int64]int{1: 10, 2: 2} {
+		e.accounts.set(id, func(acc *core.Account) { acc.MaxConcurrency, acc.Priority = c, 99 })
+		e.setSlots("account:"+itoa(id), 2, 0)
+	}
+	list := core.ModelLimit{Models: []string{testModel}, MaxConcurrency: 2}
+	e.accounts.set(1, func(acc *core.Account) { acc.ModelLimits = []core.ModelLimit{list} })
+	e.setSlots(core.ModelLimitSlots(list.Key())+":1", 2, 0)
+	e.setWaiting("1", 2)
+	done := make(chan result, 1)
+	go func() { done <- e.messages(body(testModel, false)) }()
+	e.awaitWaiting(t, "2", 1)
+	e.setSlots("account:2", 0, 0)
+	if r := <-done; r.status != 200 || e.up.last().key != "acc-2" {
+		t.Fatalf("%d %s", r.status, r.body)
+	}
+}
+
 func TestAllFullGivesUp(t *testing.T) {
 	t.Run("after the wait", func(t *testing.T) {
 		e := newEnv(t)

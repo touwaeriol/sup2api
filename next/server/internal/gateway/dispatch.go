@@ -50,13 +50,9 @@ func (c *call) dispatch(ctx context.Context) {
 		c.fail(fromCore(core.ErrUnavailable.WithCause(err), errTypeInternal))
 		return
 	}
-	if len(all) == 0 {
-		// No account of the group serves the endpoint, now or after any
-		// cooldown: answer 404 rather than an overload the client retries.
-		if has, err := c.g.d.Accounts.GroupHasType(ctx, c.principal.Group.ID, c.routeKeys); err == nil && !has {
-			c.fail(errEndpointNotServed)
-			return
-		}
+	if len(all) == 0 && c.endpointUnserved(ctx) {
+		c.fail(errEndpointNotServed)
+		return
 	}
 	cands, verdict := c.eligibleAccounts(all)
 	// Every account offered is closed to the request by its configuration
@@ -90,11 +86,16 @@ func (c *call) dispatch(ctx context.Context) {
 	for attempts < c.attemptLimit() {
 		available, err := c.policyCandidates(ctx, cands)
 		if err != nil {
+			c.endFailurePolicy("no_eligible_account")
 			c.fail(fromCore(core.ErrUnavailable.WithMessage("account selection unavailable"), errTypeInternal))
+			c.finishSticky(ctx, 0, false)
 			return
 		}
 		ref, release, busy := c.pick(ctx, available, excluded)
 		if ref == nil {
+			if c.leaveRetry(ctx, attempts, excluded) {
+				continue
+			}
 			c.endFailurePolicy("no_eligible_account")
 			if ctx.Err() != nil {
 				// The client left, say while queueing for an account.
@@ -116,14 +117,14 @@ func (c *call) dispatch(ctx context.Context) {
 		if c.g.d.Limiter != nil {
 			admitted, err := c.admitRate(ref)
 			if err != nil {
-				c.unclaimBinding(ctx, ref.ID)
 				release()
-				c.fail(fromCore(core.ErrUnavailable.WithMessage("account limits unavailable").WithCause(err), errTypeInternal))
+				c.fail(c.admissionFailed(ctx, ref, err))
+				c.finishSticky(ctx, 0, false)
 				return
 			}
 			if !admitted {
 				release()
-				last = c.notAdmitted(ctx, ref, nil, excluded)
+				last = c.notAdmitted(ctx, ref, last, excluded)
 				continue
 			}
 		}
@@ -139,7 +140,7 @@ func (c *call) dispatch(ctx context.Context) {
 		}
 		attempts++
 		c.rec.Attempts = attempts
-		stickyAttempt := c.sticky != nil && c.sticky.hit && c.sticky.bound == ref.ID
+		stickyAttempt := c.stickyAttempt(ref.ID)
 		c.startObservationAttempt(ref)
 		c.beginFailureAttempt(ref)
 		begun := c.g.now()
@@ -193,18 +194,41 @@ func (c *call) dispatch(ctx context.Context) {
 	c.finishSticky(ctx, 0, false)
 }
 
+// endpointUnserved reports that no account of the group serves the endpoint,
+// now or after any cooldown: a 404 rather than an overload the client retries.
+func (c *call) endpointUnserved(ctx context.Context) bool {
+	has, err := c.g.d.Accounts.GroupHasType(ctx, c.principal.Group.ID, c.routeKeys)
+	return err == nil && !has
+}
+
+// admissionFailed ends a request whose admission to ref could not be decided
+// (HTTP and a WebSocket handshake alike): that is no refusal, and another
+// account would ask the same store.
+func (c *call) admissionFailed(ctx context.Context, ref *core.AccountRef, err error) *gwError {
+	c.unclaimBinding(ctx, ref.ID)
+	c.endFailurePolicy("no_eligible_account")
+	if c.sticky != nil && c.failureState.same == nil {
+		c.sticky.hit = 0
+	}
+	return fromCore(core.ErrUnavailable.WithMessage("account limits unavailable").WithCause(err), errTypeInternal)
+}
+
 // notAdmitted moves the request off ref, picked but then refused by its
-// limits, or whose admission failed with err (HTTP and a WebSocket handshake
-// alike), and is what the request answers when no other account serves it. A
+// limits (HTTP and a WebSocket handshake alike), and is what the request
+// answers when no other account serves it. A retry on ref keeps the answer
+// ref gave before, last, and leaves as its failure policy says (leaveRetry). A
 // refusal by the session's bound account is one more way for it to have no
 // room: under a stick rule the next pick ends the request (stickySession.refused).
-func (c *call) notAdmitted(ctx context.Context, ref *core.AccountRef, err error, excluded map[int64]bool) *gwError {
-	c.unclaimBinding(ctx, ref.ID)
+func (c *call) notAdmitted(ctx context.Context, ref *core.AccountRef, last *gwError, excluded map[int64]bool) *gwError {
 	excluded[ref.ID] = true
 	c.skipAccount(ref.ID, core.SchedRateLimited, "")
+	if c.failureState.same != nil {
+		return last
+	}
+	c.unclaimBinding(ctx, ref.ID)
 	if s := c.sticky; s != nil {
-		s.refused = err == nil && s.hit && s.bound == ref.ID && s.rule.OnFailure == onFailureStick
-		s.hit = false
+		s.refused = s.hit == ref.ID && s.rule.OnFailure == onFailureStick
+		s.hit = 0
 	}
 	return fromCore(core.ErrRateLimited.WithMessage("all accounts are busy or rate limited, please retry later"), errTypeNoAccount)
 }
@@ -220,11 +244,11 @@ func (c *call) notAdmitted(ctx context.Context, ref *core.AccountRef, err error,
 // connection limits full) keeps the binding: this request moves on, the
 // session's next one goes back to its account (CONTRACTS §157.9).
 func (c *call) failOver(ctx context.Context, ref *core.AccountRef, res attemptResult, excluded map[int64]bool, stickyAttempt bool) (stick bool) {
+	c.skipAccount(ref.ID, core.SchedAttemptFailed, attemptFailureDetail(res.err))
 	if c.failurePolicy != nil {
 		return false
 	}
 	excluded[ref.ID] = true
-	c.skipAccount(ref.ID, core.SchedAttemptFailed, attemptFailureDetail(res.err))
 	if stickyAttempt && c.sticky.rule.OnFailure == onFailureStick {
 		return true
 	}
@@ -260,7 +284,7 @@ func (c *call) sessionIdentity(own func(requestID string) string) string {
 // returns busy when candidates exist but none could be used right now.
 func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[int64]bool) (*core.AccountRef, func(), bool) {
 	exhausted := c.exhausted(ctx, cands, excluded)
-	if ref, release, _ := c.tryStickyBinding(ctx, cands, excluded, exhausted); ref != nil {
+	if ref, release := c.tryStickyBinding(ctx, cands, excluded, exhausted); ref != nil {
 		return ref, release, false
 	}
 	// The client left while queueing for its bound account.
@@ -477,7 +501,7 @@ func (c *call) finishPick(ctx context.Context, ref *core.AccountRef, release fun
 // its account and a token count do not read them; a failed read leaves none
 // out: admission has the last word.
 func (c *call) queuedAccounts(ctx context.Context) map[int64]int {
-	if c.tokenCounting() || c.failureState.sameID != 0 || (c.sticky != nil && c.sticky.bound != 0) || !c.gw.queueing() {
+	if c.tokenCounting() || c.failureState.same != nil || (c.sticky != nil && c.sticky.bound != 0) || !c.gw.queueing() {
 		return nil
 	}
 	waiting, err := c.g.d.Queue.Waiting(ctx)
@@ -488,24 +512,24 @@ func (c *call) queuedAccounts(ctx context.Context) map[int64]int {
 	return waiting
 }
 
-// tryStickyBinding honours this request's sticky binding once. ok reports
-// that a sticky binding was handled (hit or missed); ref is non-nil only on a
-// hit. A bound account that is absent from the schedulable set for this
-// request loses the binding unless it is merely cooling down.
-func (c *call) tryStickyBinding(ctx context.Context, cands []core.AccountRef, excluded map[int64]bool, exhausted map[int64]bool) (*core.AccountRef, func(), bool) {
+// tryStickyBinding honours this request's sticky binding once; the account is
+// nil when there is none to honour or it does not serve now. A bound account that
+// is absent from the schedulable set for this request loses the binding unless
+// it is merely cooling down.
+func (c *call) tryStickyBinding(ctx context.Context, cands []core.AccountRef, excluded map[int64]bool, exhausted map[int64]bool) (*core.AccountRef, func()) {
 	s := c.sticky
 	if s == nil || s.tried {
-		return nil, nil, false
+		return nil, nil
 	}
 	s.tried = true
 	if s.bound == 0 || excluded[s.bound] {
-		return nil, nil, true
+		return nil, nil
 	}
 	var bound *core.AccountRef
 	if i := slices.IndexFunc(cands, func(r core.AccountRef) bool { return r.ID == s.bound }); i >= 0 {
 		bound = &cands[i]
 	} else if bound = c.boundNow(ctx, s); bound == nil {
-		return nil, nil, true
+		return nil, nil
 	} else {
 		exhausted = c.exhausted(ctx, []core.AccountRef{*bound}, nil)
 	}
@@ -513,12 +537,12 @@ func (c *call) tryStickyBinding(ctx context.Context, cands []core.AccountRef, ex
 	// account's loss policy) keeps the binding; an exhausted rate window
 	// counts as "no free slot".
 	if !c.usable(ctx, bound) {
-		return nil, nil, true
+		return nil, nil
 	}
 	if exhausted[bound.ID] && c.stillExhausted(ctx, bound) {
 		c.skipAccount(bound.ID, core.SchedRateLimited, "")
 		s.refused = s.rule.OnFailure == onFailureStick
-		return nil, nil, true
+		return nil, nil
 	}
 	delete(exhausted, bound.ID)
 	claim := c.accountClaim(bound)
@@ -527,13 +551,13 @@ func (c *call) tryStickyBinding(ctx context.Context, cands []core.AccountRef, ex
 	claim.IgnoreQueue = claim.IgnoreQueue || c.ep.WebSocket()
 	release, v, w := c.waitForAccount(ctx, bound, claim, c.gw.queueStickyWait())
 	if w == waitGranted {
-		s.hit = true
-		return bound, release, true
+		s.hit = bound.ID
+		return bound, release
 	}
 	if w == waitUnavailable {
 		c.skipAccount(bound.ID, core.SchedNotSchedulable, "")
 		excluded[bound.ID] = true
-		return nil, nil, true
+		return nil, nil
 	}
 	c.skipAccount(bound.ID, skipReason(v), "")
 	// A request that queued for its account and could not get in (the
@@ -541,7 +565,7 @@ func (c *call) tryStickyBinding(ctx context.Context, cands []core.AccountRef, ex
 	// answers 429 whatever the rule: the session stays where its
 	// prompt cache is (2026-12-22).
 	s.refused = w.gaveUp() || s.rule.OnFailure == onFailureStick
-	return nil, nil, true
+	return nil, nil
 }
 
 // boundNow is the session's account when the request was not offered it but
@@ -707,7 +731,7 @@ func (c *call) accountSlots(ref *core.AccountRef) []core.SlotSpec {
 // request was just on had its turn: it does not queue behind others.
 func (c *call) accountClaim(ref *core.AccountRef) core.AccountClaim {
 	return core.AccountClaim{ID: c.rid + ":" + uuid.NewString(), AccountID: ref.ID, Slots: c.accountSlots(ref),
-		IgnoreQueue: c.failureState.sameID == ref.ID}
+		IgnoreQueue: c.failureState.same != nil && c.failureState.same.ID == ref.ID}
 }
 
 // acquireAccount takes ref's slots unless one is full or the room belongs to

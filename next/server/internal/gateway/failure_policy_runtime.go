@@ -20,7 +20,7 @@ type failureState struct {
 	accountResult   string
 	retryAfter      string
 	unsafeTransport bool
-	sameID          int64
+	same            *core.AccountRef // the account the next attempt retries, nil = any
 	sameRetries     map[int64]int
 	retrySlots      map[int64]int
 	accountProxies  map[int64]int64
@@ -157,8 +157,8 @@ func (c *call) classifyFailure(ctx context.Context, accountID int64, status int,
 
 // policyCandidates refreshes the account list (status, cooldowns) before
 // every attempt; it does not run the availability check again - the guard
-// does, per attempt. A same-account retry never silently turns into a
-// different-account retry when the account is gone.
+// does, per attempt. A same-account retry is offered its account only; when
+// that cannot take it, leaveRetry goes on as the policy says.
 func (c *call) policyCandidates(ctx context.Context, original []core.AccountRef) ([]core.AccountRef, error) {
 	if c.failurePolicy == nil {
 		return original, nil
@@ -181,7 +181,7 @@ func (c *call) policyCandidates(ctx context.Context, original []core.AccountRef)
 			continue
 		}
 		delete(allowed, ref.ID)
-		if s.sameID != 0 && ref.ID != s.sameID {
+		if s.same != nil && ref.ID != s.same.ID {
 			c.skipAccount(ref.ID, core.SchedFailurePolicy, "same_account")
 			continue
 		}
@@ -306,7 +306,7 @@ func (c *call) planAvailabilityFailure(ctx context.Context, ref *core.AccountRef
 		return res
 	}
 	s.preserveSticky = true
-	s.sameID = 0
+	s.same = nil
 	excluded[ref.ID] = true
 	c.leaveSession(ctx, ref)
 	c.finishFailureDecision(ref, attempts, firstNonEmpty(res.err.NeutralReason, errTypeModelAvailability))
@@ -367,7 +367,7 @@ func (c *call) prepareRetry(ctx context.Context, ref *core.AccountRef, action st
 		if s.sameRetries == nil {
 			s.sameRetries = map[int64]int{}
 		}
-		s.sameID = ref.ID
+		s.same = ref
 		s.sameRetries[ref.ID]++
 		// The request is admitted on this account again: its own session,
 		// counted at each admission (CONTRACTS §71.2), leaves first, so that
@@ -388,11 +388,30 @@ func (c *call) prepareRetry(ctx context.Context, ref *core.AccountRef, action st
 	}
 	c.leaveSession(ctx, ref)
 	s.preserveSticky = action == failureSwitch
-	s.sameID = 0
+	s.same = nil
 	excluded[ref.ID] = true
 	s.sameProxy = s.sameProxy || s.decision.Egress == "same_proxy"
 	s.proxyOnly = s.proxyOnly || s.decision.Egress == "proxy_only"
 	return ""
+}
+
+// leaveRetry moves a request off the account its retry was to go to, which has
+// no room or refuses it now, where the policy goes on after the last retry on
+// an account. False when it goes nowhere: the request ends with what the
+// account answered before.
+func (c *call) leaveRetry(ctx context.Context, attempts int, excluded map[int64]bool) bool {
+	s := &c.failureState
+	if s.same == nil {
+		return false
+	}
+	action := s.decision.ExhaustedAction
+	if c.retryBlocked(ctx, attemptResult{kind: attemptFailover}, attempts, action) != "" || c.prepareRetry(ctx, s.same, action, excluded) != "" {
+		return false
+	}
+	s.decision.Action = action
+	s.events[len(s.events)-1].Action = action
+	c.endFailurePolicy("retry_scheduled")
+	return true
 }
 
 func (c *call) waitForRetry(ctx context.Context, attempts int) string {
