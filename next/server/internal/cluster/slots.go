@@ -209,34 +209,37 @@ func (s *Slots) InUse(ctx context.Context, kind string, id int64) (int, error) {
 	return countSlotsScript.Run(ctx, s.rdb, []string{SlotKey(kind, id)}, sharedClockOverride(s.opts.Now)).Int()
 }
 
-// InUseMany counts unexpired slots for multiple (kind, id) pairs using Redis pipeline.
+// InUseMany counts the unexpired slots of kind of each of ids.
 func (s *Slots) InUseMany(ctx context.Context, kind string, ids []int64) (map[int64]int, error) {
-	if len(ids) == 0 {
-		return map[int64]int{}, nil
+	return inUseBy(ctx, s.count, kind, ids)
+}
+
+// count reads how many unexpired slots each of refs has. The clock is read
+// once, before: a script per key, reading its own, costs ten times the count.
+func (s *Slots) count(ctx context.Context, refs []slotRef) ([]int, error) {
+	if len(refs) == 0 {
+		return nil, nil
 	}
-	keys := make([]string, len(ids))
-	for i, id := range ids {
-		keys[i] = SlotKey(kind, id)
+	now, err := sharedNow(ctx, s.rdb, s.opts.Now)
+	if err != nil {
+		return nil, err
 	}
-	cmds := make([]*redis.Cmd, len(keys))
-	_, err := s.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
-		for i, key := range keys {
-			cmds[i] = countSlotsScript.Eval(ctx, p, []string{key}, sharedClockOverride(s.opts.Now))
+	unexpired := "(" + strconv.FormatInt(now, 10)
+	cmds := make([]*redis.IntCmd, len(refs))
+	_, err = s.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+		for i, r := range refs {
+			cmds[i] = p.ZCount(ctx, SlotKey(r.kind, r.id), unexpired, "+inf")
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	result := make(map[int64]int, len(ids))
+	out := make([]int, len(refs))
 	for i, cmd := range cmds {
-		count, err := cmd.Int()
-		if err != nil {
-			return nil, err
-		}
-		result[ids[i]] = count
+		out[i] = int(cmd.Val())
 	}
-	return result, nil
+	return out, nil
 }
 
 // Reclaim removes slots held by nodes that are no longer alive, plus

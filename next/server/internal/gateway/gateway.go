@@ -44,7 +44,7 @@ type Deps struct {
 	Auth        core.APIKeyAuthenticator
 	Pricer      core.Pricer
 	Balance     core.BalanceGate
-	Slots       core.Slots
+	Slots       core.PickSlots
 	// Queue hands out the accounts' slots (docs/GATEWAY-CONCURRENCY-DESIGN.md §3.6).
 	Queue    core.AccountQueue
 	Accounts core.AccountDirectory

@@ -817,6 +817,10 @@ func (s *fakeSlots) InUseMany(_ context.Context, kind string, ids []int64) (map[
 	return result, nil
 }
 
+func (s *fakeSlots) InUseNow(ctx context.Context, kind string, ids []int64) (map[int64]int, error) {
+	return s.InUseMany(ctx, kind, ids)
+}
+
 // fakeQueue admits through fakeSlots, one slot after the other, and keeps its
 // waiters in no order: the order is the cluster's (account_fifo_test.go runs
 // the real queue).
@@ -1270,7 +1274,7 @@ type env struct {
 	accounts  *fakeAccounts
 	slots     *fakeSlots
 	queue     *fakeQueue
-	cslots    core.Slots        // the cluster's Slots on mr (withClusterSlots), else slots
+	cslots    core.PickSlots    // the cluster's Slots on mr (withClusterSlots), else slots
 	cqueue    core.AccountQueue // the cluster's queue over cslots, else queue
 	settler   *fakeSettler
 	pricer    *fakePricer
@@ -1344,7 +1348,7 @@ func newEnv(t *testing.T, opts ...envOpt) *env {
 	}
 	e.gw = New(Deps{
 		Redis: e.rdb, Registry: e.reg, Node: fakeNode{}, Auth: e.auth, Pricer: e.pricer, Balance: e.balance,
-		Slots: cmp.Or[core.Slots](e.cslots, e.slots), Queue: cmp.Or[core.AccountQueue](e.cqueue, e.queue), Accounts: e.accounts, Settler: e.settler,
+		Slots: cmp.Or[core.PickSlots](e.cslots, e.slots), Queue: cmp.Or[core.AccountQueue](e.cqueue, e.queue), Accounts: e.accounts, Settler: e.settler,
 		KeyWindows: ratelimit.NewMinute(e.rdb, "apikey"),
 		Config:     &config.Config{AllowPrivateUpstream: true}, Converters: e.conv,
 		Environment: fakeEnvironment{global: e.envGlobal},

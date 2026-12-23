@@ -258,3 +258,28 @@ func TestSharedConcurrentUse(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// Peek tells the kept value, however old, and reads nothing.
+func TestSharedPeek(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loads := 0
+		s := NewShared(LiveAge, func(_ context.Context, keys []int) ([]int, error) {
+			loads++
+			return keys, nil
+		})
+		if v, ok := s.Peek(1); ok || v != 0 {
+			t.Fatal(v, ok)
+		}
+		if _, err := s.Get(t.Context(), []int{1}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * LiveAge)
+		if v, ok := s.Peek(1); !ok || v != 1 || loads != 1 {
+			t.Fatal(v, ok, loads)
+		}
+		s.Invalidate(1)
+		if _, ok := s.Peek(1); ok {
+			t.Fatal("kept after Invalidate")
+		}
+	})
+}

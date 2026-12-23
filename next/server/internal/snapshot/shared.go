@@ -58,6 +58,17 @@ func (s *Shared[K, V]) Fresh(ctx context.Context, keys []K) ([]V, error) {
 	return s.readSince(ctx, keys, time.Now())
 }
 
+// Peek returns the value kept for k, of any age, without reading it.
+func (s *Shared[K, V]) Peek(k K) (v V, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	e := s.entries[k]
+	if e == nil || e.at.IsZero() {
+		return v, false
+	}
+	return e.val, true
+}
+
 // Invalidate drops the values of keys; a read already begun does not keep its
 // own.
 func (s *Shared[K, V]) Invalidate(keys ...K) {

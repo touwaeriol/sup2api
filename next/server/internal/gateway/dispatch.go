@@ -310,17 +310,13 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 		c.balance.recorded = true // failover orders again without recording
 	}
 	pool = append(pool, waitedFor...)
-	for i := range pool {
-		ref := pool[i]
-		if !c.usable(ctx, &ref) {
-			c.skipAccount(ref.ID, core.SchedConversionRefused, "")
-			continue
-		}
-		release, v := c.acquireAccount(ctx, &ref)
-		if v == core.AdmissionGranted {
-			return c.finishPick(ctx, &ref, release, cands, excluded)
-		}
-		c.skipAccount(ref.ID, skipReason(v), "")
+	ref, release, skipped := c.tryAccounts(ctx, pool, pool, c.g.d.Slots.InUseMany)
+	if ref == nil && len(skipped) > 0 {
+		// One of them may have just got room: only what is full now is busy.
+		ref, release, _ = c.tryAccounts(ctx, skipped, pool, c.g.d.Slots.InUseNow)
+	}
+	if ref != nil {
+		return c.finishPick(ctx, ref, release, cands, excluded)
 	}
 	// Busy only when an account that could serve the request is full, queued
 	// for or rate limited, not when every one was refused for its conversion.
@@ -337,6 +333,75 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 		}
 	}
 	return nil, nil, true
+}
+
+// slotCounts reads the slots of kind in use of each of ids.
+type slotCounts func(ctx context.Context, kind string, ids []int64) (map[int64]int, error)
+
+// tryAccounts takes the first account of tries, in order, that has room. Once
+// one was refused it passes over those inUse finds full and returns them;
+// when that cannot be read it tries every account. It asks for all of pool,
+// not only what is left to try: requests that ask for the same accounts at
+// once share one read.
+func (c *call) tryAccounts(ctx context.Context, tries, pool []core.AccountRef, inUse slotCounts) (*core.AccountRef, func(), []core.AccountRef) {
+	var skipped []core.AccountRef
+	var full map[int64]bool
+	asked := false
+	for i := range tries {
+		ref := &tries[i]
+		if !c.usable(ctx, ref) {
+			c.skipAccount(ref.ID, core.SchedConversionRefused, "")
+			continue
+		}
+		if full[ref.ID] {
+			c.skipAccount(ref.ID, core.SchedConcurrencyFull, "")
+			skipped = append(skipped, *ref)
+			continue
+		}
+		release, v := c.acquireAccount(ctx, ref)
+		if v == core.AdmissionGranted {
+			picked := *ref // not to keep the pool while the request runs
+			return &picked, release, skipped
+		}
+		c.skipAccount(ref.ID, skipReason(v), "")
+		if !asked && i+1 < len(tries) {
+			asked = true
+			full = c.fullAccounts(ctx, pool, inUse)
+			skipped = make([]core.AccountRef, 0, len(full))
+		}
+	}
+	return nil, nil, skipped
+}
+
+// fullAccounts are the accounts of pool with a slot the call's model needs at
+// its cap, by inUse; none when that cannot be read.
+func (c *call) fullAccounts(ctx context.Context, pool []core.AccountRef, inUse slotCounts) map[int64]bool {
+	capped := map[string][]int64{}
+	limits := map[string][]int{}
+	for i := range pool {
+		for _, s := range c.accountSlots(&pool[i]) {
+			if s.Limit <= 0 {
+				continue
+			}
+			capped[s.Kind] = append(capped[s.Kind], pool[i].ID)
+			limits[s.Kind] = append(limits[s.Kind], s.Limit)
+		}
+	}
+	full := map[int64]bool{}
+	for kind, ids := range capped {
+		used, err := inUse(ctx, kind, ids)
+		if err != nil {
+			slog.WarnContext(ctx, "gateway: read slots in use", "kind", kind, "err", err)
+			return nil
+		}
+		for i, id := range ids {
+			if used[id] < limits[kind][i] {
+				continue
+			}
+			full[id] = true
+		}
+	}
+	return full
 }
 
 // orderPool sorts the pool by priority, higher first, then by route grade,

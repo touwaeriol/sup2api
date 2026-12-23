@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/tidwall/gjson"
 
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/cluster"
@@ -15,13 +16,19 @@ import (
 )
 
 // withClusterQueue runs the gateway on the cluster's Slots and account queue
-// over the env's Redis; every account takes one request at a time.
+// over the env's Redis as app gives them to it; every account takes one request at a time.
 func withClusterQueue(e *env) {
-	slots := cluster.NewSlots(e.rdb, fakeNode{}, cluster.SlotOptions{})
-	e.cslots, e.cqueue = slots, cluster.NewAccountQueue(slots)
+	e.cslots, e.cqueue = clusterQueue(e.rdb, fakeNode{})
 	for _, id := range []int64{1, 2, 3} {
 		e.accounts.set(id, func(acc *core.Account) { acc.MaxConcurrency = 1 })
 	}
+}
+
+// clusterQueue is the slots and the queue of a gateway on node.
+func clusterQueue(rdb *redis.Client, node core.Node) (*cluster.SharedSlots, *cluster.SharedQueue) {
+	slots := cluster.NewSlots(rdb, node, cluster.SlotOptions{})
+	shared := slots.Shared()
+	return shared, cluster.NewAccountQueue(slots).Shared(shared)
 }
 
 // occupy takes account id's only slot outside the gateway; the returned
@@ -78,7 +85,7 @@ func (e *env) assertIdle() {
 	e.t.Helper()
 	ctx := context.Background()
 	ids := []int64{1, 2, 3}
-	inUse, err := e.cslots.InUseMany(ctx, "account", ids)
+	inUse, err := e.cslots.InUseNow(ctx, "account", ids)
 	if err != nil {
 		e.t.Fatal(err)
 	}

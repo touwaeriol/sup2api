@@ -1019,9 +1019,11 @@ POST `/accounts/:id/test`（`account:test` / `account:own:test`）：
 
 ### 18.2 调度顺序（ARCHITECTURE 6.2 更新）
 
-候选账号 = 分组内 `active` 且 `schedulable` 的账号 ∩ 账号类型能服务该端点（原生或经转换） ∩ 账号在该入站协议下提供请求的模型（§110：转换默认关闭，在账号上对全部模型或按模型开放；声明协议可按账号、按模型关闭） ∩ `models` 为空或含请求模型 ∩ 未冷却 ∩ 未达 rpm/tpm/spm 上限（含模型列表，§68.2、§71.3）。粘性绑定的账号仍然优先；其余按 `priority` 降序（数值大的先用），同优先级按 `weight` 加权随机；逐个获取并发槽位，失败切换时跳过已试过的账号。
+候选账号 = 分组内 `active` 且 `schedulable` 的账号 ∩ 账号类型能服务该端点（原生或经转换） ∩ 账号在该入站协议下提供请求的模型（§110：转换默认关闭，在账号上对全部模型或按模型开放；声明协议可按账号、按模型关闭） ∩ `models` 为空或含请求模型 ∩ 未冷却 ∩ 未达 rpm/tpm/spm 上限（含模型列表，§68.2、§71.3）。粘性绑定的账号仍然优先；其余按 `priority` 降序（数值大的先用），同优先级按 `weight` 加权随机；按这个顺序获取并发槽位，失败切换时跳过已试过的账号。
 
-选号读的冷却和 rpm/tpm/会话用量由同一节点的请求共用，最多是 200 毫秒前的状态（`snapshot.LiveAge`，§167.7）。它们只影响先试哪个账号；能不能用仍由 Redis 脚本实时判断，不会超上限。本节点设置或解除的冷却立即生效；别的节点设置的冷却最多晚 200 毫秒知道，可能多撞一次上游错误，再照常换号。请求间隔超过 200 毫秒时每次都读到最新状态。
+**满号跳过（2026-12-23，讨论串 #104）**：第一次占位就成功的请求不读在用数。第一次被拒后读一次候选的在用数（同节点请求共用，最多旧 200 毫秒，§167.7），之后已知满的账号（账号并发上限，或请求模型所在列表的上限）不再去占位，调度记录仍是 `concurrency_full`。一轮没拿到、又有跳过的账号时，用调用之后才读的在用数（`core.PickSlots.InUseNow`）对跳过的账号再来一轮，仍拿不到才算忙（429，或去兜底排队），所以旧数据不会造成误报。在用数读不到时退回逐个占位。能不能用始终由占位脚本决定；有人排队的账号仍排在最后。
+
+选号读的冷却、rpm/tpm/会话用量、在用数和排队名单由同一节点的请求共用，最多是 200 毫秒前的状态（`snapshot.LiveAge`，§167.7）。它们只影响先试哪个账号；能不能用仍由 Redis 脚本实时判断，不会超上限。本节点设置或解除的冷却立即生效；别的节点设置的冷却最多晚 200 毫秒知道，可能多撞一次上游错误，再照常换号。请求间隔超过 200 毫秒时每次都读到最新状态。
 
 排序用的 `priority` / `weight` **可能已被插件为本次请求改写**（§24：粘性绑定不服务的挑选（未命中，或绑定账号失败后的切换）会先过一遍 `SchedulerService.RankAccounts`，`weight=0` 的账号本次不用）。候选集合的筛选、并发槽位、限流、冷却仍完全由核心把关，插件改不到。
 
@@ -6163,7 +6165,7 @@ PATCH `/users/:id` 只有改密码、邮箱时要 proof；PUT `/me/password` 先
 
 - 和权重一样只作用于粘性不命中的挑选（新会话、无粘性规则的请求、绑定账号失败后的换号，HTTP 与 WebSocket 每一轮相同）；粘性命中、`count_tokens` 不读不算；已绑定的会话不迁移。
 - 每个请求在第一次不走绑定的挑选时读一次，失败换号复用同一份读数。2026-11-12 起均衡永远开启，每次不走绑定的挑选都读一次 Redis（之前默认值下不读）；能用的候选（经转换路由过滤后）只有一个时不读，单个账号没有可比较的对象。RPM/TPM/会话读 `AccountLimiter.Usage`（账号与其命中的模型列表：RPM、TPM 是近 60 秒窗口，会话是各自会话周期内的会话数；只按模型比较且未开上限负载时不读），按模型时再读 `AccountLimiter.ModelUsage`（每个请求模型本来就单独计数、不设上限的 `md:<model>` 窗口，会话周期跟随账号）；并发读 `Slots.InUseMany`（kind `account`，列表为 `core.ModelLimitSlots(key)`，按模型为 `core.ModelSlots(model)`，几种并行读）。没设 TPM 上限的账号，以及按模型比较时（`md:<model>` 不设上限、不预留），TPM 在请求结束时才计入，有滞后。
-- RPM/TPM/会话的读数由同一节点的请求共用，最多是 200 毫秒前的（§167.7）；控制台和统计的读数不共用。
+- RPM/TPM/会话和并发的读数由同一节点的请求共用，最多是 200 毫秒前的（§167.7）；控制台和统计的读数不共用。
 - 会话指标（2026-11-11）：用 §71 已有的会话数（账号的 `rate_usage.sessions`、模型列表的 `rate_usage.models[].sessions`，按模型比较时是 `md:<model>` 层的会话数），不新增计数、不新增 Redis key。
   - 它是会话周期内被准入过的会话数，不是进行中的会话数（§71.1）。没有粘性键的请求每个算一个会话，WebSocket 连接算一个（§71.2），所以没配粘性规则的分组，会话数接近周期内的请求数。
   - 会话在准入时计数（和 RPM 同一个脚本），没有 TPM 那样的滞后。
@@ -11628,10 +11630,14 @@ var ErrKVCASUnsupported = errors.New("pluginsdk: KV compare-and-swap is not supp
 |---|---|---|
 | 冷却（`account.Service.coolingDown`，`Candidates`、`Resting` 用） | 账号 ID | 设置冷却、解除冷却、删除账号、清理插件账号之后 |
 | 用量（`ratelimit.Minute.Shared()`，经 `account.Limiter.Shared()`） | （账号 ID，计数器 `Sub`，会话周期），不含上限值，所以改上限立即生效 | 准入脚本拒绝之后；失败的尝试退回会话名额（`ReleaseSession`）或整笔 TPM 预占（`Settle(hold, 0)`）之后，否则同账号重试会被自己刚退回的名额挡住 |
+| 在用数（`cluster.Slots.Shared()`，2026-12-23） | （槽位 kind，账号 ID） | 占位被拒为“满”，而保留的在用数都显示有空位时。在用数本来就显示满，或还没读到时不丢：全满时每次拒绝都丢，会让请求互相重读 |
+| 排队名单（`cluster.AccountQueue.Shared(slots)`，2026-12-23） | 整个名单一个值 | 本节点有请求入队，或排到后离队。别的节点的变化最多晚 200 毫秒看到，顺序仍由占位脚本把关 |
 
-`Settle(hold, 0)` 靠 `core.RateHoldItem.SPMWindow` 找到要丢的键。`IsCoolingDown` 每次精确读取。`app` 只把 `Limiter.Shared()` 交给网关；控制台、统计、后台任务用原来的 `Limiter`，不共用。
+`Settle(hold, 0)` 靠 `core.RateHoldItem.SPMWindow` 找到要丢的键。`IsCoolingDown` 每次精确读取。`app` 只把 `Limiter.Shared()`、`Slots.Shared()`、`Queue.Shared(slots)` 交给网关；控制台、统计、API Key 列表、后台任务用原来的实现，不共用。
 
-测试：`snapshot/shared_test.go`（上面每条规则）、`ratelimit/shared_test.go`、`account/shared_test.go`（1000 个账号、100 个并发请求，冷却与每组计数器各只读一次；本节点的冷却立即生效）。
+网关的槽位接口是 `core.PickSlots`（`Slots` 加 `InUseNow`）：`InUseMany` 可能漏掉刚发生的变化，用来决定先试谁；`InUseNow` 只认调用之后开始的读取（`Fresh`，同时来的请求合用），用来确认都满了。`InUseMany` 的读法也换了（所有调用方，结果不变）：先取一次 Redis 时间，再用一个管道批量 `ZCOUNT`，不再每个账号执行一次脚本。`Peek(key)` 只看保留的值，不读取，供占位被拒时判断在用数是否有错。
+
+测试：`snapshot/shared_test.go`（上面每条规则）、`ratelimit/shared_test.go`、`account/shared_test.go`（1000 个账号、100 个并发请求，冷却与每组计数器各只读一次；本节点的冷却立即生效）、`cluster/shared_test.go`、`gateway/pick_full_test.go`（全满时的占位和读取次数、别的节点刚释放的名额、两个节点不超上限、在用数读不到）。
 
 ## 168. API Key 鉴权的节点缓存与 `apikey:changed` 失效（2026-12-16，讨论串 #66 优化②；无迁移，可滚动；插件协议（4）、Host API（11）不变；改契约：`internal/core` 加 `APIKeyChange`、`APIKeyInvalidator`、`InvalidateAPIKeys`、广播频道 `ChannelAPIKeyChanged`（`apikey:changed`））
 
