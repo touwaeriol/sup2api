@@ -22,6 +22,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
+	"github.com/Sub2API-Devs/sup2api/next/server/internal/snapshot"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/x"
 )
 
@@ -53,6 +54,8 @@ type Minute struct {
 	scope string
 	// Now replaces Redis TIME in tests.
 	Now func() time.Time
+	// shared serves the reads of a Shared copy; nil reads Redis every time.
+	shared *snapshot.Shared[Limits, counts]
 }
 
 // Limits are a subject's caps; 0 = unlimited. Requests and tokens are counted
@@ -95,6 +98,39 @@ func NewMinute(rdb redis.UniversalClient, scope string) *Minute {
 	return &Minute{rdb: rdb, scope: scope}
 }
 
+// Shared is m for the readers of a busy path: the counters they read are at
+// most snapshot.LiveAge old and read once for all of them. Admissions and
+// settlements still run in Redis, one by one.
+func (m *Minute) Shared() *Minute {
+	s := *m
+	s.shared = snapshot.NewShared(snapshot.LiveAge, func(ctx context.Context, sets []Limits) ([]counts, error) {
+		return s.load(ctx, sets, "")
+	})
+	return &s
+}
+
+// counters names the counters of l, without its caps: a changed cap applies
+// to the counts already read.
+func (l Limits) counters() Limits {
+	return Limits{ID: l.ID, Sub: l.Sub, SPMWindow: l.sessionWindow()}
+}
+
+func countersOf(sets []Limits) []Limits {
+	out := make([]Limits, len(sets))
+	for i, l := range sets {
+		out[i] = l.counters()
+	}
+	return out
+}
+
+// forget drops the shared counts of sets, found or made wrong by this node.
+func (m *Minute) forget(sets []Limits) {
+	if m.shared == nil {
+		return
+	}
+	m.shared.Invalidate(countersOf(sets)...)
+}
+
 // Key is the Redis key of the kind (Requests, Tokens) counters of the
 // subject.
 func Key(scope string, id int64, kind string) string {
@@ -126,15 +162,18 @@ func (m *Minute) keys(l Limits) []string {
 	return []string{SubKey(m.scope, l.ID, l.Sub, Requests), SubKey(m.scope, l.ID, l.Sub, Tokens), counts, members}
 }
 
-func (m *Minute) now(ctx context.Context) (time.Time, error) {
+// clock is ARGV[1] of every script: the test clock in ms, 0 for the script's
+// own TIME, which saves asking Redis for it first.
+func (m *Minute) clock() int64 {
 	if m.Now != nil {
-		return m.Now(), nil
+		return m.Now().UnixMilli()
 	}
-	return m.rdb.Time(ctx).Result()
+	return 0
 }
 
-// segments is the prelude of every script, whose ARGV[1] is the Redis time
-// in ms. A script reads all it needs before it writes.
+// segments is the prelude of every script, whose ARGV[1] is clock. A script
+// reads all it needs before it writes.
+//   - now is the time in ms of the whole script.
 //   - span gives, for a window of w ms, the segment holding ms (default now),
 //     the segment length and the TTL of the window's keys: the window and one
 //     segment, as long as the newest segment counts.
@@ -151,6 +190,10 @@ func (m *Minute) now(ctx context.Context) (time.Time, error) {
 var segments = `
 local SEGMENTS=` + strconv.Itoa(Segments) + `
 local now=tonumber(ARGV[1])
+if now==0 then
+  local t=redis.call('TIME')
+  now=tonumber(t[1])*1000+math.floor(tonumber(t[2])/1000)
+end
 local function int(n) return string.format('%.0f',n) end
 local function span(w,ms)
   local len=w/SEGMENTS
@@ -197,15 +240,15 @@ end
 
 // admit checks every set of caps and, when all pass, counts one request in
 // each of them. KEYS: per set its requests, tokens, session counts and
-// session members keys. ARGV: now ms, rate window ms, session ("" = none),
+// session members keys. ARGV: clock, rate window ms, session ("" = none),
 // 1 when the session is remembered, then per set rpm, tpm, spm, session
 // window ms and the tokens to reserve. A set passes RPM below its cap and TPM
 // while its tokens plus the reservation (at least 1) fit the cap. A
 // remembered session seen in the set's session window passes its spm and
 // moves to the current segment; any other session passes while the set
 // counts fewer sessions than spm. Without a session spm is not checked and
-// no session is counted. A refusal counts nothing and returns {0, ms until
-// the set would pass}.
+// no session is counted. It returns {1, the ms it was admitted at}; a refusal
+// counts nothing and returns {0, ms until the set would pass}.
 var admit = redis.NewScript(segments + `
 local cur,len,ttl=span(tonumber(ARGV[2]))
 local session=ARGV[3]
@@ -250,10 +293,10 @@ for i=0,#KEYS/4-1 do
     end
   end
 end
-return {1}`)
+return {1,now}`)
 
 // settle replaces reservations by what the request really used. KEYS: the
-// tokens keys. ARGV: now ms, rate window ms, the ms the request was admitted
+// tokens keys. ARGV: clock, rate window ms, the ms the request was admitted
 // at, actual tokens, then per key the tokens reserved there. A reservation
 // still in the window is replaced in its own segment. One that already left
 // (a stream longer than the window) was counted for the whole window, so only
@@ -275,7 +318,7 @@ return 1`)
 
 // readWindows returns, per set, the requests, tokens and sessions of its
 // windows and 1 when it remembers session in its session window. KEYS: as
-// admit. ARGV: now ms, rate window ms, session ("" = none), then per set its
+// admit. ARGV: clock, rate window ms, session ("" = none), then per set its
 // session window ms.
 var readWindows = redis.NewScript(segments + `
 local cur=span(tonumber(ARGV[2]))
@@ -295,7 +338,7 @@ return out`)
 // while inside the window, counts one session less. A remembered session
 // also leaves the members; one counted once was seen in the segment of the
 // ms it was admitted at. KEYS: per set its session counts and members keys.
-// ARGV: now ms, session, the ms a session counted once was admitted at (0 =
+// ARGV: clock, session, the ms a session counted once was admitted at (0 =
 // remembered), then per set its session window ms.
 var release = redis.NewScript(segments + `
 local session=ARGV[2]
@@ -344,24 +387,20 @@ func (m *Minute) ReserveAll(ctx context.Context, sets []Limits, session Session,
 	if m.rdb == nil || len(sets) == 0 {
 		return core.RateHold{}, true, 0, nil
 	}
-	now, err := m.now(ctx)
-	if err != nil {
-		return core.RateHold{}, false, 0, err
-	}
 	remember := 0
 	if !session.Once {
 		remember = 1
 	}
-	hold := core.RateHold{Subject: sets[0].ID, At: now, Items: make([]core.RateHoldItem, len(sets))}
+	hold := core.RateHold{Subject: sets[0].ID, Items: make([]core.RateHoldItem, len(sets))}
 	keys := make([]string, 0, 4*len(sets))
 	args := make([]any, 0, 4+5*len(sets))
-	args = append(args, now.UnixMilli(), rateWindow.Milliseconds(), session.Key, remember)
+	args = append(args, m.clock(), rateWindow.Milliseconds(), session.Key, remember)
 	for i, l := range sets {
 		reserve := int64(0)
 		if l.TPM > 0 && tokens > 0 {
 			reserve = min(tokens, l.TPM)
 		}
-		hold.Items[i] = core.RateHoldItem{Sub: l.Sub, Tokens: reserve}
+		hold.Items[i] = core.RateHoldItem{Sub: l.Sub, SPMWindow: l.sessionWindow(), Tokens: reserve}
 		keys = append(keys, m.keys(l)...)
 		args = append(args, l.RPM, l.TPM, l.SPM, l.sessionMs(), reserve)
 	}
@@ -369,13 +408,12 @@ func (m *Minute) ReserveAll(ctx context.Context, sets []Limits, session Session,
 	if err != nil {
 		return core.RateHold{}, false, 0, err
 	}
-	if len(res) > 0 && res[0] == 1 {
+	if res[0] == 1 {
+		hold.At = time.UnixMilli(res[1])
 		return hold, true, 0, nil
 	}
-	retry := time.Second
-	if len(res) == 2 {
-		retry = max((time.Duration(res[1])*time.Millisecond + time.Second - 1).Truncate(time.Second), time.Second)
-	}
+	m.forget(sets)
+	retry := max((time.Duration(res[1])*time.Millisecond + time.Second - 1).Truncate(time.Second), time.Second)
 	return core.RateHold{}, false, retry, nil
 }
 
@@ -394,19 +432,24 @@ func (m *Minute) Settle(ctx context.Context, hold core.RateHold, actual int64) {
 	if !reserved && actual <= 0 {
 		return
 	}
-	now, err := m.now(ctx)
-	if err != nil {
-		slog.WarnContext(ctx, "ratelimit: read shared time", "scope", m.scope, "id", hold.Subject, "err", err)
-		return
-	}
 	args := make([]any, 0, 4+len(hold.Items))
-	args = append(args, now.UnixMilli(), rateWindow.Milliseconds(), hold.At.UnixMilli(), max(actual, 0))
+	args = append(args, m.clock(), rateWindow.Milliseconds(), hold.At.UnixMilli(), max(actual, 0))
 	for _, item := range hold.Items {
 		args = append(args, item.Tokens)
 	}
 	if err := settle.Run(ctx, m.rdb, keys, args...).Err(); err != nil {
 		slog.WarnContext(ctx, "ratelimit: settle tokens", "scope", m.scope, "id", hold.Subject, "err", err)
 	}
+	if actual > 0 {
+		return
+	}
+	// Given back whole, by a failed attempt: its retry on the same subject
+	// must not be refused for the tokens it held itself.
+	sets := make([]Limits, len(hold.Items))
+	for i, item := range hold.Items {
+		sets[i] = Limits{ID: hold.Subject, Sub: item.Sub, SPMWindow: item.SPMWindow}
+	}
+	m.forget(sets)
 }
 
 // AddTokens counts the tokens of a finished response admitted without a
@@ -433,20 +476,18 @@ func (m *Minute) ReleaseSession(ctx context.Context, sets []Limits, session Sess
 	if session.Once {
 		once = at.UnixMilli()
 	}
-	now, err := m.now(ctx)
-	if err == nil {
-		keys := make([]string, 0, 2*len(sets))
-		args := make([]any, 0, 3+len(sets))
-		args = append(args, now.UnixMilli(), session.Key, once)
-		for _, l := range sets {
-			keys = append(keys, m.keys(l)[2:]...)
-			args = append(args, l.sessionMs())
-		}
-		err = release.Run(ctx, m.rdb, keys, args...).Err()
+	keys := make([]string, 0, 2*len(sets))
+	args := make([]any, 0, 3+len(sets))
+	args = append(args, m.clock(), session.Key, once)
+	for _, l := range sets {
+		keys = append(keys, m.keys(l)[2:]...)
+		args = append(args, l.sessionMs())
 	}
-	if err != nil {
+	if err := release.Run(ctx, m.rdb, keys, args...).Err(); err != nil {
 		slog.WarnContext(ctx, "ratelimit: release session", "scope", m.scope, "id", sets[0].ID, "err", err)
 	}
+	// A retry on the same subject must not be refused for its own session.
+	m.forget(sets)
 }
 
 // Usage returns the counters of ids.
@@ -471,7 +512,7 @@ func (m *Minute) UsageOf(ctx context.Context, sets []Limits) ([]core.RateUsage, 
 	if m.rdb == nil || len(sets) == 0 {
 		return make([]core.RateUsage, len(sets)), nil
 	}
-	wins, err := m.read(ctx, sets, "")
+	wins, err := m.read(ctx, sets)
 	if err != nil {
 		return nil, err
 	}
@@ -486,6 +527,16 @@ func (m *Minute) UsageOf(ctx context.Context, sets []Limits) ([]core.RateUsage, 
 // session (Key "" = none): a set at its SPM refuses a session it does not
 // hold. Sets without caps are never read.
 func (m *Minute) Reached(ctx context.Context, limits []Limits, session Session) (map[int64]bool, error) {
+	return m.reached(ctx, limits, session, m.read)
+}
+
+// ReachedNow is Reached by counters read after the call, which on a Shared
+// copy the callers of the moment still read together.
+func (m *Minute) ReachedNow(ctx context.Context, limits []Limits, session Session) (map[int64]bool, error) {
+	return m.reached(ctx, limits, session, m.readNow)
+}
+
+func (m *Minute) reached(ctx context.Context, limits []Limits, session Session, read func(context.Context, []Limits) ([]counts, error)) (map[int64]bool, error) {
 	out := map[int64]bool{}
 	var capped []Limits
 	for _, l := range limits {
@@ -496,44 +547,73 @@ func (m *Minute) Reached(ctx context.Context, limits []Limits, session Session) 
 	if m.rdb == nil || len(capped) == 0 {
 		return out, nil
 	}
-	remembered := session.Key
-	if session.Once {
-		remembered = ""
-	}
-	wins, err := m.read(ctx, capped, remembered)
+	wins, err := read(ctx, capped)
 	if err != nil {
 		return out, err
 	}
+	var full []Limits // at their SPM, which a session they hold still passes
 	for i, l := range capped {
 		w := wins[i]
-		if (l.RPM > 0 && w.requests >= int64(l.RPM)) || (l.TPM > 0 && w.tokens >= l.TPM) ||
-			(session.Key != "" && l.SPM > 0 && !w.holds && w.sessions >= int64(l.SPM)) {
+		switch {
+		case (l.RPM > 0 && w.requests >= int64(l.RPM)) || (l.TPM > 0 && w.tokens >= l.TPM):
+			out[l.ID] = true
+		case session.Key == "" || l.SPM <= 0 || w.sessions < int64(l.SPM):
+		case session.Once:
+			out[l.ID] = true
+		default:
+			full = append(full, l)
+		}
+	}
+	if len(full) == 0 {
+		return out, nil
+	}
+	// Which sets hold the session is this request's own question, so it is
+	// never shared; only the full sets need the answer.
+	if wins, err = m.load(ctx, full, session.Key); err != nil {
+		return map[int64]bool{}, err
+	}
+	for i, l := range full {
+		if w := wins[i]; !w.holds && w.sessions >= int64(l.SPM) {
 			out[l.ID] = true
 		}
 	}
 	return out, nil
 }
 
-// counts is what read found for one set.
+// counts is what load found for one set.
 type counts struct {
 	requests, tokens int64
 	sessions         int64 // sessions of the session window
 	holds            bool  // the session read along is one of them
 }
 
-// read fetches, for each set, its counters and whether it remembers session
-// ("" = none) in its session window.
-func (m *Minute) read(ctx context.Context, sets []Limits, session string) ([]counts, error) {
-	now, err := m.now(ctx)
-	if err != nil {
-		return nil, err
+// read returns the counters of each set, shared when m is a Shared copy.
+func (m *Minute) read(ctx context.Context, sets []Limits) ([]counts, error) {
+	if m.shared == nil {
+		return m.load(ctx, sets, "")
 	}
+	return m.shared.Get(ctx, countersOf(sets))
+}
+
+// readNow is read of counters read after the call.
+func (m *Minute) readNow(ctx context.Context, sets []Limits) ([]counts, error) {
+	if m.shared == nil {
+		return m.load(ctx, sets, "")
+	}
+	return m.shared.Fresh(ctx, countersOf(sets))
+}
+
+// load reads, for each set, its counters and whether it remembers session
+// ("" = none) in its session window. Each batch takes its own time: a set is
+// read whole in one batch and never compared with another, so a segment that
+// ends between two batches makes no set's counts wrong.
+func (m *Minute) load(ctx context.Context, sets []Limits, session string) ([]counts, error) {
 	out := make([]counts, 0, len(sets))
 	for start := 0; start < len(sets); start += readBatch {
 		batch := sets[start:min(start+readBatch, len(sets))]
 		keys := make([]string, 0, 4*len(batch))
 		args := make([]any, 0, 3+len(batch))
-		args = append(args, now.UnixMilli(), rateWindow.Milliseconds(), session)
+		args = append(args, m.clock(), rateWindow.Milliseconds(), session)
 		for _, l := range batch {
 			keys = append(keys, m.keys(l)...)
 			args = append(args, l.sessionMs())

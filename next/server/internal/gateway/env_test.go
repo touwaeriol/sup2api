@@ -547,18 +547,19 @@ func (b *fakeBalance) ClientDisconnectPolicy(context.Context) (string, error) {
 }
 
 func (b *fakeBalance) PreConsumeTokens(context.Context) (int64, error) { return 500, nil }
-func (b *fakeBalance) Precharge(ctx context.Context, r *core.UsageRecord) error {
+func (b *fakeBalance) Precharge(ctx context.Context, r *core.UsageRecord, _ decimal.Decimal) error {
 	b.mu.Lock()
 	b.precharged = append(b.precharged, r.Price)
 	b.mu.Unlock()
-	return b.CheckBalance(ctx, r.UserID, r.OverdraftLimit)
+	_, err := b.CheckBalance(ctx, r.UserID, r.OverdraftLimit)
+	return err
 }
 
-func (b *fakeBalance) CheckBalance(_ context.Context, uid int64, _ *decimal.Decimal) error {
+func (b *fakeBalance) CheckBalance(_ context.Context, uid int64, _ *decimal.Decimal) (decimal.Decimal, error) {
 	if b.broke[uid] {
-		return core.ErrInsufficientBalance
+		return decimal.Zero, core.ErrInsufficientBalance
 	}
-	return nil
+	return decimal.Zero, nil
 }
 
 type fakeAccounts struct {
@@ -814,6 +815,10 @@ func (s *fakeSlots) InUseMany(_ context.Context, kind string, ids []int64) (map[
 		result[id] = s.inUse[kind+":"+itoa(id)]
 	}
 	return result, nil
+}
+
+func (s *fakeSlots) InUseNow(ctx context.Context, kind string, ids []int64) (map[int64]int, error) {
+	return s.InUseMany(ctx, kind, ids)
 }
 
 // fakeQueue admits through fakeSlots, one slot after the other, and keeps its
@@ -1269,7 +1274,7 @@ type env struct {
 	accounts  *fakeAccounts
 	slots     *fakeSlots
 	queue     *fakeQueue
-	cslots    core.Slots        // the cluster's Slots on mr (withClusterSlots), else slots
+	cslots    core.PickSlots    // the cluster's Slots on mr (withClusterSlots), else slots
 	cqueue    core.AccountQueue // the cluster's queue over cslots, else queue
 	settler   *fakeSettler
 	pricer    *fakePricer
@@ -1343,7 +1348,7 @@ func newEnv(t *testing.T, opts ...envOpt) *env {
 	}
 	e.gw = New(Deps{
 		Redis: e.rdb, Registry: e.reg, Node: fakeNode{}, Auth: e.auth, Pricer: e.pricer, Balance: e.balance,
-		Slots: cmp.Or[core.Slots](e.cslots, e.slots), Queue: cmp.Or[core.AccountQueue](e.cqueue, e.queue), Accounts: e.accounts, Settler: e.settler,
+		Slots: cmp.Or[core.PickSlots](e.cslots, e.slots), Queue: cmp.Or[core.AccountQueue](e.cqueue, e.queue), Accounts: e.accounts, Settler: e.settler,
 		KeyWindows: ratelimit.NewMinute(e.rdb, "apikey"),
 		Config:     &config.Config{AllowPrivateUpstream: true}, Converters: e.conv,
 		Environment: fakeEnvironment{global: e.envGlobal},

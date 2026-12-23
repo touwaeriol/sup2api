@@ -46,10 +46,11 @@ func (c *call) admitCharge(ctx context.Context) *gwError {
 	if c.principal.KeyQuota.Exhausted() {
 		return fromCore(core.ErrKeyQuotaExhausted, errTypeKeyQuotaExhausted)
 	}
-	if err := c.g.d.Balance.CheckBalance(ctx, c.principal.UserID, c.principal.OverdraftLimit); err != nil {
+	balance, err := c.g.d.Balance.CheckBalance(ctx, c.principal.UserID, c.principal.OverdraftLimit)
+	if err != nil {
 		return typedError(err, core.ErrInsufficientBalance.Code, errTypeInsufficientBalance)
 	}
-	if err := c.precharge(ctx); err != nil {
+	if err := c.precharge(ctx, balance); err != nil {
 		return typedError(err, core.ErrInsufficientBalance.Code, errTypeInsufficientBalance)
 	}
 	return nil

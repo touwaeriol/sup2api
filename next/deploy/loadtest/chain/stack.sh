@@ -6,7 +6,8 @@
 #
 # up starts what is not running and the nodes; nodes restarts only the two
 # nodes (a CORE_BUILD to compare, or a clean state); down stops everything it
-# started. Data stays in $LT_HOME.
+# started. Data stays in $LT_HOME. VALKEY_ARGS adds options to valkey-server
+# (split on spaces, e.g. "--io-threads 4"); it applies when up starts it.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); . "$HERE/env.sh"
 mkdir -p "$RUN" "$TMPDIR"
@@ -83,7 +84,7 @@ track_wal_io_timing = on
 CONF
   fi
   alive pg || { spawn pg "$PG_BIN/postgres" -D "$LT_HOME/pgdata" -p "$PG_PORT"; waitfor PostgreSQL psql "${PGURL/\/$LT_DB\?//postgres?}" -c 'select 1'; }
-  alive valkey || { spawn valkey valkey-server --port "$VALKEY_PORT" --bind 127.0.0.1 --save '' --appendonly no --slowlog-log-slower-than "${SLOWLOG_US:-5000}" --slowlog-max-len 1024; waitfor Valkey valkey-cli -p "$VALKEY_PORT" ping; }
+  alive valkey || { spawn valkey valkey-server --port "$VALKEY_PORT" --bind 127.0.0.1 --save '' --appendonly no --slowlog-log-slower-than "${SLOWLOG_US:-5000}" --slowlog-max-len 1024 ${VALKEY_ARGS:-}; waitfor Valkey valkey-cli -p "$VALKEY_PORT" ping; }
   alive mock || { MOCK_ADDR=127.0.0.1:$MOCK_PORT spawn mock "$LT_HOME/bin/mock-upstream"; waitfor mock curl -fsS "$MOCK_URL/healthz"; }
   nodes ;;
 nodes) nodes ;;

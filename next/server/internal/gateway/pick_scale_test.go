@@ -68,10 +68,11 @@ func TestPickScale(t *testing.T) {
 	trips := &roundTrips{}
 	rdb.AddHook(trips)
 	var queue *countedQueue
-	var slots *cluster.Slots
+	var slots *cluster.SharedSlots
 	e := newEnv(t, func(e *env) {
-		slots = cluster.NewSlots(rdb, fakeNode{}, cluster.SlotOptions{})
-		queue = &countedQueue{AccountQueue: cluster.NewAccountQueue(slots)}
+		var q *cluster.SharedQueue
+		slots, q = clusterQueue(rdb, fakeNode{})
+		queue = &countedQueue{AccountQueue: q}
 		e.cslots, e.cqueue = slots, queue
 		for id := int64(4); id <= accounts; id++ {
 			e.accounts.add(testGroup, id, 50, fmt.Sprintf("acc-%d", id))

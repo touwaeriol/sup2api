@@ -159,6 +159,7 @@ func TestRestingAccounts(t *testing.T) {
 		t.Fatalf("candidates %v", got)
 	}
 	mr.Close()
+	s.cooldowns.Invalidate(1, 3, 4, 5) // what was just read still serves for a moment
 	if refs, err := s.Resting(t.Context(), 7, nil); err == nil {
 		t.Fatalf("resting without the cooldowns: %v", refs)
 	}

@@ -171,6 +171,22 @@ bash compare.sh base fix r1 "a 2500" "b 50000" "c 16000"
 python3 report.py $LT_HOME/out-base/levels.jsonl $LT_HOME/out-fix/levels.jsonl
 ```
 
+给 Valkey 加启动参数用 `VALKEY_ARGS`（按空格拆开），只在 `up` 启动 Valkey 时生效，已经在跑的要先 `down`：
+
+```sh
+bash stack.sh down && VALKEY_ARGS="--io-threads 4" bash stack.sh up
+valkey-cli -p 21379 config get io-threads    # 确认生效；端口是 VALKEY_PORT
+```
+
+**什么时候开 `io-threads`**：它只把网络收发分给别的线程，脚本和命令仍在一个线程里执行。本机（16 线程）实测 `d` 场景（10 个账号）、目标 10 万 RPM：
+
+| | 达成 RPM | 首字节附加 p99 | Valkey CPU |
+|---|---|---|---|
+| 单线程（默认） | 约 8.9 万 | 约 1.2 秒 | 约 1 核 |
+| `--io-threads 4` | 约 9.9 万 | 约 0.6 秒 | 约 3.5 核 |
+
+多出来的 CPU 大多是线程空转等待。只有 Valkey 的单核已接近占满、机器又有空余核时才值得开；默认部署不改。
+
 怎么读结果：
 
 - “首字节附加”= 客户端看到的首字节时间 − 要求 mock 等待的时间；“总耗时附加”同理，其中约 10–20ms 是 mock 自己 26 次定时器的误差（看 `mock` 场景的同一列）。只统计保持阶段开始的请求。
