@@ -1,12 +1,17 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
 	"github.com/Sub2API-Devs/sup2api/next/sdk/manifest"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/account"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
@@ -44,20 +49,20 @@ type sessionEnv struct {
 	fail func(id int64, status int)                 // the upstream refuses account id
 }
 
-// binding is the session's binding key, or "", and the account in it.
-func (e *sessionEnv) binding() (string, int64) {
+// binding is the account the session is bound to, 0 when none.
+func (e *sessionEnv) binding() int64 {
 	for _, k := range e.mr.Keys() {
 		if strings.HasPrefix(k, "sticky:") && !strings.HasPrefix(k, "sticky:stats:") {
 			v, _ := e.mr.Get(k)
-			return k, bindingAccount(v)
+			return bindingAccount(v)
 		}
 	}
-	return "", 0
+	return 0
 }
 
 func (e *sessionEnv) assertBound(t *testing.T, want int64) {
 	t.Helper()
-	if _, got := e.binding(); got != want {
+	if got := e.binding(); got != want {
 		t.Fatalf("bound to %d, want %d", got, want)
 	}
 }
@@ -284,4 +289,97 @@ func TestRefusedAfterADroppedBindingIsNoRebind(t *testing.T) {
 		e.assertBound(t, e.ids[2])
 		e.assertNoRebind(t)
 	})
+}
+
+// An attempt hook that refuses a new session's first request leaves no
+// binding to an account that never served it (CONTRACTS §85).
+func TestSessionRefusedByAnAttemptHookIsNotBound(t *testing.T) {
+	eachSession(t, func(t *testing.T, e *sessionEnv) {
+		e.addPluginHook("mod", attemptHook("per-account"), []string{"model"}, &fakeHook{fn: denyAccount(e.ids[0])})
+		if status, rec := e.send(); status != http.StatusUnavailableForLegalReasons || rec.ErrorType != errTypeBlockedByHook {
+			t.Fatalf("%d %s", status, rec.ErrorType)
+		}
+		e.assertBound(t, 0)
+	})
+}
+
+// A client that leaves while an account is asked to admit its request is
+// recorded as such, whether the accounts refuse or cannot answer.
+func TestClientLeavingDuringAdmission(t *testing.T) {
+	// start sends a request and returns how its client leaves.
+	transports := map[string]func(t *testing.T) (e *env, start func() (leave func())){
+		"http": func(t *testing.T) (*env, func() func()) {
+			e := newEnv(t)
+			return e, func() func() {
+				raw, _ := json.Marshal(body(testModel, false))
+				ctx, cancel := context.WithCancel(t.Context())
+				req, _ := http.NewRequestWithContext(ctx, http.MethodPost, e.srv.URL+"/v1/messages", bytes.NewReader(raw))
+				req.Header.Set("x-api-key", testKey)
+				go func() {
+					if resp, err := http.DefaultClient.Do(req); err == nil {
+						_ = resp.Body.Close()
+					}
+				}()
+				return cancel
+			}
+		},
+		"websocket": func(t *testing.T) (*env, func() func()) {
+			ws := newWSEnv(t)
+			return ws.env, func() func() {
+				c := ws.mustDial()
+				c.send(create(wsModel, "hello"))
+				return func() { _ = c.conn.CloseNow() }
+			}
+		},
+	}
+	for name, build := range transports {
+		for outcome, err := range map[string]error{"refused": nil, "failed": errors.New("redis down")} {
+			t.Run(name+"/"+outcome, func(t *testing.T) {
+				e, start := build(t)
+				asked, left := make(chan struct{}), make(chan struct{})
+				lim := &refusingLimiter{fakeLimiter: newFakeLimiter(), err: err}
+				lim.refused = map[int64]bool{1: true, 2: true, 11: true, 12: true}
+				e.gw.d.Limiter = &admissionLimiter{PickLimiter: lim, before: func(n int) bool {
+					if n == 1 {
+						close(asked)
+						<-left
+					}
+					return false
+				}}
+				leave := start()
+				<-asked
+				leave()
+				time.Sleep(200 * time.Millisecond) // the gateway sees the connection close
+				close(left)
+				if rec := e.record(); rec.StatusCode != statusClientClosed || rec.ErrorType != errTypeClientCanceled || rec.Attempts != 0 {
+					t.Fatalf("recorded %d %s after %d attempts", rec.StatusCode, rec.ErrorType, rec.Attempts)
+				}
+			})
+		}
+	}
+}
+
+// A client that leaves during the attempt says nothing against the account:
+// the session stays bound to it.
+func TestClientLeavingDuringTheHandshakeKeepsTheBinding(t *testing.T) {
+	ws := newWSEnv(t)
+	e := sessionOver(ws, onFailureFailover)
+	asked, release := make(chan struct{}), make(chan struct{})
+	hung := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { close(asked); <-release }))
+	defer hung.Close()
+	defer close(release)
+	ws.wsPlat.amend = func(_ int, _ *pluginv1.ExecuteRequest, out *pluginv1.UpstreamRequest) error {
+		out.Url = "ws" + strings.TrimPrefix(hung.URL, "http") + "/v1/responses"
+		return nil
+	}
+	c := ws.mustDial()
+	msg := create(wsModel, "hello")
+	msg["prompt_cache_key"] = "pk-1"
+	c.send(msg)
+	<-asked
+	_ = c.conn.CloseNow()
+	if rec := e.record(); rec.StatusCode != statusClientClosed {
+		t.Fatalf("recorded %d", rec.StatusCode)
+	}
+	e.assertBound(t, e.ids[0])
 }

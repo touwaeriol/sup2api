@@ -163,8 +163,8 @@ func (c *call) confirmPick(ctx context.Context, ref *core.AccountRef, release fu
 
 // pickAttempt chooses the attempt's account and admits the request to it: a
 // slot, a live answer about its availability (confirmPick), its limits, and
-// only then the session's binding, so that one other requests can follow never
-// has to be taken back. An account that refuses is left for the next one. It
+// only then the session's binding, so that no other request follows it to an
+// account that did not admit the session. An account that refuses is left for the next one. It
 // returns busy when it found none though some could serve the request but for
 // their slots or limits. An error concludes the failure-policy and sticky state.
 func (c *call) pickAttempt(ctx context.Context, excluded map[int64]bool) (*core.AccountRef, func(), bool, *gwError) {
@@ -185,7 +185,7 @@ func (c *call) pickAttempt(ctx context.Context, excluded map[int64]bool) (*core.
 		case !admitted:
 			refused = true
 			c.notAdmitted(ref, excluded)
-		case c.lostSession(ctx, ref, excluded):
+		case c.followPeer(ctx, ref, excluded):
 			release()
 		default:
 			return ref, release, false, nil
@@ -208,13 +208,13 @@ func (c *call) admitPicked(ref *core.AccountRef, release func()) (admitted bool,
 	return admitted, nil
 }
 
-// lostSession binds a session without an account to ref, which has admitted the
+// followPeer binds a session without an account to ref, which has admitted the
 // request, and reports whether a concurrent request bound it elsewhere first.
 // This one then follows: ref gets back the tokens and the session it counted
 // (not the RPM), and the next pick goes to the session's account. A request
 // that already left that account stays on ref instead, and so does a retry on
 // ref, which may go nowhere else.
-func (c *call) lostSession(ctx context.Context, ref *core.AccountRef, excluded map[int64]bool) bool {
+func (c *call) followPeer(ctx context.Context, ref *core.AccountRef, excluded map[int64]bool) bool {
 	winner := c.claimBinding(ctx, ref.ID)
 	if winner == 0 || winner == ref.ID || excluded[winner] || c.failureState.same != nil {
 		return false

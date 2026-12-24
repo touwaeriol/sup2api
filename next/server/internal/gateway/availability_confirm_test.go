@@ -26,16 +26,6 @@ type hookLimiter struct {
 	exhaustedCalls int
 }
 
-func (l *hookLimiter) runOnce(hook *func()) {
-	l.hmu.Lock()
-	f := *hook
-	*hook = nil
-	l.hmu.Unlock()
-	if f != nil {
-		f()
-	}
-}
-
 func (l *hookLimiter) Reserve(ctx context.Context, ref core.AccountRef, model, session string, tokens int64) (core.RateHold, bool, error) {
 	l.hmu.Lock()
 	l.reservedFor = append(l.reservedFor, ref.ID)
@@ -46,9 +36,13 @@ func (l *hookLimiter) Reserve(ctx context.Context, ref core.AccountRef, model, s
 func (l *hookLimiter) Exhausted(ctx context.Context, refs []core.AccountRef, model, session string) (map[int64]bool, error) {
 	l.hmu.Lock()
 	l.exhaustedCalls++
+	hook := l.onExhausted
+	l.onExhausted = nil
 	l.hmu.Unlock()
 	out, err := l.fakeLimiter.Exhausted(ctx, refs, model, session)
-	l.runOnce(&l.onExhausted)
+	if hook != nil {
+		hook()
+	}
 	return out, err
 }
 

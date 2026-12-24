@@ -175,6 +175,6 @@ func TestUnreadableAccountsEndTheSessionToo(t *testing.T) {
 	e.up.set("acc-1", &upstreamRule{status: 503})
 	require.Equal(t, 503, e.messages(withSession(body(testModel, false), "s1")).status)
 	require.Equal(t, "claude-code-session", e.record().StickyRule)
-	_, bound := (&sessionEnv{env: e}).binding()
+	bound := (&sessionEnv{env: e}).binding()
 	require.Zero(t, bound)
 }

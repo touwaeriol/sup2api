@@ -46,7 +46,7 @@ type attemptResult struct {
 // max_attempts times. Once bytes reached the client it never fails over.
 func (c *call) dispatch(ctx context.Context) {
 	if e := c.loadPool(ctx, ctx, core.RequestSession); e != nil {
-		c.fail(e)
+		c.fail(unlessLeft(ctx, e))
 		return
 	}
 	excluded := map[int64]bool{}
@@ -59,7 +59,7 @@ func (c *call) dispatch(ctx context.Context) {
 	for attempts < c.attemptLimit() {
 		ref, release, busy, gwe := c.pickAttempt(ctx, excluded)
 		if gwe != nil {
-			c.fail(gwe)
+			c.fail(unlessLeft(ctx, gwe))
 			return
 		}
 		if ref == nil {
@@ -162,10 +162,9 @@ func (c *call) noAccountErr(busy bool) *gwError {
 // last, why its latest attempt failed (whatever left the accounts after it out,
 // be it their limits) or, with none, why there was no account (noAccountErr).
 // Only what an upstream answered, a request no upstream protocol can express and
-// one a plugin's converter failed on are worth relaying, and a client that left
-// is recorded as such; plugin or account problems surface as "no available
-// account". A native WebSocket has no conversion and ends canceled attempts at
-// once, so it never comes here with the converter's error or a client that left.
+// one a plugin's converter failed on (never on a native WebSocket) are worth
+// relaying, and a client that left is recorded as such; plugin or account
+// problems surface as "no available account".
 func finalError(last *gwError) *gwError {
 	switch last.RecordType {
 	case errTypeUpstream, errTypeInvalidRequest, errTypeModelAvailability, errTypeClientCanceled:
@@ -180,7 +179,6 @@ func finalError(last *gwError) *gwError {
 // admissionFailed ends a request whose admission to an account could not be
 // decided: that is no refusal, and another account would ask the same store.
 func (c *call) admissionFailed(err error) *gwError {
-	c.endFailurePolicy("no_eligible_account")
 	if c.sticky != nil && c.failureState.same == nil {
 		c.sticky.hit = 0
 	}
@@ -291,7 +289,6 @@ func (c *call) pick(ctx context.Context, excluded map[int64]bool) (*core.Account
 			return target, release, false, nil
 		}
 		// Its plugin refused it after the wait: the others may have room by now.
-		underLimits = 0
 	}
 	return nil, nil, false, nil
 }
@@ -1217,6 +1214,15 @@ func (g *Gateway) observeQuota(rt *typeRoute, accountID int64, status int, h htt
 	if q := rt.binding.Type.Quota; q != nil && len(q.Headers) > 0 {
 		g.d.Quota.ObserveQuotaHeaders(accountID, q.Headers, status, h)
 	}
+}
+
+// unlessLeft is e, why no account was chosen, or that the client left, which
+// may well be the cause: present is done once it did.
+func unlessLeft(present context.Context, e *gwError) *gwError {
+	if present.Err() != nil {
+		return canceledErr()
+	}
+	return e
 }
 
 func canceledErr() *gwError {

@@ -13,43 +13,19 @@ import (
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
 )
 
-// peerLimiter runs peer, what a concurrent request of the session does, within
-// the first admission to account on, which it then refuses if refuse is set.
-type peerLimiter struct {
-	core.PickLimiter
-	on       int64
-	peer     func()
-	refuse   bool
-	once     sync.Once
-	mu       sync.Mutex
-	admitted []int64 // the account of each admission asked for, refused or not
-}
-
-func (l *peerLimiter) Reserve(ctx context.Context, ref core.AccountRef, model, session string, tokens int64) (core.RateHold, bool, error) {
-	l.mu.Lock()
-	l.admitted = append(l.admitted, ref.ID)
-	l.mu.Unlock()
-	first := false
-	if ref.ID == l.on {
-		l.once.Do(func() { first = true })
-	}
-	if first {
-		l.peer()
-		if l.refuse {
-			return core.RateHold{}, false, nil
-		}
-	}
-	return l.PickLimiter.Reserve(ctx, ref, model, session, tokens)
-}
-
 // A concurrent request of a new session is admitted to an account while that
 // refuses this one: the session stays bound there, where it is served.
 func TestRefusalLeavesAPeersBinding(t *testing.T) {
 	eachSession(t, func(t *testing.T, e *sessionEnv) {
 		var status int
 		var peer *core.UsageRecord
-		lim := &peerLimiter{PickLimiter: newFakeLimiter(), on: e.ids[0], refuse: true}
-		lim.peer = func() { status, peer = e.send() }
+		lim := &admissionLimiter{PickLimiter: newFakeLimiter()}
+		lim.before = func(n int) bool {
+			if n == 1 {
+				status, peer = e.send()
+			}
+			return n == 1
+		}
 		e.gw.d.Limiter = lim
 		e.assertServed(t, e.ids[1])
 		require.Equal(t, http.StatusOK, status)
@@ -57,7 +33,7 @@ func TestRefusalLeavesAPeersBinding(t *testing.T) {
 		e.assertBound(t, e.ids[0])
 		// Refused by the peer's account, the request keeps its admission to
 		// the next one instead of going back.
-		require.Equal(t, []int64{e.ids[0], e.ids[0], e.ids[1]}, lim.admitted)
+		require.Equal(t, []int64{e.ids[0], e.ids[0], e.ids[1]}, lim.asked)
 		e.assertServed(t, e.ids[0])
 		e.assertNoRebind(t)
 	})
@@ -72,11 +48,15 @@ func TestUnadmittedSessionDoesNotBindItsPeers(t *testing.T) {
 		fake := newFakeLimiter()
 		var status int
 		var peer *core.UsageRecord
-		e.gw.d.Limiter = &peerLimiter{PickLimiter: fake, on: e.ids[0], refuse: true, peer: func() {
+		e.gw.d.Limiter = &admissionLimiter{PickLimiter: fake, before: func(n int) bool {
+			if n != 1 {
+				return false
+			}
 			fake.mu.Lock()
 			fake.exhausted[e.ids[0]] = true
 			fake.mu.Unlock()
 			status, peer = e.send()
+			return true
 		}}
 		e.assertServed(t, e.ids[1])
 		require.Equal(t, http.StatusOK, status)
@@ -93,13 +73,18 @@ func TestLostBindingGivesTheAdmissionBack(t *testing.T) {
 		for _, id := range e.ids {
 			e.accounts.set(id, func(a *core.Account) { a.TPMLimit, a.SPMLimit = 1_000_000, 10 })
 		}
-		lim := &peerLimiter{PickLimiter: account.NewLimiter(e.rdb).Shared(), on: e.ids[0]}
-		lim.peer = func() { _ = e.mr.Set(e.key, itoa(e.ids[2])) }
+		lim := &admissionLimiter{PickLimiter: account.NewLimiter(e.rdb).Shared()}
+		lim.before = func(n int) bool {
+			if n == 1 {
+				_ = e.mr.Set(e.key, itoa(e.ids[2]))
+			}
+			return false
+		}
 		e.gw.d.Limiter = lim
 		rec := e.assertServed(t, e.ids[2])
 		require.True(t, rec.StickyHit)
 		require.Equal(t, 1, rec.Attempts)
-		require.Equal(t, []int64{e.ids[0], e.ids[2]}, lim.admitted)
+		require.Equal(t, []int64{e.ids[0], e.ids[2]}, lim.asked)
 		e.assertBound(t, e.ids[2])
 		e.assertNoRebind(t)
 
@@ -120,13 +105,19 @@ func TestLostBindingGivesTheAdmissionBack(t *testing.T) {
 // from 1.
 type admissionLimiter struct {
 	core.PickLimiter
-	before func(n int)
+	before func(n int) (refuse bool)
+	mu     sync.Mutex
 	asked  []int64
 }
 
 func (l *admissionLimiter) Reserve(ctx context.Context, ref core.AccountRef, model, session string, tokens int64) (core.RateHold, bool, error) {
+	l.mu.Lock()
 	l.asked = append(l.asked, ref.ID)
-	l.before(len(l.asked))
+	n := len(l.asked)
+	l.mu.Unlock()
+	if l.before(n) {
+		return core.RateHold{}, false, nil
+	}
 	return l.PickLimiter.Reserve(ctx, ref, model, session, tokens)
 }
 
@@ -143,13 +134,14 @@ func TestRetryLeavesAPeersBinding(t *testing.T) {
 			rule.Action, rule.SameAccountRetries, rule.ExhaustedAction, rule.Egress = failureRetry, 1, failureReset, "account_configured"
 			e.setFailurePolicy(p)
 			lim := &admissionLimiter{PickLimiter: newFakeLimiter()}
-			lim.before = func(n int) {
+			lim.before = func(n int) bool {
 				switch n {
 				case 3: // account 1 failed twice; 2 is asked now
 					_ = e.mr.Set(e.key, itoa(e.ids[0]))
 				case 4: // the retry on 2
 					_ = e.mr.Set(e.key, itoa(e.ids[2]))
 				}
+				return false
 			}
 			e.gw.d.Limiter = lim
 			e.fail(e.ids[0], http.StatusBadGateway)
