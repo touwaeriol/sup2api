@@ -182,8 +182,8 @@ func (a *row) testModels() []string {
 
 func (a *row) modelLimits() []core.ModelLimit { return parseModelLimits(a.ModelLimits) }
 
-// coreAccount is the account with the given plaintext credentials, as the
-// gateway sees it.
+// coreAccount is the account with the given plaintext credentials, without
+// its ProtocolRules, which take the plugin generation (readAccount).
 func (a *row) coreAccount(plain []byte) core.Account {
 	settings := a.Settings
 	if len(settings) == 0 {
@@ -193,8 +193,7 @@ func (a *row) coreAccount(plain []byte) core.Account {
 		AccountRef: core.AccountRef{ID: a.ID, Name: a.Name, PluginKey: a.PluginKey, Type: a.Type,
 			Priority: a.Priority, Weight: a.Weight, MaxConcurrency: a.MaxConcurrency, ProxyID: a.ProxyID,
 			Models: a.Models, ModelMapping: a.mapping(), RPMLimit: a.RPMLimit, TPMLimit: a.TPMLimit, SPMLimit: a.SPMLimit, SPMWindowSeconds: a.SPMWindowSeconds, ModelLimits: a.modelLimits(),
-			Environment: a.Environment, ConversionLossPolicy: core.ValueOr(a.LossPolicy, ""),
-			ProtocolRules: a.protocolBinding().compile()},
+			Environment: a.Environment, ConversionLossPolicy: core.ValueOr(a.LossPolicy, "")},
 		Status:            a.Status,
 		Schedulable:       a.Schedulable,
 		AutoDisable:       a.AutoDisable,

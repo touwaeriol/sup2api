@@ -148,6 +148,10 @@ export default {
       create: 'Create',
       apiKey: 'API key',
       baseUrl: 'Base URL',
+      countTokens: {
+        label: 'Support count_tokens',
+        help: 'On (the default), client /v1/messages/count_tokens requests can be scheduled to this account and forwarded upstream. Turn off when the upstream does not implement this endpoint.'
+      },
       reenter: 'Re-enter this secret to change other settings',
       leave: {
         title: 'Discard unsaved changes?',
@@ -329,6 +333,10 @@ export default {
       create: '新建',
       apiKey: 'API Key',
       baseUrl: 'Base URL',
+      countTokens: {
+        label: '支持 count_tokens',
+        help: '开启（默认）时，客户端的 /v1/messages/count_tokens 请求可调度到本账号并转发至上游；上游未实现该接口时关闭。'
+      },
       reenter: '要修改其他设置，需要重新填写这个密钥',
       leave: {
         title: '放弃未保存的改动？',

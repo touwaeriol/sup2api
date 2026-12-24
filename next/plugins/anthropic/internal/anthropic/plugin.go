@@ -17,8 +17,6 @@ func New() *standard.Platform { return standard.New(APIKey()) }
 // forwarded), its credentials api_key and settings base_url and count_tokens.
 func APIKey() standard.Type {
 	t := anthropic.APIKey("apikey")
-	t.Spec.Fields = fieldcheck.Fields{
-		"count_tokens": fieldcheck.Bool(),
-	}
+	t.Spec.Fields = fieldcheck.Fields{"count_tokens": fieldcheck.Bool()}
 	return t
 }

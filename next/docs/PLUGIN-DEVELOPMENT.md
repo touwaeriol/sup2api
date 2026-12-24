@@ -453,7 +453,7 @@ if !sticky.Enabled { ... }
 
 ## 7. 现有平台插件
 
-全部十二个平台插件都是 gRPC 代码插件，按插件协议 4 构建，清单 `hostCompat` 是 `>=0.3.0 <0.4.0`（CONTRACTS §156.4）。除 bedrock 外每个账号平台条目都是 `answer: "passthrough"`。
+全部十二个平台插件都是 gRPC 代码插件，按插件协议 4 构建，清单 `hostCompat` 是 `>=0.3.0 <0.4.0`（用到更新核心能力的下限更高，如 codex `>=0.3.21`、有 `protocolSwitches` 的四个 `>=0.3.28`）（CONTRACTS §156.4）。除 bedrock 外每个账号平台条目都是 `answer: "passthrough"`。
 
 | 插件 | 怎么构造请求 | 插件配合的部分 |
 |---|---|---|
@@ -548,6 +548,7 @@ return form.Normalized(), nil
 ```
 
 - `platforms[].endpoints` 是账号类型**声明的协议**：这里只有内置 `openai` 平台的 `chat_completions`（协议 `openai.chat`）。
+- 上游可能没有计数接口的类型，用 `platforms[].protocolSwitches` 让账号自己关：`"protocolSwitches": { "anthropic.count_tokens": "count_tokens" }`，键是本类型在该平台声明的计数协议，值是 `settingsFields` 里的布尔字段；字段是 `false` 时核心在调度时跳过这个账号，缺省是开启。插件只要做三件事：字段写进 `settingsFields`，`ValidateCredentials` 按可选布尔校验（`apikey.Spec.Fields` 的 `fieldcheck.Bool()`），表单加开关（`createApiKeyForm({ countTokens: true })`，`hostUICompat: "^4.6"`）；`hostCompat` 下限写 `>=0.3.28`。只有计数协议能这样声明，其他协议由账号的协议绑定开关（CONTRACTS §176）。
 - `platforms[].answer` 必填，没有默认值。个别端点不同时用 `answerByEndpoint`（端点 id → `passthrough` | `plugin`）覆盖。
 - 有任何端点是 `plugin` 时，能力要有 `platform.answer.v1`（清单检查 `answer_capability`）；SDK 按"是否实现 `Answerer`"自动报告这个能力。
 - 插件想在自己写的回答上设响应头时，把头名（小写）列进 `answerHeaders`，没列的被核心丢掉。
