@@ -211,10 +211,12 @@ func (c *call) admissionFailed(ctx context.Context, ref *core.AccountRef, err er
 
 // notAdmitted moves the request off ref, picked but then refused by its
 // limits (HTTP and a WebSocket handshake alike), and is what the request
-// answers when no other account serves it. A retry on ref keeps the answer
-// ref gave before, last, and leaves as its failure policy says (leaveRetry). A
-// refusal by the session's bound account is one more way for it to have no
-// room: under a stick rule the next pick ends the request (stickySession.refused).
+// answers when no other account serves it: the failure of its latest attempt,
+// last, as when the precheck leaves ref out (exhausted), or a 429 when it has
+// attempted none. A retry on ref leaves as its failure policy says
+// (leaveRetry). A refusal by the session's bound account is one more way for
+// it to have no room: under a stick rule the next pick ends the request
+// (stickySession.refused).
 func (c *call) notAdmitted(ctx context.Context, ref *core.AccountRef, last *gwError, excluded map[int64]bool) *gwError {
 	excluded[ref.ID] = true
 	c.skipAccount(ref.ID, core.SchedRateLimited, "")
@@ -225,6 +227,9 @@ func (c *call) notAdmitted(ctx context.Context, ref *core.AccountRef, last *gwEr
 	if s := c.sticky; s != nil {
 		s.refused = s.hit == ref.ID && s.rule.OnFailure == onFailureStick
 		s.hit = 0
+	}
+	if last != nil {
+		return last
 	}
 	return fromCore(core.ErrRateLimited.WithMessage("all accounts are busy or rate limited, please retry later"), errTypeNoAccount)
 }
