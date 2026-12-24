@@ -1,6 +1,7 @@
 package clientsim
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"net/http"
@@ -233,10 +234,15 @@ func (s *Simulator) prepareAndBackfillUpstream(
 		ReasoningIDsByEncHash: prep.ReasoningIDsByEncHash,
 	})
 	if !env.IsPrewarm && !env.IsProbe && !prep.Meta.AuxHelper && env.HasMissingReasoningTargets {
-		rawBody = svc.BackfillReasoningContext(
+		if patched := svc.BackfillReasoningContext(
 			ctx, rawBody, accountID, logicalThr, prep.ReasoningBackendFetched,
 			env.MissingReasoningCallIDs, env.MissingReasoningMsgHashes,
-		)
+		); !bytes.Equal(patched, rawBody) {
+			rawBody = patched
+			if m := svc.State().ReasoningIDMapL1(accountID, logicalThr); len(m) > 0 {
+				ids.ReasoningIDsByEncHash = m
+			}
+		}
 	}
 	return rawBody, ids, prep.CookieHeader, obsHeader, wsMaxConnsOverride, prep.Meta
 }

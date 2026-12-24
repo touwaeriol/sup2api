@@ -2,6 +2,7 @@ package codex
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/tidwall/gjson"
@@ -18,7 +19,8 @@ const (
 var accountTypes = []string{TypeDevice, TypeOAuth}
 
 func TestBuildTestRequest(t *testing.T) {
-	h := startPlugin(t, mustPlugin(DefaultEndpoints))
+	p := mustPlugin(DefaultEndpoints)
+	h := startPlugin(t, p)
 	for _, tc := range []struct {
 		typ, model, wantModel string
 	}{
@@ -59,7 +61,13 @@ func TestBuildTestRequest(t *testing.T) {
 			doc.Get("store").Raw != "false" ||
 			doc.Get("stream").Raw != "true" ||
 			doc.Get("instructions").Exists() ||
-			doc.Get("input.#").Int() != 1 ||
+			doc.Get("input.#").Int() != 2 ||
+			doc.Get("input.0.role").Str != "user" ||
+			!strings.Contains(doc.Get("input.0.content.0.text").Str, "<environment_context>") ||
+			!strings.Contains(doc.Get("input.0.content.0.text").Str, "<cwd>/home/user</cwd>") ||
+			!strings.Contains(doc.Get("input.0.content.0.text").Str, "<shell>bash</shell>") ||
+			doc.Get("input.1.role").Str != "user" ||
+			doc.Get("input.1.content.0.text").Str != "ping" ||
 			doc.Get("tool_choice").Str != "auto" ||
 			doc.Get("parallel_tool_calls").Raw != "false" ||
 			doc.Get("reasoning.summary").Str != "auto" ||
@@ -67,7 +75,7 @@ func TestBuildTestRequest(t *testing.T) {
 			doc.Get("stream_options.reasoning_summary_delivery").Str != "sequential_cutoff" ||
 			doc.Get("text.verbosity").Str != "low" ||
 			hd["x-openai-internal-codex-responses-lite"] != "true" ||
-			tm.Get("analytics_enabled").Type != gjson.False ||
+			tm.Get("analytics_enabled").Type != gjson.True ||
 			doc.Get("include.0").Str != "reasoning.encrypted_content" ||
 			doc.Get("prompt_cache_key").Str != hd["session-id"] ||
 			doc.Get("client_metadata.thread_id").Str != hd["thread-id"] {
@@ -84,6 +92,31 @@ func TestBuildTestRequest(t *testing.T) {
 		if r2.GetHeaders()["thread-id"] == hd["thread-id"] ||
 			gjson.Get(r2.GetBodyJson(), "client_metadata.turn_id").Str == doc.Get("client_metadata.turn_id").Str {
 			t.Fatalf("BuildTestRequest must generate fresh CSPRNG UUIDv7 thread_id/turn_id on each call")
+		}
+	}
+
+	// Unsaved AccountID <= 0 test request follows telemetry_enabled:false when configured and never starts background telemetry owners.
+	if errs := h.Configure(map[string]any{"telemetry_enabled": false}, nil); len(errs) > 0 {
+		t.Fatal(errs)
+	}
+	unsaved := &pluginv1.Account{Id: 0, Platform: "openai", Type: TypeDevice, CredentialsJson: deviceCreds}
+	rZero, err := h.Platform.BuildTestRequest(context.Background(), &pluginv1.BuildTestRequestRequest{
+		Account:   unsaved,
+		Protocols: []string{ProtocolResponses},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gjson.Get(rZero.GetHeaders()["x-codex-turn-metadata"], "analytics_enabled").Type != gjson.False {
+		t.Fatalf("expected analytics_enabled=false when telemetry_enabled:false, got %s", rZero.GetHeaders()["x-codex-turn-metadata"])
+	}
+	if err := p.Simulator().Flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"cli:state:0", "cli:auth:0", "cli:pool:0", "cli:state:7", "cli:auth:7"} {
+		kv, err := h.Host.KVGet(context.Background(), &pluginv1.KVGetRequest{Namespace: "telemetry", Key: k})
+		if err != nil || kv.GetFound() {
+			t.Fatalf("BuildTestRequest must never start background telemetry owner or persist %q: found=%v err=%v", k, kv.GetFound(), err)
 		}
 	}
 }

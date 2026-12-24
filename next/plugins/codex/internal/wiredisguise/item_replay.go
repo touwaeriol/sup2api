@@ -43,7 +43,9 @@ func sanitizeReasoningReplayItem(d *jsonedit.Doc, item gjson.Result, ids TurnIde
 			hasForeignEnc = true
 		}
 	}
-	untrustedEnc := ids.ForceSalted || (ids.ReasoningCacheChecked && encHash != "" && ids.ReasoningIDsByEncHash[encHash] == "")
+	_, knownInCache := ids.ReasoningIDsByEncHash[encHash]
+	untrustedEnc := (ids.ReasoningCacheChecked && encHash != "" && !knownInCache) ||
+		(!ids.ReasoningCacheChecked && ids.ForceSalted)
 	if untrustedEnc {
 		hasValidEnc = false
 	}
@@ -97,18 +99,24 @@ func isEmptyReasoningSummaryAndContent(item gjson.Result) bool {
 }
 
 func resolveReasoningReplayID(item gjson.Result, hasValidEnc, hasForeignEnc bool, encHash string, ids TurnIdentity) string {
-	if ids.ForceSalted || hasForeignEnc {
+	if hasForeignEnc {
 		return ""
 	}
 	if hasValidEnc {
 		if ids.ReasoningCacheChecked {
 			return ids.ReasoningIDsByEncHash[encHash]
 		}
+		if ids.ForceSalted {
+			return ""
+		}
 		if idRes := item.Get("id"); idRes.Type == gjson.String {
 			if rawID := strings.TrimSpace(idRes.Str); codexprim.IsValidOpenAIReasoningID(rawID) {
 				return rawID
 			}
 		}
+		return ""
+	}
+	if ids.ForceSalted {
 		return ""
 	}
 	if idRes := item.Get("id"); idRes.Type == gjson.String {

@@ -233,11 +233,15 @@ func TestExecuteHTTP(t *testing.T) {
 		doc.Get("client_metadata.thread_id").Str != hd["thread-id"] ||
 		doc.Get("client_metadata.root_turn_id").Str != doc.Get("client_metadata.turn_id").Str ||
 		doc.Get("client_metadata.x-codex-window-id").Str != hd["x-codex-window-id"] ||
-		doc.Get("client_metadata.x-codex-turn-metadata").Str != hd["x-codex-turn-metadata"] ||
 		doc.Get("prompt_cache_key").Str != hd["session-id"] {
 		t.Fatalf("metadata correlation mismatch: headers=%v body=%s", hd, r.GetBody())
 	}
 	turnMeta := gjson.Parse(hd["x-codex-turn-metadata"])
+	bodyTurnMeta := gjson.Parse(doc.Get("client_metadata.x-codex-turn-metadata").Str)
+	if turnMeta.Get("tool_namespaces_info").Exists() ||
+		bodyTurnMeta.Get("tool_namespaces_info.functions.functions.f.source.kind").Str != "harness" {
+		t.Fatalf("RLite tool_namespaces_info split mismatch: hdrTM=%s bodyTM=%s", turnMeta.Raw, bodyTurnMeta.Raw)
+	}
 	if turnMeta.Get("request_kind").Str != "turn" || turnMeta.Get("agent_name").Str != "/root" ||
 		turnMeta.Get("root_turn_id").Str != turnMeta.Get("turn_id").Str ||
 		turnMeta.Get("model").Str != "gpt-6-sol" || turnMeta.Get("reasoning_effort").Str != "high" ||
