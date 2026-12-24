@@ -66,7 +66,6 @@ func (c *call) dispatch(ctx context.Context) {
 		c.fail(e)
 		return
 	}
-	defer c.finishPoolAvailability(ctx)
 	excluded := map[int64]bool{}
 	var last *gwError
 	var lastAccount int64
@@ -91,6 +90,8 @@ func (c *call) dispatch(ctx context.Context) {
 			} else if last == nil {
 				if busy {
 					last = fromCore(core.ErrRateLimited.WithMessage("all accounts are busy or rate limited, please retry later"), errTypeNoAccount)
+				} else if c.pickRefusal != nil {
+					last = c.pickRefusal
 				} else if e := c.unsupportedConversion(); e != nil {
 					// Every candidate was of a type the request does not
 					// convert to, or refused by its loss policy (§88).
@@ -281,13 +282,19 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 		}
 		wasExhausted := boundExhausted[s.bound]
 		if ref, release := c.tryStickyBinding(ctx, cands, excluded, boundExhausted); ref != nil {
-			return ref, release, false, nil
+			if c.confirmPick(ctx, ref, release, excluded) {
+				s.hit = ref.ID
+				return ref, release, false, nil
+			}
+			if ctx.Err() == nil {
+				c.dropBinding(ctx, s)
+			}
 		}
 		if wasExhausted && !boundExhausted[s.bound] {
 			boundCleared = s.bound
 		}
 	}
-	// The client left while queueing for its bound account.
+	// The client left, say while queueing for its bound account.
 	if ctx.Err() != nil {
 		return nil, nil, false, nil
 	}
@@ -299,7 +306,7 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 	}
 	if c.needFullPool(excluded) {
 		var gwe *gwError
-		cands, gwe = c.expandPoolInPick(ctx)
+		cands, gwe = c.expandPool(ctx)
 		if gwe != nil {
 			return nil, nil, false, gwe
 		}
@@ -492,10 +499,14 @@ func (c *call) orderPool(pool []core.AccountRef) {
 	}
 }
 
-// finishPick settles an account picked outside the binding: a session without
+// finishPick settles an account picked outside the binding: one the plugin no
+// longer serves the model on is left for the next one, a session without
 // one is bound to it now, and when a concurrent request of the session got
 // there first this one follows that request instead.
 func (c *call) finishPick(ctx context.Context, ref *core.AccountRef, release func(), cands []core.AccountRef, excluded map[int64]bool) (*core.AccountRef, func(), bool, *gwError) {
+	if !c.confirmPick(ctx, ref, release, excluded) {
+		return c.pick(ctx, cands, excluded)
+	}
 	if s := c.sticky; s != nil {
 		if winner := c.claimBinding(ctx, ref.ID); winner != 0 && winner != ref.ID {
 			release()
@@ -562,7 +573,6 @@ func (c *call) tryStickyBinding(ctx context.Context, cands []core.AccountRef, ex
 	claim.IgnoreQueue = claim.IgnoreQueue || c.ep.WebSocket()
 	release, v, w := c.waitForAccount(ctx, bound, claim, c.gw.queueStickyWait())
 	if w == waitGranted {
-		s.hit = bound.ID
 		return bound, release
 	}
 	if w == waitUnavailable {
@@ -612,13 +622,11 @@ func (c *call) offeredNow(ctx context.Context, id int64) (*core.AccountRef, erro
 		return nil, nil
 	}
 	// The precheck of the request's accounts did not see this one; its trace
-	// stays that of those. If the precheck already judged it, reuse that verdict.
-	verdict, judged := c.poolAvail.verdicts[id]
-	if !judged {
-		verdict = c.judgeAvailability(ctx, refs[i:i+1])[id]
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
+	// stays that of those. An earlier verdict of this request does not count:
+	// the session may have moved here because the account came back.
+	verdict := c.judgeAvailability(ctx, refs[i:i+1])[id]
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	if verdict.blocked {
 		return nil, nil

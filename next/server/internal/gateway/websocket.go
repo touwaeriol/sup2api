@@ -694,7 +694,6 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 	if e := cl.preparePool(ctx, s.present, eligible, core.ConnectionSession); e != nil {
 		return nil, e
 	}
-	defer cl.finishPoolAvailability(ctx)
 	excluded := map[int64]bool{}
 	var last *gwError
 	var pendingRelease func()
@@ -717,6 +716,8 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 				last = fromCore(core.ErrNoAvailableAccount, errTypeNoAccount)
 				if busy {
 					last = fromCore(core.ErrRateLimited.WithMessage("all accounts are busy or rate limited, please retry later"), errTypeNoAccount)
+				} else if cl.pickRefusal != nil {
+					last = cl.pickRefusal
 				}
 			}
 			break

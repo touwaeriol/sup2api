@@ -79,6 +79,9 @@ type call struct {
 	sticky       *stickySession
 	poolAvail    poolAvailability
 	availability map[int64]availabilityAdmission
+	// pickRefusal is why confirmPick last left a picked account, the answer
+	// when no other account serves the request.
+	pickRefusal *gwError
 	// availabilityOpen marks the plugins whose availability check already
 	// failed open in this request: the guard does not ask them again.
 	availabilityOpen map[string]bool
