@@ -219,8 +219,8 @@ func TestBlockB4567ScrubbingProvenanceMsgPrefixReasoningAndClaudeParent(t *testi
 	knownHash := codexprim.ShortSHA256Hex(knownFernet, 16)
 	knownRsID := "rs_0a11223344556677016b29c38d9b30dc9376f5406d1f4caff4"
 
-	envCtxIn := "<environment_context>\n  <cwd>/repo/project</cwd>\n  <shell>bash</shell>\n  <shell_version>7.4.6</shell_version>\n  <shell_version major=\"5\" />\n  <current_date>2026-12-24</current_date>\n  <current_date_utc>2026-12-24</current_date_utc>\n  <timezone>Asia/Shanghai</timezone>\n  <filesystem>workspace-write</filesystem>\n  <network>enabled</network>\n  <subagents>\n    - explorer\n  </subagents>\n</environment_context>"
-	envCtxWant := "<environment_context>\n  <cwd>/repo/project</cwd>\n  <shell>bash</shell>\n  <filesystem>workspace-write</filesystem>\n  <network>enabled</network>\n  <subagents>\n    - explorer\n  </subagents>\n</environment_context>"
+	envCtxIn := "<environment_context>\n  <cwd>/repo/project</cwd>\n  <shell>bash</shell>\n  <shell_version>7.4.6</shell_version>\n  <shell_version major=\"5\" />\n  <current_date>2026-12-25</current_date>\n  <current_date_utc>2026-12-24</current_date_utc>\n  <timezone>Asia/Shanghai</timezone>\n  <filesystem>workspace-write</filesystem>\n  <network>enabled</network>\n  <subagents>\n    - explorer\n  </subagents>\n</environment_context>"
+	envCtxWant := "<environment_context>\n  <cwd>/repo/project</cwd>\n  <shell>bash</shell>\n  <current_date>2026-12-24</current_date>\n  <timezone>UTC</timezone>\n  <filesystem>workspace-write</filesystem>\n  <network>enabled</network>\n  <subagents>\n    - explorer\n  </subagents>\n</environment_context>"
 
 	reqBody := []byte(fmt.Sprintf(`{
 		"model": "gpt-6.3-astra",
@@ -266,8 +266,8 @@ func TestBlockB4567ScrubbingProvenanceMsgPrefixReasoningAndClaudeParent(t *testi
 		"<local-command-caveat>",
 		"</local-command-caveat>",
 		"<shell_version",
-		"<timezone>",
-		"<current_date>",
+		"Asia/Shanghai",
+		"2026-12-25",
 		"<current_date_utc>",
 		unknownFernet,
 		summaryFernet,

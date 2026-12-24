@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,16 +31,66 @@ func normalizeAnalyticsThreadSource(threadSrc string) string {
 	return ts
 }
 
-func (p *IngestPool) maybeRecordHTTPFallback(
-	sh *OtelMinuteShard, accountID int64, obs BridgeWireObservation, isPrewarm bool,
-	per persona.Persona, model, sessSrc string, nowMs, nowNano int64,
-) {
-	if isPrewarm || strings.EqualFold(obs.Transport, "ws") || strings.EqualFold(obs.RequestKind, "prewarm") || isNonTurnObsRequestKind(obs.RequestKind) {
+func wsFallbackMetricTags(obs BridgeWireObservation) (reason, httpStatus string, ok bool) {
+	if !strings.EqualFold(obs.Transport, "ws") || isTestRequestKind(obs.RequestKind) || isNonTurnObsRequestKind(obs.RequestKind) {
+		return "", "", false
+	}
+	if obs.Status == http.StatusUnauthorized || (obs.HTTPErrorStatus != nil && *obs.HTTPErrorStatus == http.StatusUnauthorized) {
+		return "", "", false
+	}
+	code := 0
+	if obs.Status >= 400 {
+		code = obs.Status
+	} else if obs.HTTPErrorStatus != nil && *obs.HTTPErrorStatus >= 400 {
+		code = *obs.HTTPErrorStatus
+	}
+	if code >= 400 {
+		if code == 529 {
+			return "server_overloaded", "529", true
+		}
+		return "unexpected_status", strconv.Itoa(code), true
+	}
+	if obs.Status == 0 && obs.IsUpstreamFailure() {
+		if obs.Kind == ObsKindHeaders {
+			return "connection_failed", "none", true
+		}
+		if obs.Kind == ObsKindTurnDone {
+			return "stream", "none", true
+		}
+	}
+	return "", "", false
+}
+
+func (p *IngestPool) maybeRecordWSFallbackToHTTP(obs BridgeWireObservation, rec *activeTurnRecord, metaThreadID string, now time.Time) {
+	reason, httpStatus, ok := wsFallbackMetricTags(obs)
+	if !ok {
 		return
 	}
-	if p.shouldRecordHTTPFallback(accountID, nowMs) {
-		sh.RecordTransportFallbackToHTTP(per, model, sessSrc, nowNano)
+	auth, per, telemetryOn := p.resolveTurnTelemetryAuth(obs.AccountID, rec)
+	defer auth.zero()
+	if !telemetryOn || !p.shouldRecordHTTPFallback(obs.AccountID, now.UnixMilli()) {
+		return
 	}
+	var meta simstate.ThreadMeta
+	if metaThreadID != "" {
+		if rawL1, okL1 := p.store.PeekL1(simstate.KeyThreadMeta(obs.AccountID, metaThreadID)); okL1 && len(rawL1) > 0 {
+			_ = json.Unmarshal(rawL1, &meta)
+		}
+	}
+	model := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.Model }), meta.LastModel, "gpt-5")
+	tSrc := normalizeAnalyticsThreadSource(cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.ThreadSource }), meta.LastThreadSource))
+	sub := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.Subagent }), meta.LastSubagent)
+	pThr := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.ParentThreadID }), meta.LastParentThread)
+	isSub := (rec != nil && rec.IsSubagent) || meta.LastIsSubagent || sub != ""
+	subDepth := meta.SubagentDepth
+	if rec != nil && rec.SubagentDepth > 0 {
+		subDepth = rec.SubagentDepth
+	}
+	sessSrc := persona.ResolveOTLPSessionSourceWithDepth(per, tSrc, sub, pThr, isSub, max(subDepth, 1))
+	nowNano := now.UnixNano()
+	p.shards.Record(obs.AccountID, now, func(sh *OtelMinuteShard) {
+		sh.RecordTransportFallbackToHTTP(per, model, sessSrc, reason, httpStatus, nowNano)
+	})
 }
 
 func (p *IngestPool) completeTurnTelemetry(
@@ -72,7 +123,6 @@ func (p *IngestPool) completeTurnTelemetry(
 		if telemetryOn {
 			totTools := reportableObsToolTotal(obs)
 			p.shards.Record(obs.AccountID, now, func(sh *OtelMinuteShard) {
-				p.maybeRecordHTTPFallback(sh, obs.AccountID, obs, isPrewarm, per, model, sessSrc, nowMs, now.UnixNano())
 				sh.RecordTurnMetricsForSession(per, model, sessSrc, isPrewarm, obs, nil, totTools, now.UnixNano())
 			})
 		}
@@ -137,10 +187,8 @@ func (p *IngestPool) recordCompletedTurnOTLPMetrics(
 		e2eOverride = &d
 	}
 	aggSrc := persona.ResolveOTLPSessionSourceWithDepth(per, finalAgg.ThreadSource, finalAgg.Subagent, finalAgg.ParentThreadID, finalAgg.IsSubagent, max(finalAgg.SubagentDepth, 1))
-	nowMs := now.UnixMilli()
 	nowNano := now.UnixNano()
 	p.shards.Record(obs.AccountID, now, func(sh *OtelMinuteShard) {
-		p.maybeRecordHTTPFallback(sh, obs.AccountID, obs, isPrewarm, per, finalAgg.Model, aggSrc, nowMs, nowNano)
 		sh.RecordTurnStepMetrics(per, finalAgg.Model, aggSrc, isPrewarm, obs, isFirstStep, emitTTFT, emitTTFM, isFinal, e2eOverride, finalAgg.Tools.Total, nowNano)
 		if isFinal {
 			sh.RecordCollabToolMetrics(per, finalAgg.Model, aggSrc, finalAgg.MultiAgentVersion, finalAgg.IsSubagent, finalAgg.PendingTools, now.UnixNano())
@@ -292,7 +340,6 @@ func (p *IngestPool) stageDrainedObservationOnShutdown(ctx context.Context, obs 
 			sessSrc := persona.ResolveOTLPSessionSourceWithDepth(per, tSrc, sub, pThr, isSub, max(subDepth, 1))
 			totTools := reportableObsToolTotal(obs)
 			p.shards.Record(obs.AccountID, now, func(sh *OtelMinuteShard) {
-				p.maybeRecordHTTPFallback(sh, obs.AccountID, obs, isPrewarm, per, model, sessSrc, nowMs, now.UnixNano())
 				sh.RecordTurnMetricsForSession(per, model, sessSrc, isPrewarm, obs, nil, totTools, now.UnixNano())
 			})
 		}

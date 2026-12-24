@@ -155,6 +155,7 @@ func (p *IngestPool) ingestHeaders(ctx context.Context, obs BridgeWireObservatio
 		return
 	}
 	p.applyObsModelsETag(ctx, obs, isChatGPT, now)
+	p.maybeRecordWSFallbackToHTTP(obs, rec, metaThreadID, now)
 	if obs.IsWSUpgradeRequired() {
 		return
 	}
@@ -219,6 +220,7 @@ func (p *IngestPool) ingestTurnDone(ctx context.Context, obs BridgeWireObservati
 		return
 	}
 	p.applyObsModelsETag(ctx, obs, isChatGPT, now)
+	p.maybeRecordWSFallbackToHTTP(obs, rec, metaThreadID, now)
 	if obs.IsWSUpgradeRequired() {
 		return
 	}

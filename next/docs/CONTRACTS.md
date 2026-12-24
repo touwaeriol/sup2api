@@ -754,7 +754,7 @@ POST `/me/api-keys/:id/rotate` 强制匹配当前登录用户 ID，不设管理�
 | `customized` | 只读；`builtin` 规则的定义被管理员改过为 `true`（迁移 0071），启动同步不再覆盖它，直到恢复默认；`admin` 规则总是 `false` |
 | `updated_by`、`updated_at` | |
 
-内置规则只按协议匹配，`match.models` 一律留空（不限模型，2026-11-10 用户要求），且 `key_includes` 均为 `["group", "rule"]`（2026-12-24 讨论串 #112 去掉 `"model"`，使同一会话内的主模型与标题/分类等轻量辅助模型命中同一粘性绑定键 `sticky:{name}:{group}:_:{sha256}`、不断粘性）：`claude-code-session` 匹配 `anthropic.messages`（键源 `body:metadata.user_id`、`header:x-session-id`），`openai-prompt-cache-key` 匹配 `openai.chat`、`openai.responses`、`openai.responses_ws`（键源依次为 `body:prompt_cache_key`、`body:metadata.user_id`、`body:user`、`header:session_id`、`header:conversation_id`）。改动无迁移：未改过的内置规则（`customized=false`）由核心启动时的同步（`SyncBuiltinDefaults`）改写为新定义，管理员改过的规则保持原样，点“恢复默认”后同样变为新默认定义。控制台规则编辑框的模型、User-Agent 输入框为空时占位文字是“任意”，有值后退回“输入后按回车”（原先固定是 `claude-*`、`claude-cli` 示例，空字段看着像已填值）。
+内置规则只按协议匹配，`match.models` 一律留空（不限模型，2026-11-10 用户要求），且 `key_includes` 均为 `["group", "rule"]`（2026-12-24 讨论串 #112 去掉 `"model"`，使同一会话内的主模型与标题/分类等轻量辅助模型命中同一粘性绑定键 `sticky:{name}:{group}:_:{sha256}`、不断粘性）：`claude-code-session` 匹配 `anthropic.messages`（键源 `body:metadata.user_id`、`header:x-session-id`），`openai-prompt-cache-key` 匹配 `openai.chat`、`openai.responses`、`openai.responses_ws`（键源依次为会话粒度的 `body:prompt_cache_key`、`header:session_id`、`header:conversation_id`、`header:x-session-id`，不含用户粒度的 `body:user`）。改动无迁移：未改过的内置规则（`customized=false`）由核心启动时的同步（`SyncBuiltinDefaults`）改写为新定义，管理员改过的规则保持原样，点“恢复默认”后同样变为新默认定义。控制台规则编辑框的模型、User-Agent 输入框为空时占位文字是“任意”，有值后退回“输入后按回车”（原先固定是 `claude-*`、`claude-cli` 示例，空字段看着像已填值）。
 
 | 方法 路径 | 权限 | 请求 / 响应 | 约定 |
 |---|---|---|---|
@@ -11696,7 +11696,7 @@ var ErrKVCASUnsupported = errors.New("pluginsdk: KV compare-and-swap is not supp
 
 **各入口改后**：
 - `/v1/messages`：内置规则 `claude-code-session` 取到 `metadata.user_id` 时，转到 Responses、Chat 的请求带 `prompt_cache_key` = 该值（Claude Code 的 user_id 超过 64 个字符，写成它的 SHA-256）；不带 `metadata.user_id` 时不写，和以前一样。
-- `/v1/chat/completions`、`/v1/responses`、Responses WebSocket：内置规则 `openai-prompt-cache-key`（`keyIncludes: ["group", "rule"]`）按 `body:prompt_cache_key` → `body:metadata.user_id` → `body:user` → `header:session_id` → `header:conversation_id` 顺序取第一个非空会话值；客户端已带 `prompt_cache_key` 时转换后 IR 里已有、不覆盖，客户端没带而由上述回退键源或管理员规则取到值时，转换后的请求自动补写该 `prompt_cache_key`（超过 64 字符写 SHA-256），且同一会话切换辅助子模型时粘性绑定与会话键保持一致。
+- `/v1/chat/completions`、`/v1/responses`、Responses WebSocket：内置规则 `openai-prompt-cache-key`（`keyIncludes: ["group", "rule"]`）按 `body:prompt_cache_key` → `header:session_id` → `header:conversation_id` → `header:x-session-id` 顺序取第一个非空会话值；客户端已带 `prompt_cache_key` 时转换后 IR 里已有、不覆盖，客户端没带而由上述会话级回退请求头或管理员规则取到值时，转换后的请求自动补写该 `prompt_cache_key`（超过 64 字符写 SHA-256），且同一会话切换辅助子模型时粘性绑定与会话键保持一致。
 - codex 插件不用改：收到 `prompt_cache_key` 后走已有的 `pck:` 分支，按账号加盐派生会话。已有会话第一次带上 key 时，插件派生的会话（和上游缓存）变一次。
 - **粘性规则的取值应是会话粒度**（讨论串 #83 S10）：转换来的请求只要带了 key，codex 就不再用内容锚点。规则按用户或 API Key 取值（而不是按会话）时，同一用户的所有会话会派生成同一个 thread-id，占同一个会话槽，共用同一个 `prompt_cache_key` 和同一个 `ts:` 键，相当于一个会话。控制台粘性规则“会话 key 来源”的说明写了同样的提示。
 

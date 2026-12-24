@@ -305,8 +305,11 @@ func TestHTTPFallbackFiveMinuteWindowAndProbeAnalyticsClosure(t *testing.T) {
 		cnt := 0
 		for _, r := range ch.snapshotReqs() {
 			if strings.Contains(r.URL, "/otlp/v1/metrics") && strings.Contains(string(r.Body), `"codex.transport.fallback_to_http"`) {
-				if !strings.Contains(string(r.Body), `"responses_websocket"`) {
-					t.Fatalf("fallback_to_http missing from_wire_api=responses_websocket tag: %s", string(r.Body))
+				bodyStr := string(r.Body)
+				for _, requiredTag := range []string{`"responses_websocket"`, `"reason"`, `"http_status_code"`} {
+					if !strings.Contains(bodyStr, requiredTag) {
+						t.Fatalf("fallback_to_http missing official tag %s: %s", requiredTag, bodyStr)
+					}
 				}
 				cnt++
 			}
@@ -314,20 +317,28 @@ func TestHTTPFallbackFiveMinuteWindowAndProbeAnalyticsClosure(t *testing.T) {
 		return cnt
 	}
 
-	// 1. WS turn emits 0 fallback_to_http.
+	// 1. Healthy WS turn and ordinary HTTP turns without a WS failure emit 0 fallback_to_http.
 	_ = runTurn("01970000-0000-7000-8000-000000000901", "ws", false)
+	_ = runTurn("01970000-0000-7000-8000-000000000902", "http", false)
 	ch.advance(65 * time.Second)
 	svc.TriggerOwnerTick(ctx)
 	if got := countExportedFallback(); got != 0 {
-		t.Fatalf("WS turn must emit 0 fallback_to_http, got %d", got)
+		t.Fatalf("healthy WS and pure HTTP turns must emit 0 fallback_to_http, got %d", got)
 	}
 
-	// 2. First HTTP turn + second HTTP turn within 5m (+2m) + probe HTTP turn (+1m) -> exactly 1 fallback_to_http in window!
-	_ = runTurn("01970000-0000-7000-8000-000000000902", "http", false)
+	// 2. Genuine WS 426 Upgrade Required handshake + repeated WS failure within 5m -> exactly 1 fallback_to_http with reason=unexpected_status & http_status_code=426!
+	for _, tid := range []string{"01970000-0000-7000-8000-000000000911", "01970000-0000-7000-8000-000000000912"} {
+		ws426, _ := json.Marshal(BridgeWireObservation{
+			Kind: ObsKindHeaders, Transport: "ws", Status: 426, AccountID: 7,
+			ThreadID: "01970000-0000-7000-8000-000000000900", TurnID: tid, RequestKind: "turn",
+		})
+		svc.OnStdoutLine(ws426)
+	}
+	_ = svc.Flush(ctx)
 	ch.advance(2 * time.Minute)
 	svc.TriggerOwnerTick(ctx)
 	if got := countExportedFallback(); got != 1 {
-		t.Fatalf("first HTTP turn must emit 1 fallback_to_http, got %d", got)
+		t.Fatalf("WS 426 fallback must emit 1 fallback_to_http in 5m window, got %d", got)
 	}
 	countThreadInits := func() int {
 		cnt := 0
@@ -375,17 +386,28 @@ func TestHTTPFallbackFiveMinuteWindowAndProbeAnalyticsClosure(t *testing.T) {
 	}
 	ch.advance(65 * time.Second)
 	svc.TriggerOwnerTick(ctx)
-	if got := countExportedFallback(); got != 2 { // 1 for account 7 + 1 for cold account 8!
-		t.Fatalf("expected 1 fallback_to_http on acct 7 and 1 on cold acct 8, got %d", got)
+	if got := countExportedFallback(); got != 1 { // pure-HTTP cold probe on account 8 must NOT emit a spurious fallback_to_http
+		t.Fatalf("pure-HTTP cold probe must not emit fallback_to_http (want 1, got %d)", got)
 	}
 
-	// 3. After 5m window expires on account 7, next HTTP turn emits 1 new fallback_to_http.
+	// 3. After 5m window expires on account 7, pure HTTP still emits 0 new fallback_to_http, whereas a new WS 529 failure emits 1 new fallback_to_http.
 	ch.advance(2 * time.Minute)
 	_ = runTurn("01970000-0000-7000-8000-000000000904", "http", false)
 	ch.advance(65 * time.Second)
 	svc.TriggerOwnerTick(ctx)
-	if got := countExportedFallback(); got != 3 {
-		t.Fatalf("HTTP turn after 5m window must re-emit fallback_to_http (want 3, got %d)", got)
+	if got := countExportedFallback(); got != 1 {
+		t.Fatalf("pure HTTP turn after 5m window must not emit fallback_to_http (want 1, got %d)", got)
+	}
+	ws529, _ := json.Marshal(BridgeWireObservation{
+		Kind: ObsKindHeaders, Transport: "ws", Status: 529, AccountID: 7,
+		ThreadID: "01970000-0000-7000-8000-000000000900", TurnID: "01970000-0000-7000-8000-000000000913", RequestKind: "turn",
+	})
+	svc.OnStdoutLine(ws529)
+	_ = svc.Flush(ctx)
+	ch.advance(65 * time.Second)
+	svc.TriggerOwnerTick(ctx)
+	if got := countExportedFallback(); got != 2 {
+		t.Fatalf("WS 529 failure after 5m window must emit a 2nd fallback_to_http (want 2, got %d)", got)
 	}
 
 	// 4. Verify IsProbe with TelemetryEnabled=true emitted 1 clean codex_turn_event and created 0 thr:meta for probe thread!

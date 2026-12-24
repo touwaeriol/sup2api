@@ -230,7 +230,7 @@ func TestAgentAuthorization(t *testing.T) {
 		bodyJSON := call(c, ``)
 		formUA := strings.TrimSpace(gjson.Get(bodyJSON, "user_agent").Str)
 		formOrig := strings.TrimSpace(gjson.Get(bodyJSON, "originator").Str)
-		if formUA != "" && !isLinuxUserAgent(formUA) {
+		if persona.ExplicitUserAgent(formUA) != "" && !isLinuxUserAgent(formUA) {
 			for _, path := range []string{"/auth/device/start", "/auth/codex/start"} {
 				rBad := h.Do("POST", path, nil, bodyJSON)
 				if e := decodeError(t, rBad); rBad.GetStatus() != 400 || len(e.Error.Details.Fields) != 1 ||

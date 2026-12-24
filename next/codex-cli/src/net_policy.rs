@@ -130,25 +130,6 @@ pub(crate) fn normalize_proxy_url(
     Ok(normalized)
 }
 
-/// Upgrades `socks5://` (ASCII case-insensitive) to `socks5h://` for public
-/// outbound targets (`!allow_private`) so `reqwest` delegates target hostname
-/// DNS resolution to the SOCKS5 proxy (`ATYP=DOMAIN` `0x03`), matching
-/// `ws_upstream/dialer.rs` while leaving `allow_private == true` local test
-/// harnesses and account scope hashing untouched.
-pub(crate) fn effective_reqwest_proxy_url(proxy_url: &str, allow_private: bool) -> String {
-    let trimmed = proxy_url.trim();
-    if !allow_private {
-        let prefix_len = "socks5://".len();
-        if trimmed
-            .get(..prefix_len)
-            .is_some_and(|p| p.eq_ignore_ascii_case("socks5://"))
-        {
-            return format!("socks5h://{}", &trimmed[prefix_len..]);
-        }
-    }
-    trimmed.to_string()
-}
-
 pub(crate) fn extract_private_proxy_domain_host(
     proxy_url: Option<&str>,
     allow_private_proxy: bool,

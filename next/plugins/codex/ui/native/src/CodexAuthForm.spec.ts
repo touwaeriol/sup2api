@@ -714,6 +714,42 @@ describe('CodexAuthForm: editing', () => {
     })
   })
 
+  it('re-authorizing an existing empty-UA account keeps global empty identity without longitudinal jump even if exchange returns an auto preset', async () => {
+    answer = (path) => {
+      if (path === '/auth/codex/start') return { session_id: 'w3', authorize_url: 'https://auth.openai.com/a' }
+      if (path === '/auth/codex/exchange') {
+        return {
+          credentials: {
+            ...OAUTH_CREDS,
+            email: 'old@example.com',
+            user_agent: FEDORA_TMUX_UA,
+            originator: 'codex-tui'
+          }
+        }
+      }
+      throw new Error(`unexpected ${path}`)
+    }
+    const w = mountForm({
+      mode: 'edit',
+      account: { id: 8, type: 'codex_oauth' },
+      accountType: { type: 'codex_oauth' },
+      modelValue: { ...masked }
+    })
+    await w.get('[data-testid="codex-reauth"]').trigger('click')
+    await w.get('[data-testid="codex-oauth-start"]').trigger('click')
+    await flushPromises()
+    await w.get('[data-testid="codex-oauth-callback"]').setValue(`${CALLBACK}?code=c&state=s`)
+    await w.get('[data-testid="codex-oauth-complete"]').trigger('click')
+    await flushPromises()
+    const updated = lastValue(w)!
+    expect('user_agent' in updated).toBe(false)
+    expect('originator' in updated).toBe(false)
+    expect(updated).toEqual({
+      ...OAUTH_CREDS,
+      email: 'old@example.com'
+    })
+  })
+
   // Cancelling unmounts the flow; the answer of its call in flight is dropped.
   it('drops a device poll answered after the re-authorization was cancelled', async () => {
     let reply!: (v: unknown) => void

@@ -1284,15 +1284,12 @@
 
 围绕“每个上游 Codex 账号在传输层、身份层、请求体线级字段、会话槽池与后台遥测上严格呈现单一、自洽、无跨号/跨协议染色的官方 Linux Codex CLI 客户端”目标，完成全链路收敛（`manifest.json` 升至 `0.8.11`，`hostCompat` 仍为 `>=0.3.21 <0.4.0`，`hostUICompat` 仍为 `"^4.0"`，随包 `sub2api-codex-cli` 模拟版本保持 `0.179.0`）。
 
-### 60.1 传输层（`next/codex-cli`）：同 Turn 连接复用、公网 `socks5 -> socks5h` 与 `<context_note>` 续接锚点
+### 60.1 传输层（`next/codex-cli`）：同 Turn 连接复用与 `<context_note>` 续接锚点
 
 1. **`POST /backend-api/codex/responses` 同 Turn HTTP 连接复用（`src/http_client/mod.rs`）**：
    - `accounts/check`、`models`、`analytics-events`、OAuth 鉴权与 `spec.ephemeral == true` 的一次性请求继续走独立短连接 `reqwest::Client`；
-   - 对非 `ephemeral` 且出站头携带非空 `turn_id` 的 `POST /backend-api/codex/responses` 请求，启用 `mini_moka::sync::Cache<(PoolKey, String), reqwest::Client>`（`max_capacity(512)`，`time_to_idle(60s)`），使同一用户轮次（`turn_id`）的多步工具调用续接复用同一条底层 TCP/TLS 连接，不同 `turn_id` 或不同账号/代理（`PoolKey`）严格物理隔离，缺省或空 `turn_id` 自动回退短连接。
-2. **公网 `socks5://` 自动升级 `socks5h://` 远端 DNS（`src/net_policy.rs`、`src/http_client/mod.rs`）**：
-   - 当 `!allow_private`（公网目标）且账号代理为 `socks5://`（大小写不敏感）时，传给 `reqwest::Proxy::all` 的代理地址自动升级为 `socks5h://`（SOCKS5 `ATYP=0x03` 域名握手，由代理出口解析上游域名，避免网关本机 DNS 解析结果与代理出口地理区域不一致）；
-   - `resolve_account_scope` 与 `PoolKey.proxy` 保留原始代理字符串，既有 Cookie 罐作用域零跳变；`allow_private == true`（本地测试/开发）保持原行为。
-3. **`<context_note>` 合成块续接锚点（`src/turn_anchor.rs`）**：`SYNTHETIC_DELIMITED_PAIRS` 新增 `("<context_note>", "</context_note>")`，确保 `<system-reminder>` 等被替换为 `<context_note>` 后，独立 CLI 与桥接锚点提取仍将尾随提示块识别为同一轮工具续接而非新用户轮次。
+   - 对非 `ephemeral` 且出站头携带非空 `turn_id` 的 `POST /backend-api/codex/responses` 请求，启用 `mini_moka::sync::Cache<(PoolKey, String), reqwest::Client>`（`max_capacity(512)`，`time_to_idle(60s)`），使同一用户轮次（`turn_id`）的多步工具调用续接复用同一条底层 TCP/TLS 连接，不同 `turn_id` 或不同账号/代理（`PoolKey`）严格物理隔离，缺省或空 `turn_id` 自动回退短连接；代理协议严格保持用户配置的 `socks5://` / `socks5h://` 原样不自动改写。
+2. **`<context_note>` 合成块续接锚点（`src/turn_anchor.rs`）**：`SYNTHETIC_DELIMITED_PAIRS` 新增 `("<context_note>", "</context_note>")`，确保 `<system-reminder>` 等被替换为 `<context_note>` 后，独立 CLI 与桥接锚点提取仍将尾随提示块识别为同一轮工具续接而非新用户轮次。
 
 ### 60.2 身份层：前后端 `linux_only` 强校验、存量老号纵向保护与新号确定性 Linux 预设
 
@@ -1300,15 +1297,15 @@
    - 随包 `sub2api-codex-cli` 在 Linux 节点固定输出 Linux 原生静态 OpenSSL TLS 1.3 指纹；为消除“Linux TLS 指纹 + macOS/Windows User-Agent”矛盾，`ValidateCredentials`、`ParseAndValidateSettings` 及四个登录路由（`/auth/device/{start,poll}`、`/auth/codex/{start,exchange}`）对任何非空非 Linux `user_agent` 统一返回 `field: "user_agent", code: "linux_only"`；
    - 原生前端 `ui/native/src/presets/` 移除 `MacOS · *`、`Windows · *` 与 `Linux · Desktop` 预设，仅保留 `Linux · CLI`（30 组发行版 × 终端预设）；若读取到历史遗留的非 Linux UA，界面将其标记为不支持并拦截保存，提示切换为 Linux 预设。
 2. **存量空 UA 老账号纵向不跳变 vs 新授权账号确定性多样化**：
-   - 数据库中 `user_agent` 为空的存量老账号在 `ValidateCredentials`、`ParseRefreshResponse` 与运行时 `ResolveAgent` 中**绝不自动回填改写 `user_agent`**，继续解析为 `DefaultUserAgent`（`Ubuntu 24.4.0; x86_64; xterm-256color`），保证在用老号指纹零纵向跳变；
-   - 通过设备码（`HandleDevicePoll`）或 PKCE 浏览器登录（`HandleCodexExchange`）**新授权换码**且表单未显式指定 `user_agent` 时，按账号 `installation_id` 经 `DeterministicLinuxUserAgent(installationID)`（HMAC-SHA256）从 6 种官方常见 Linux 发行版（Ubuntu 24.4.0 / 22.4.0、Debian 12.0.0 / 13.0.0、Fedora 41.0.0、Arch Linux Unknown）× 5 种常见终端（`xterm-256color`、`tmux-256color`、`Alacritty`、`kitty`、`WezTerm/20240203-110809-5046fc22`）共 **30 组官方 Linux `codex-tui` 预设**中确定性绑定一组写入凭证。
+   - 数据库中 `user_agent` 为空的存量老账号在 `ValidateCredentials`、`ParseRefreshResponse`、控制台编辑页“重新授权（Re-authorize）”以及运行时 `ResolveAgent` 中**绝不自动回填改写 `user_agent`**，继续解析为 `DefaultUserAgent`（`Ubuntu 24.4.0; x86_64; xterm-256color`），保证在用老号指纹零纵向跳变；`0.8.0`–`0.8.10` 期间曾保存过 macOS/Windows 预设的账号请在控制台切换为 Linux 预设；
+   - 通过设备码（`HandleDevicePoll`）或 PKCE 浏览器登录（`HandleCodexExchange`）**新建授权换码**且表单未显式指定 `user_agent` 时，按账号 `installation_id` 经 `DeterministicLinuxUserAgent(installationID)`（HMAC-SHA256）从 6 种官方常见 Linux 发行版（Ubuntu 24.4.0 / 22.4.0、Debian 12.0.0 / 13.0.0、Fedora 41.0.0、Arch Linux Unknown）× 5 种常见终端（`xterm-256color`、`tmux-256color`、`Alacritty`、`kitty`、`WezTerm/20240203-110809-5046fc22`）共 **30 组官方 Linux `codex-tui` 预设**中确定性绑定一组写入凭证（若在控制台显式选择“全局”模式，则保存空 `user_agent` 继承插件全局设置）。
 
 ### 60.3 请求体 7 项共享/异构特征清洗与替换（`internal/wiredisguise`）
 
 1. **常规根轮次 `x-codex-turn-metadata` 对齐账号 Persona（`turn_metadata.go`）**：保留 `thread_title` 辅助请求原语义；其余常规根轮次按账号生效 `Originator` 强制校准 `thread_source="user"`、`turn_trigger`（`codex-tui` → `"user"`，`codex_cli_rs`/`codex_exec` → `"exec"`，其余删除）、`workspace_kind`（仅 `codex-tui` → `"projectless"`，其余删除）、`sandbox`（与账号 Linux UA 对齐为 `"seccomp"`）与 `sandbox_mode`（`sandbox=="none"` 时 `"danger-full-access"`，否则 `"workspace-write"`）、`auto_review_enabled=false`、`node_repl_disabled=false`、`node_repl_auto_review_required=ModelProfileFor(model).NodeReplAutoReviewRequired`，并删除 `history_ingest_requested`。
 2. **`tool_namespaces_info` 实时合成防私有 MCP 泄露（`tool_namespaces.go`）**：一律丢弃入站携带的 `tool_namespaces_info`；当 `responsesLite == true` 时由最终出站 `additional_tools` 实时合成，且**仅写入请求体 `client_metadata["x-codex-turn-metadata"]`、出站 HTTP 头省略**（`tool_search` 映射为 `tool_search.functions.tool_search_tool`，`web_search` 省略，无模型可见函数时整键省略；仅官方 `"codex_tui"` / `"codex_apps"` 命名空间保留 `{"kind":"mcp","server_name":...}`，租户私有 `mcp__*` 等其余函数一律归入 `{"kind":"harness"}`，同时保持 `additional_tools` 中的函数定义与调用功能 100% 不变）。
 3. **无条件剥离地理位置与内测染色顶层字段（`body_fields.go`）**：出站请求体无条件删除 `request_country`（含 `null`）与 `access_programs`，避免与账号代理出口 IP 或订阅权限冲突。
-4. **`<environment_context>` 宿主敏感子标签清洗（`env_context_scrub.go`）**：仅在 `user` 文本含 `<environment_context>` 时剥离泄露下游客户端宿主机特征的 `<shell_version>`（含自闭合）、`<timezone>`、`<current_date>`、`<current_date_utc>` 及其缩进空行，保留功能必需的 `<cwd>`、`<shell>`、`<filesystem>`、`<network>`、`<subagents>`。
+4. **`<environment_context>` 宿主敏感子标签清洗与 UTC 时间归一化（`env_context_scrub.go`）**：仅在 `user` 文本含 `<environment_context>` 时剥离泄露下游客户端非 Linux/非默认特征的 `<shell_version>`（含自闭合）与重复 `<current_date_utc>`，并将已有的 `<timezone>` 与 `<current_date>` 统一归一化为 `UTC` 与请求时刻对应的 UTC `YYYY-MM-DD` 日期（既消除多租户宿主机横向时区漂移，又对齐官方 `defaults.toml` `include_environment_context_time = true`），完整保留 `<cwd>`、`<shell>`、`<filesystem>`、`<network>`、`<subagents>`。
 5. **指令溯源精确分类与常规消息 `msg_` 前缀（`item_fragments.go`、`item_id.go`、`item_passthrough.go`）**：
    - 顶层 `instructions` 迁入 `developer` 消息时，仅以官方基座前缀（`"You are Codex"` 词边界或 `"You are a coding agent running in the Codex"`）开头才标为 `model.base_instructions` + `provenance: {"type":"harness","hook":false}`；其余第三方或用户自定义指令一律标为 `generic.developer_instructions` + `provenance: {"type":"developer_instructions","from_additional_requirements":false}`；
    - 删除将 `<system-reminder>` / `<context_note>` 用户消息错标为 `environments.environment_context` 的旧分支（统一标为 `user.text` + `{"type":"user"}`），且跨号 `ForceSalted` 时对 `user`/`developer`/`system` 历史消息重算覆写 `content_item_kinds` 与 `content_item_metadata`；
@@ -1325,7 +1322,7 @@
    - 根槽换绑新 `logical_thread_id` 时：未完成首轮（`!FirstTurnClaimed`）不递增 `MaxWindowNumber`；已完成首轮则递增 `MaxWindowNumber++` 并按入站 `HistoryInit`（缺省为 `"new"`，不再硬写 `"cleared"`）设置 `history_initialization`。
 2. **外源动态工具与私有 MCP 中间步遥测折叠（`bgtelemetry/turn_aggregate.go`）**：`PendingTurnStats` 新增 `LastStepHadReportableWork`；首步置 `sampling_request_count = 1`，后续工具续接步仅当当前步为 `compaction` 或上一步含官方可上报动作（官方内置工具、`codex_apps`/`codex_tui` 第一方 MCP、`web_search`、`image_generation`、`compaction`）时才递增 `sampling_request_count` 与 `tool_blocking_ms`，同时每步照常累加完整 Token `usage`、`sampling_ms` 与 `first_ttft_ms`，消除“`dynamic_tool_call_count == 0` 却上报 `sampling_request_count == 10`”的统计矛盾。
 3. **5 分钟窗口 `codex.transport.fallback_to_http`、`/wham/config/bundle` UA 统一、`accounts/check` 周期复查与 `PreferBorrow` 闭环**：
-   - 对照官方 `codex-rs 0.179.0`（`core/src/client.rs`）新增 `codex.transport.fallback_to_http` OTLP 计数器（5 个标准会话标签 + `from_wire_api="responses_websocket"`），非 WebSocket 的常规 HTTP `/codex/responses` 观测到达时按账号 5 分钟节流窗口记录 1 次；
+   - 对照官方 `codex-rs 0.179.0`（`core/src/client.rs:3145-3153`）新增 `codex.transport.fallback_to_http` OTLP 计数器（5 个标准会话标签 + 官方必选三标签 `from_wire_api="responses_websocket"`、`reason`、`http_status_code`），仅在真实观测到 WebSocket 握手非 101 失败（如 `426 Upgrade Required`）或流异常中断回退 HTTP 时按账号 5 分钟节流窗口记录 1 次（纯 HTTP 请求不凭空打点）；
    - `/wham/config/bundle` 冷启动（`"startup"`）与 15 分钟刷新（`"refresh"`）统一发送官方 `BackendClient` User-Agent；
    - `/wham/accounts/check` 成功后将 `AccountsCheckDueMs` 设为 `nowMs + jitter(30m..60m)` 周期复查（取代旧版 `1<<60` 永久哨兵）；
    - `PreferBorrow` 辅助请求（非 `memory_consolidation`，如标题生成）在 `TelemetryEnabled` 且正常完成时闭环上报单轮 `codex_turn_event`，同时不发 `codex_thread_initialized`、不触碰主会话 `thr:meta`。
@@ -1334,7 +1331,7 @@
 
 1. **废除静态 `DeterministicProbeIDs`，改为单调实时 UUIDv7 + 只读借槽 + 遥测闭环**：
    - 删除按固定哈希生成静态 `thread_id`/`turn_id` 的 `DeterministicProbeIDs`；`IsProbe`（如 `modelcheck` `ProbeAccountModel`）改为走 `resolveReadOnlyProbeLineage`：只读窥探当前账号 `cli:pool`（绝不写入或挤占会话槽），若账号已有活跃会话/根轮次槽位则只读借用其 `thread-id` 与 `root_turn_id` 并按 `probeTurnClock` 派生严格递增的实时 UUIDv7 `turn_id`（冷账号则直接生成单调实时 UUIDv7），同时 `analytics_enabled` 跟随 `EffectiveTelemetryEnabled()` 并闭环上报遥测；
-   - 裸单句 `IsProbe` 请求与 `SimulateTest`（`BuildTestRequest`）均自动前置注入最小官方 Linux `<environment_context>` 用户消息（`<cwd>/home/user</cwd>` + `<shell>bash</shell>`，`input` 为 2 条 `user` 消息）；未入库临时测试（`AccountID <= 0`）仅发单次请求、不写入任何 `cli:*` KV 键、不拉起后台值班协程。
+   - 裸单句 `IsProbe` 请求与 `SimulateTest`（`BuildTestRequest`）均自动前置注入与账号生效身份自洽的最小 `<environment_context>` 用户消息（Linux 默认为 `<cwd>/home/user</cwd>` + `<shell>bash</shell>`，`input` 为 2 条 `user` 消息）；未入库临时测试（`AccountID <= 0`）仅发单次请求、不写入任何 `cli:*` KV 键、不拉起后台值班协程。
 
 ### 60.6 兼容与回退
 
