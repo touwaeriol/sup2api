@@ -178,7 +178,8 @@ func TestBoundAccountBackSincePrecheckServes(t *testing.T) {
 			if others == "unavailable" {
 				e.source.deny(3)
 			}
-			e.lim.onReserve = comeBack(e)
+			back := comeBack(e)
+			e.plat.classifyHook = func(*pluginv1.ClassifyErrorRequest, *pluginv1.ClassifyErrorResponse) { back() }
 			r := e.messages(e.sessionBody())
 			require.Equal(t, http.StatusOK, r.status, string(r.body))
 			require.True(t, e.record().StickyHit)
@@ -553,7 +554,7 @@ func TestWebSocketBoundAccountBackSincePrecheckServes(t *testing.T) {
 				lim.onExhausted = comeBack
 			} else {
 				ws.wsUp.reject["oa-11"] = http.StatusBadGateway
-				lim.onReserve = comeBack
+				ws.wsPlat.classifyHook = func(*pluginv1.ClassifyErrorRequest, *pluginv1.ClassifyErrorResponse) { comeBack() }
 			}
 			rec := wsSessionTurn(ws, "ws-s", "response.completed")
 			require.True(t, rec.StickyHit)

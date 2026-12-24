@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"time"
 
@@ -37,15 +38,15 @@ func localTokenizerEstimate(ctx context.Context, prompt string, floor int64) (*p
 	return &pluginv1.UsageReport{Tokens: &pluginv1.UsageTokens{InputTokens: max(n, floor)}}, nil
 }
 
-func outputReserveOf(ctx context.Context, gate core.BalanceGate) int64 {
-	if bg, ok := gate.(interface {
-		OutputReserveTokens(context.Context) (int64, error)
-	}); ok {
-		if reserve, err := bg.OutputReserveTokens(ctx); err == nil && reserve > 0 {
-			return reserve
-		}
+// outputReserve is the output an estimate counts at least. A reserve that
+// cannot be read counts as none and does not refuse the request.
+func (c *call) outputReserve(ctx context.Context, gate core.BalanceGate) int64 {
+	reserve, err := gate.OutputReserveTokens(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "gateway: read output reserve, reserving none", "request_id", c.rid, "err", err)
+		return 0
 	}
-	return 0
+	return max(reserve, 0)
 }
 
 func (c *call) effectiveUsageRules() manifest.UsageRules {
@@ -114,7 +115,7 @@ func (c *call) precharge(ctx context.Context, balance decimal.Decimal) error {
 	}
 
 	// Reserve output tokens to prevent concurrent overdraft (CONTRACTS §25.8)
-	outputReserve := outputReserveOf(ctx, gate)
+	outputReserve := c.outputReserve(ctx, gate)
 
 	rec := *c.rec
 	rec.Tokens = usagerules.Tokens(
@@ -167,7 +168,7 @@ func (c *call) commitGatePrecharge(ctx context.Context, gate core.BalanceGate, r
 // user's balance covers the upper bound), falling back to exact BPE counting
 // only when the upper-bound quote hits ErrInsufficientBalance.
 func (c *call) prechargeLocal(ctx context.Context, gate core.BalanceGate, balance decimal.Decimal, floor int64) error {
-	outputReserve := outputReserveOf(ctx, gate)
+	outputReserve := c.outputReserve(ctx, gate)
 	rules := c.effectiveUsageRules()
 	upperBytes := c.promptByteUpperBound(tokenizer.MaxTextBytes)
 	upperInput := max(upperBytes, floor)
