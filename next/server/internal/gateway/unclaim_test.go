@@ -39,7 +39,9 @@ type sessionEnv struct {
 	rule string
 	lim  *refusingLimiter
 	ids  [3]int64
+	key  string                                     // of the session's binding
 	send func() (status int, rec *core.UsageRecord) // what the client was told
+	fail func(id int64, status int)                 // the upstream refuses account id
 }
 
 // binding is the session's binding key, or "", and the account in it.
@@ -101,6 +103,8 @@ func (e *sessionEnv) assertNoRebind(t *testing.T) {
 func httpSession(t *testing.T, rule string) *sessionEnv {
 	e := &sessionEnv{env: newEnv(t), rule: rule, ids: [3]int64{1, 2, 3}}
 	e.enableSticky(rule)
+	e.key = stickyKey(e.gw.rules.override[0], testGroup, testModel, "s1")
+	e.fail = func(id int64, status int) { e.up.set("acc-"+itoa(id), &upstreamRule{status: status}) }
 	e.send = func() (int, *core.UsageRecord) {
 		r := e.messages(withSession(body(testModel, false), "s1"))
 		return r.status, e.record()
@@ -118,6 +122,12 @@ func wsSessionEnv(t *testing.T, rule string) *sessionEnv {
 		Match: r.Match, KeySources: r.KeySources, TTLSeconds: r.TTLSeconds, KeyIncludes: r.KeyIncludes, OnFailure: rule}})
 	e.gw.rules.mu.Unlock()
 	e.setSettings(noQueueSettings(), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
+	e.key = stickyKey(e.gw.rules.override[0], testGroup, wsModel, "pk-1")
+	e.fail = func(id int64, status int) {
+		ws.wsUp.mu.Lock()
+		defer ws.wsUp.mu.Unlock()
+		ws.wsUp.reject["oa-"+itoa(id)] = status
+	}
 	e.send = func() (int, *core.UsageRecord) {
 		c := ws.mustDial()
 		defer c.conn.CloseNow()
@@ -252,10 +262,7 @@ func TestFailedAdmissionOfABoundSession(t *testing.T) {
 func TestRefusedSessionFollowsAConcurrentBinding(t *testing.T) {
 	eachSession(t, func(t *testing.T, e *sessionEnv) {
 		e.lim.refused[e.ids[0]] = true
-		e.lim.refusing = func() {
-			key, _ := e.binding()
-			_ = e.mr.Set(key, itoa(e.ids[2]))
-		}
+		e.lim.refusing = func() { _ = e.mr.Set(e.key, itoa(e.ids[2])) }
 		e.assertServed(t, e.ids[2])
 		e.assertBound(t, e.ids[2])
 		e.assertNoRebind(t)
