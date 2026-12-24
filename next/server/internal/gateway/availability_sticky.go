@@ -23,6 +23,27 @@ type poolAvailability struct {
 	unrefused int
 }
 
+// loadPool reads the accounts the group offers the request and prepares the
+// pool of those able to serve it (preparePool). When none is, by configuration
+// alone, it says so before anything is checked, bound or converted for the
+// request: a 404 for an endpoint no account serves or a protocol binding, a
+// plain 503 for a model list (notServed). stickyCtx is what the binding is read
+// under, sessionOwn names a session no sticky rule does (sessionIdentity).
+func (c *call) loadPool(ctx, stickyCtx context.Context, sessionOwn func(string) string) *gwError {
+	all, err := c.g.d.Accounts.Candidates(ctx, c.principal.Group.ID, c.routeKeys)
+	if err != nil {
+		return fromCore(core.ErrUnavailable.WithCause(err), errTypeInternal)
+	}
+	if len(all) == 0 && c.endpointUnserved(ctx) {
+		return errEndpointNotServed
+	}
+	eligible, verdict := c.eligibleAccounts(all)
+	if e := c.notServed(ctx, verdict); e != nil {
+		return e
+	}
+	return c.preparePool(ctx, stickyCtx, eligible, sessionOwn)
+}
+
 // preparePool resolves the request's sticky binding first and runs either a
 // single-account availability check on the bound account (deferring the rest
 // of eligible until needed) or the full-pool availability precheck.

@@ -45,24 +45,7 @@ type attemptResult struct {
 // dispatch schedules accounts and forwards the request, failing over up to
 // max_attempts times. Once bytes reached the client it never fails over.
 func (c *call) dispatch(ctx context.Context) {
-	all, err := c.g.d.Accounts.Candidates(ctx, c.principal.Group.ID, c.routeKeys)
-	if err != nil {
-		c.fail(fromCore(core.ErrUnavailable.WithCause(err), errTypeInternal))
-		return
-	}
-	if len(all) == 0 && c.endpointUnserved(ctx) {
-		c.fail(errEndpointNotServed)
-		return
-	}
-	eligible, verdict := c.eligibleAccounts(all)
-	// Every account offered is closed to the request by its configuration
-	// (protocol binding: a 404 like the one above; model list: a plain 503),
-	// before anything is checked, bound or converted for the request.
-	if e := c.notServed(ctx, verdict); e != nil {
-		c.fail(e)
-		return
-	}
-	if e := c.preparePool(ctx, ctx, eligible, core.RequestSession); e != nil {
+	if e := c.loadPool(ctx, ctx, core.RequestSession); e != nil {
 		c.fail(e)
 		return
 	}
@@ -143,19 +126,11 @@ func (c *call) dispatch(ctx context.Context) {
 			}
 		}
 	}
-	if last == nil || (last.RecordType != errTypeUpstream && last.RecordType != errTypeInvalidRequest && last.RecordType != errTypeModelAvailability &&
-		last.RecordType != errTypeClientCanceled && last.Status != http.StatusTooManyRequests && last.Code != codeConverterFailed) {
-		// Only upstream answers (and requests no upstream protocol can
-		// express, or a plugin's converter failed on) are worth relaying, and
-		// a client that left is recorded as such; plugin or account problems
-		// surface as "no available account".
-		last = c.unservedErr()
-	}
 	if lastAccount != 0 && c.rec.AccountID == nil {
 		id := lastAccount
 		c.rec.AccountID = &id
 	}
-	c.fail(last)
+	c.fail(c.finalError(last))
 	c.finishSticky(ctx, 0, false)
 }
 
@@ -183,9 +158,24 @@ func (c *call) noAccountErr(busy bool) *gwError {
 	}
 }
 
-// unservedErr is noAccountErr for a request whose attempts failed with nothing
-// worth relaying: busy when an account refused to admit it since the last one.
-func (c *call) unservedErr() *gwError {
+// finalError is the answer of a request that ran out of accounts or attempts,
+// last being why the last one did not serve it. Only what an upstream answered,
+// a request no upstream protocol can express and one a plugin's converter failed
+// on are worth relaying, and a client that left is recorded as such; plugin or
+// account problems surface as "no available account", or as busy when an account
+// refused to admit the request since. A native WebSocket has no conversion and
+// ends canceled attempts at once, so it never comes here with the converter's
+// error or a client that left.
+func (c *call) finalError(last *gwError) *gwError {
+	if last != nil {
+		switch last.RecordType {
+		case errTypeUpstream, errTypeInvalidRequest, errTypeModelAvailability, errTypeClientCanceled:
+			return last
+		}
+		if last.Status == http.StatusTooManyRequests || last.Code == codeConverterFailed {
+			return last
+		}
+	}
 	if c.admissionRefused {
 		return c.noAccountErr(true)
 	}
