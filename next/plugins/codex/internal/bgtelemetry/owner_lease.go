@@ -60,7 +60,7 @@ func (o *OwnerSupervisor) WakeOrUpdate(accountID int64, auth accountAuthSnapshot
 	if startedNew || crossedMin || cliState.PendingFlushPersona != nil || residencyExpired {
 		needWake = true
 	} else if w.holdingOwner && (w.keepCtx == nil || w.keepCtx.Err() == nil) {
-		needWake = !w.bootDispatched || w.auth.AccessToken == ""
+		needWake = (!w.bootDispatched && cliState.needsColdBoot(nowMs)) || w.auth.AccessToken == ""
 	} else {
 		needWake = nowMs-w.lastSignalMs >= 2_000
 	}

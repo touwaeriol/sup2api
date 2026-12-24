@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -504,5 +505,152 @@ func TestAutoResetInvalidationOutageMaxCapEpochFenceAndPositivePrune(t *testing.
 	svc.resetMu.RUnlock()
 	if lenAfterPrune != 2 || !has81 || !has82 {
 		t.Fatalf("expected expired positive sweep to leave 2 fresh entries (88881, 88882), got len=%d has81=%v has82=%v", lenAfterPrune, has81, has82)
+	}
+}
+
+// Every broadcast is lost: the node keeps its cached "no record" while a peer rewrites the shared record.
+func TestAvailabilityReevaluatesWithRecordReadByLostClaim(t *testing.T) {
+	const peerDelay = 2 * time.Second // still inside the 3s negative TTL
+	for _, tc := range []struct {
+		name        string
+		state       string
+		doneAgo     time.Duration
+		snapshotAgo time.Duration
+		failReads   bool
+		wantState   pluginv1.ModelAvailability_State
+		wantReason  string
+	}{
+		{name: "peer reset done", state: autoResetStateDone, snapshotAgo: time.Second,
+			wantState: pluginv1.ModelAvailability_AVAILABLE},
+		{name: "snapshot newer than the reset", state: autoResetStateDone, doneAgo: time.Second,
+			wantState: pluginv1.ModelAvailability_UNAVAILABLE, wantReason: availReasonCreditsDisabled},
+		{name: "reset outside the grace window", state: autoResetStateDone, doneAgo: 20 * time.Second, snapshotAgo: 21 * time.Second,
+			wantState: pluginv1.ModelAvailability_UNAVAILABLE, wantReason: availReasonCreditsDisabled},
+		{name: "peer had no card", state: autoResetStateNoCredit, snapshotAgo: time.Second,
+			wantState: pluginv1.ModelAvailability_UNAVAILABLE, wantReason: availReasonCreditsDisabled},
+		{name: "peer still resetting", state: autoResetStateInflight, snapshotAgo: time.Second,
+			wantState: pluginv1.ModelAvailability_UNAVAILABLE, wantReason: availReasonResetInflight},
+		{name: "KV read fails", state: autoResetStateDone, snapshotAgo: time.Second, failReads: true,
+			wantState: pluginv1.ModelAvailability_UNAVAILABLE, wantReason: availReasonCreditsDisabled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := persona.DefaultSettings()
+			st.AutoResetEnabled, st.AutoResetThresholdDir, st.AutoResetDays = true, "gte", 3
+			st.AutoCreditsEnabled = false
+			env := newAutoResetEnv(t, st)
+			svc := env.h.svc
+			ctx := context.Background()
+			curNow := testNow
+			svc.nowFn = func() time.Time { return curNow }
+			host := svc.host().(*autoResetFakeHost)
+			ckv := &countingAutoResetKV{KV: host.kv}
+			host.kv = ckv
+
+			t7d := testNow.Unix() + 5*86400
+			check := func(util7d float64, snapshotAt time.Time) *pluginv1.ModelAvailability {
+				t.Helper()
+				cand := func(id int64, util float64) *pluginv1.ModelAvailabilityCandidate {
+					return &pluginv1.ModelAvailabilityCandidate{
+						AccountId: id, AccountType: TypeOAuth, Model: "gpt-6.3-astra",
+						Quota: &pluginv1.AccountQuotaSnapshot{
+							UpdatedAtUnix: snapshotAt.Unix(),
+							Windows:       []*pluginv1.QuotaWindow{{Key: "7d", Utilization: util, ResetsAtUnix: t7d}},
+						},
+					}
+				}
+				res, err := svc.CheckModelAvailability(ctx, &pluginv1.CheckModelAvailabilityRequest{
+					NowUnix:    curNow.Unix(),
+					Candidates: []*pluginv1.ModelAvailabilityCandidate{cand(42, util7d), cand(99, 10)},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return res.GetResults()[0]
+			}
+
+			check(50, curNow) // caches "no record"
+			curNow = curNow.Add(peerDelay)
+			rec := autoResetRecord{
+				CycleResetAt: t7d, State: tc.state, AttemptID: "peer", RedeemRequestID: "peer-redeem",
+				UpdatedAt: curNow.Add(-tc.doneAgo).Unix(),
+			}
+			if tc.state == autoResetStateInflight {
+				rec.LeaseUntil = curNow.Unix() + autoResetLeaseSec
+			}
+			raw, _ := json.Marshal(rec)
+			if err := ckv.Set(ctx, KVAutoResetNamespace, "42", raw, 0); err != nil {
+				t.Fatal(err)
+			}
+			ckv.failReads.Store(tc.failReads)
+			batchReads := ckv.getManyCalls.Load()
+
+			check(50, curNow)
+			if got := ckv.getCalls.Load() + ckv.getManyCalls.Load() - batchReads; got != 0 {
+				t.Errorf("steady state made %d KV reads, want 0", got)
+			}
+
+			got := check(100, curNow.Add(-tc.snapshotAgo))
+			if got.GetState() != tc.wantState || got.GetReason() != tc.wantReason {
+				t.Errorf("availability = %v %q, want %v %q", got.GetState(), got.GetReason(), tc.wantState, tc.wantReason)
+			}
+			if gets, many := ckv.getCalls.Load(), ckv.getManyCalls.Load()-batchReads; gets != 1 || many != 0 {
+				t.Errorf("lost claim made %d Get and %d GetMany, want only the claim's own Get", gets, many)
+			}
+			if err := svc.WaitAsync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if n := env.consumeCalls.Load(); n != 0 {
+				t.Errorf("redeemed %d cards after the peer's attempt", n)
+			}
+		})
+	}
+}
+
+// #102: a 429 during a peer's reset must not disable the account even when its broadcast was lost.
+func TestClassify429DuringPeerResetKeepsAccountActiveWithoutBroadcast(t *testing.T) {
+	st := persona.DefaultSettings()
+	st.AutoResetEnabled, st.AutoResetThresholdDir, st.AutoResetDays = true, "gte", 3
+	st.AutoCreditsEnabled = false
+	env := newAutoResetEnv(t, st)
+	svc := env.h.svc
+	ctx := context.Background()
+	svc.nowFn = func() time.Time { return testNow }
+	host := svc.host().(*autoResetFakeHost)
+	t7d := testNow.Unix() + 5*86400
+
+	svc.loadAutoResetStates(ctx, []int64{42}) // caches "no record"
+	raw, _ := json.Marshal(autoResetRecord{
+		CycleResetAt: t7d, State: autoResetStateInflight, AttemptID: "peer", RedeemRequestID: "peer-redeem",
+		LeaseUntil: testNow.Unix() + autoResetLeaseSec, UpdatedAt: testNow.Unix(),
+	})
+	if err := host.kv.Set(ctx, KVAutoResetNamespace, "42", raw, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	quotaHeaders, err := QuotaHeadersFromManifest(testManifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := svc.ClassifyError(ctx, &pluginv1.ClassifyErrorRequest{
+		Account: host.acc,
+		Status:  429,
+		Headers: map[string]string{
+			"x-codex-secondary-window-minutes": "10080",
+			"x-codex-secondary-used-percent":   "100",
+			"x-codex-secondary-reset-at":       strconv.FormatInt(t7d, 10),
+		},
+		BodyPrefix: []byte(`{"error":{"type":"usage_limit_reached","message":"limit"}}`),
+	}, quotaHeaders)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.GetAction() != pluginv1.ClassifyErrorResponse_ACTION_FAILOVER || resp.GetAutomaticState() != nil {
+		t.Errorf("429 during a peer reset = %v state=%v, want failover without a state change", resp.GetAction(), resp.GetAutomaticState())
+	}
+	if err := svc.WaitAsync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := env.consumeCalls.Load(); n != 0 {
+		t.Errorf("redeemed %d cards while the peer holds the lease", n)
 	}
 }

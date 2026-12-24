@@ -90,9 +90,7 @@ func (o *OwnerSupervisor) loadOwnerTickState(ctx context.Context, accountID int6
 }
 
 func (o *OwnerSupervisor) maybeDispatchOwnerColdBoot(w *accountWorker, st ClientState, auth accountAuthSnapshot, nowMs int64) {
-	needColdBoot := st.PendingFlushPersona != nil || !st.BootCompleted || nowMs >= st.AccountsCheckDueMs ||
-		st.LastModelsMs == 0 || !st.SettingsFetched || (persona.IsManagedConfigPlan(st.PlanType) && st.LastBundleMs == 0)
-	if !needColdBoot || auth.AccessToken == "" {
+	if !st.needsColdBoot(nowMs) || auth.AccessToken == "" {
 		return
 	}
 	dispatchBoot := false
