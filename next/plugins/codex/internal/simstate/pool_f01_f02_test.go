@@ -381,9 +381,10 @@ func TestPoolProbeOverflowSubagentAndFailoverParity(t *testing.T) {
 	mgr := NewManager(Config{Host: host, Clock: func() time.Time { return curNow }, NodeID: "node-1"})
 	defer func() { _ = mgr.Shutdown(ctx) }()
 
-	// 1. 16 concurrent probes share 1 deterministic HMAC pair with 0 cli:pool key written.
+	// 1. 16 concurrent probes on a cold account mint 16 distinct monotonic real-time UUIDv7 TurnIDs with 0 cli:pool writes.
 	const probeAcct int64 = 401
-	var pThr0, pTurn0 string
+	seenProbeTurns := make(map[string]struct{}, 16)
+	var prevProbeTs int64
 	for i := range 16 {
 		out, err := mgr.PrepareTurnState(ctx, PrepareInput{
 			AccountID: probeAcct, LogicalThreadID: fmt.Sprintf("p-%d", i), IsProbe: true,
@@ -392,21 +393,32 @@ func TestPoolProbeOverflowSubagentAndFailoverParity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("probe %d: %v", i, err)
 		}
-		if i == 0 {
-			pThr0, pTurn0 = out.PoolDecision.ThreadID, out.PoolDecision.TurnID
-		} else if out.PoolDecision.ThreadID != pThr0 || out.PoolDecision.TurnID != pTurn0 {
-			t.Fatalf("probe %d drifted IDs", i)
+		thrID, turnID := out.PoolDecision.ThreadID, out.PoolDecision.TurnID
+		if !IsPlausibleUUIDv7(thrID) || !IsPlausibleUUIDv7(turnID) {
+			t.Fatalf("probe %d produced non-UUIDv7 IDs: thr=%q turn=%q", i, thrID, turnID)
 		}
+		if _, dup := seenProbeTurns[turnID]; dup {
+			t.Fatalf("probe %d collided TurnID %q", i, turnID)
+		}
+		seenProbeTurns[turnID] = struct{}{}
+		turnTs := UUIDv7TimestampMs(turnID)
+		if UUIDv7TimestampMs(thrID) >= turnTs || turnTs <= prevProbeTs || turnTs < curNow.UnixMilli() {
+			t.Fatalf("probe %d broke timestamp monotonicity: thrTs=%d turnTs=%d prev=%d now=%d",
+				i, UUIDv7TimestampMs(thrID), turnTs, prevProbeTs, curNow.UnixMilli())
+		}
+		prevProbeTs = turnTs
 	}
 	if _, found, _ := host.KV().Get(ctx, Namespace, KeyPool(probeAcct)); found {
 		t.Fatal("IsProbe must never write cli:pool")
 	}
 
 	// 2. 6 user turns on same thread: first 5 passthrough, 6th borrows turn 0 without fake collab_spawn;
+	// probes on active userAcct read-only borrow active SessionSlot & RootTurnSlot with 0 cli:pool CAS writes;
 	// cross-account failover on account 403 isolates thread & turn IDs!
 	const userAcct int64 = 402
 	uThr := MintUUIDv7WithMinTs(curNow.UnixMilli())
 	turns := make([]string, 6)
+	activeRoots := make(map[string]bool, 5)
 	for i := range 6 {
 		turns[i] = MintUUIDv7WithMinTs(curNow.UnixMilli() + int64(10+i*10))
 		out, err := mgr.PrepareTurnState(ctx, PrepareInput{
@@ -417,12 +429,40 @@ func TestPoolProbeOverflowSubagentAndFailoverParity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("turn %d: %v", i, err)
 		}
+		if i < 5 {
+			activeRoots[turns[i]] = true
+		}
 		if i < 5 && (out.PoolDecision.TurnBorrowed || out.PoolDecision.TurnID != turns[i]) {
 			t.Fatalf("turn %d should pass through unchanged: %+v", i, out.PoolDecision)
 		}
 		if i == 5 && (!out.PoolDecision.TurnBorrowed || out.PoolDecision.RootTurnID != turns[0] || out.PoolDecision.BorrowedSubagent != "") {
 			t.Fatalf("turn 5 overflow should borrow turns[0] on same thread without fake collab_spawn: %+v", out.PoolDecision)
 		}
+	}
+
+	rawPoolBeforeProbe, foundPool, _ := host.KV().Get(ctx, Namespace, KeyPool(userAcct))
+	if !foundPool {
+		t.Fatal("expected active cli:pool on userAcct")
+	}
+	peerMgr := NewManager(Config{Host: host, Clock: func() time.Time { return curNow }, NodeID: "node-peer-ro"})
+	defer func() { _ = peerMgr.Shutdown(ctx) }()
+	for idx, m := range []*Manager{mgr, peerMgr} {
+		pOut, err := m.PrepareTurnState(ctx, PrepareInput{
+			AccountID: userAcct, LogicalThreadID: fmt.Sprintf("active-probe-%d", idx), IsProbe: true,
+			SessionPoolSize: 4, TurnPoolSize: 5,
+		})
+		if err != nil {
+			t.Fatalf("active probe %d: %v", idx, err)
+		}
+		dec := pOut.PoolDecision
+		if dec.ThreadID != uThr || !dec.TurnBorrowed || !activeRoots[dec.RootTurnID] || dec.ParentTurnID == "" ||
+			dec.TurnID == dec.RootTurnID || UUIDv7TimestampMs(dec.TurnID) <= UUIDv7TimestampMs(dec.RootTurnID) {
+			t.Fatalf("active probe %d failed to read-only borrow active SessionSlot/RootTurnSlot: %+v", idx, dec)
+		}
+	}
+	rawPoolAfterProbe, _, _ := host.KV().Get(ctx, Namespace, KeyPool(userAcct))
+	if string(rawPoolAfterProbe) != string(rawPoolBeforeProbe) {
+		t.Fatalf("active IsProbe mutated cli:pool!\nbefore: %s\nafter:  %s", rawPoolBeforeProbe, rawPoolAfterProbe)
 	}
 
 	failover, err := mgr.PrepareTurnState(ctx, PrepareInput{

@@ -95,7 +95,7 @@ func (p *IngestPool) ingestTurnStarted(ctx context.Context, obs BridgeWireObserv
 	if isChatGPT && len(obs.SetCookies) > 0 {
 		p.stateMgr.ApplyCookieUpdatesForURL(ctx, obs.AccountID, proxyFP, obs.URL, obs.SetCookies, now)
 	}
-	if isProbeOrTestRequestKind(obs.RequestKind) {
+	if isTestRequestKind(obs.RequestKind) {
 		return
 	}
 	p.applyObsModelsETag(ctx, obs, isChatGPT, now)
@@ -135,7 +135,7 @@ func (p *IngestPool) ingestHeaders(ctx context.Context, obs BridgeWireObservatio
 	threadID, turnID := strings.TrimSpace(obs.ThreadID), strings.TrimSpace(obs.TurnID)
 	obsLogicalID := cmp.Or(strings.TrimSpace(obs.LogicalThreadID), threadID)
 	var rec *activeTurnRecord
-	if !isProbeOrTestRequestKind(obs.RequestKind) {
+	if !isTestRequestKind(obs.RequestKind) {
 		rec = p.turns.Lookup(obs.AccountID, obsLogicalID, threadID, turnID, false, failed)
 	}
 	metaThreadID := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.LogicalThreadID }), obsLogicalID)
@@ -151,7 +151,7 @@ func (p *IngestPool) ingestHeaders(ctx context.Context, obs BridgeWireObservatio
 	if isChatGPT && len(obs.SetCookies) > 0 {
 		p.stateMgr.ApplyCookieUpdatesForURL(ctx, obs.AccountID, proxyFP, obs.URL, obs.SetCookies, now)
 	}
-	if isProbeOrTestRequestKind(obs.RequestKind) {
+	if isTestRequestKind(obs.RequestKind) {
 		return
 	}
 	p.applyObsModelsETag(ctx, obs, isChatGPT, now)
@@ -197,7 +197,7 @@ func (p *IngestPool) ingestTurnDone(ctx context.Context, obs BridgeWireObservati
 	threadID, turnID := strings.TrimSpace(obs.ThreadID), strings.TrimSpace(obs.TurnID)
 	obsLogicalID := cmp.Or(strings.TrimSpace(obs.LogicalThreadID), threadID)
 	var rec *activeTurnRecord
-	if !isProbeOrTestRequestKind(obs.RequestKind) {
+	if !isTestRequestKind(obs.RequestKind) {
 		rec = p.turns.Lookup(obs.AccountID, obsLogicalID, threadID, turnID, true, failed)
 		if rec != nil {
 			defer rec.zeroAll()
@@ -215,7 +215,7 @@ func (p *IngestPool) ingestTurnDone(ctx context.Context, obs BridgeWireObservati
 	if isChatGPT && len(obs.SetCookies) > 0 {
 		p.stateMgr.ApplyCookieUpdatesForURL(ctx, obs.AccountID, proxyFP, obs.URL, obs.SetCookies, now)
 	}
-	if isProbeOrTestRequestKind(obs.RequestKind) {
+	if isTestRequestKind(obs.RequestKind) {
 		return
 	}
 	p.applyObsModelsETag(ctx, obs, isChatGPT, now)

@@ -137,13 +137,15 @@ func TestP0_1ForeignToolLoopHoldsPendingAndAggregatesSingleTurnEvent(t *testing.
 	}
 
 	dur := int64(200)
+	ttft := int64(45)
 	s1 := prep("step-1", false)
 	b1, _ := json.Marshal(BridgeWireObservation{
 		Kind: ObsKindTurnDone, Status: 200, AccountID: 7, ThreadID: s1.Meta.FinalThreadID,
 		LogicalThreadID: "cc-foreign-loop", TurnID: s1.Meta.FinalTurnID, ResponseID: "r1", CompletedStatus: "completed",
-		ObsTimingWire: ObsTimingWire{DurationMs: &dur},
+		ObsTimingWire: ObsTimingWire{TTFTMs: &ttft, DurationMs: &dur},
 		ObsPayloadWire: ObsPayloadWire{
 			HasPendingToolCalls: true,
+			Usage:               &simstate.UsageObservation{InputTokens: 100, OutputTokens: 20, TotalTokens: 120},
 			Tools:               &simstate.ToolsObservation{Total: 1, DynamicTool: 1},
 			ObservedTools:       []ObservedToolCall{{Kind: "dynamic", CallID: "c_bash", Name: "Bash"}},
 		},
@@ -151,6 +153,7 @@ func TestP0_1ForeignToolLoopHoldsPendingAndAggregatesSingleTurnEvent(t *testing.
 	svc.OnStdoutLine(b1)
 	_ = svc.WaitAsync(ctx)
 
+	ch.advance(1200 * time.Millisecond)
 	s2 := prep("step-2", true)
 	b2, _ := json.Marshal(BridgeWireObservation{
 		Kind: ObsKindTurnDone, Status: 200, AccountID: 7, ThreadID: s2.Meta.FinalThreadID,
@@ -158,6 +161,7 @@ func TestP0_1ForeignToolLoopHoldsPendingAndAggregatesSingleTurnEvent(t *testing.
 		ObsTimingWire: ObsTimingWire{DurationMs: &dur},
 		ObsPayloadWire: ObsPayloadWire{
 			HasPendingToolCalls: true,
+			Usage:               &simstate.UsageObservation{InputTokens: 150, OutputTokens: 30, TotalTokens: 180},
 			Tools:               &simstate.ToolsObservation{Total: 2, MCPTool: 1, DynamicTool: 1},
 			ObservedTools: []ObservedToolCall{
 				{Kind: "dynamic", CallID: "c_edit", Name: "Edit"},
@@ -168,17 +172,64 @@ func TestP0_1ForeignToolLoopHoldsPendingAndAggregatesSingleTurnEvent(t *testing.
 	svc.OnStdoutLine(b2)
 	_ = svc.WaitAsync(ctx)
 
+	ch.advance(1500 * time.Millisecond)
 	s3 := prep("step-3", true)
 	b3, _ := json.Marshal(BridgeWireObservation{
 		Kind: ObsKindTurnDone, Status: 200, AccountID: 7, ThreadID: s3.Meta.FinalThreadID,
 		LogicalThreadID: "cc-foreign-loop", TurnID: s3.Meta.FinalTurnID, ResponseID: "r3", CompletedStatus: "completed",
-		ObsTimingWire:  ObsTimingWire{DurationMs: &dur},
-		ObsPayloadWire: ObsPayloadWire{HasPendingToolCalls: false, Tools: &simstate.ToolsObservation{}},
+		ObsTimingWire: ObsTimingWire{DurationMs: &dur},
+		ObsPayloadWire: ObsPayloadWire{
+			HasPendingToolCalls: false,
+			Usage:               &simstate.UsageObservation{InputTokens: 200, OutputTokens: 50, TotalTokens: 250},
+			Tools:               &simstate.ToolsObservation{},
+		},
 	})
 	svc.OnStdoutLine(b3)
 	_ = svc.WaitAsync(ctx)
 
-	var turnEvents []gjson.Result
+	// Companion check: official exec_command + apply_patch multi-step loop still preserves real multi-step count & tool_blocking_ms.
+	prepOfficial := func(step string, cont bool) PrepareOutput {
+		out, err := svc.PrepareRequest(ctx, PrepareInput{
+			PrepareInput: simstate.PrepareInput{
+				AccountID: 7, SessionPoolSize: 4, TurnPoolSize: 5,
+				SynthesizedThreadUUID: true, SynthesizedTurnUUID: true, IsToolContinuation: cont,
+				LogicalThreadID: "official-tool-loop", TurnID: step,
+				PrepareTurnContext: simstate.PrepareTurnContext{TelemetryEnabled: true, Model: "gpt-5.3-codex"},
+			},
+			TurnAuthInput: TurnAuthInput{AccessToken: tok, UserAgent: ua, Originator: "codex-tui"},
+		})
+		if err != nil {
+			t.Fatalf("PrepareRequest(%s): %v", step, err)
+		}
+		return out
+	}
+	ch.advance(500 * time.Millisecond)
+	o1 := prepOfficial("off-1", false)
+	ob1, _ := json.Marshal(BridgeWireObservation{
+		Kind: ObsKindTurnDone, Status: 200, AccountID: 7, ThreadID: o1.Meta.FinalThreadID,
+		LogicalThreadID: "official-tool-loop", TurnID: o1.Meta.FinalTurnID, ResponseID: "ro1", CompletedStatus: "completed",
+		ObsTimingWire: ObsTimingWire{DurationMs: &dur},
+		ObsPayloadWire: ObsPayloadWire{
+			HasPendingToolCalls: true,
+			Tools:               &simstate.ToolsObservation{Total: 1, ShellCommand: 1},
+			ObservedTools:       []ObservedToolCall{{Kind: "shell", CallID: "c_exec", Name: "exec_command"}},
+		},
+	})
+	svc.OnStdoutLine(ob1)
+	_ = svc.WaitAsync(ctx)
+
+	ch.advance(700 * time.Millisecond)
+	o2 := prepOfficial("off-2", true)
+	ob2, _ := json.Marshal(BridgeWireObservation{
+		Kind: ObsKindTurnDone, Status: 200, AccountID: 7, ThreadID: o2.Meta.FinalThreadID,
+		LogicalThreadID: "official-tool-loop", TurnID: o2.Meta.FinalTurnID, ResponseID: "ro2", CompletedStatus: "completed",
+		ObsTimingWire:  ObsTimingWire{DurationMs: &dur},
+		ObsPayloadWire: ObsPayloadWire{HasPendingToolCalls: false, Tools: &simstate.ToolsObservation{}},
+	})
+	svc.OnStdoutLine(ob2)
+	_ = svc.WaitAsync(ctx)
+
+	turnByID := map[string]gjson.Result{}
 	for _, r := range ch.snapshotReqs() {
 		if !strings.Contains(r.URL, "/analytics-events/events") {
 			continue
@@ -189,13 +240,177 @@ func TestP0_1ForeignToolLoopHoldsPendingAndAggregatesSingleTurnEvent(t *testing.
 				t.Fatalf("foreign/private tool leaked detail event: %s", ev.Raw)
 			}
 			if et == EventTurn {
-				turnEvents = append(turnEvents, ev.Get("event_params"))
+				ep := ev.Get("event_params")
+				turnByID[ep.Get("turn_id").Str] = ep
 			}
 		}
 	}
-	if len(turnEvents) != 1 || turnEvents[0].Get("sampling_request_count").Int() != 3 ||
-		turnEvents[0].Get("total_tool_call_count").Int() != 0 || turnEvents[0].Get("dynamic_tool_call_count").Int() != 0 {
-		t.Fatalf("expected 1 aggregated 3-step codex_turn_event with 0 tool counts, got %v", turnEvents)
+	foreignEP, ok := turnByID[s1.Meta.FinalTurnID]
+	if !ok {
+		t.Fatalf("missing folded foreign-tool codex_turn_event for %s (got=%v)", s1.Meta.FinalTurnID, turnByID)
+	}
+	if foreignEP.Get("sampling_request_count").Int() != 1 || foreignEP.Get("tool_blocking_ms").Int() != 0 ||
+		foreignEP.Get("total_tool_call_count").Int() != 0 || foreignEP.Get("dynamic_tool_call_count").Int() != 0 ||
+		foreignEP.Get("sampling_ms").Int() != 600 || foreignEP.Get("input_tokens").Int() != 450 ||
+		foreignEP.Get("output_tokens").Int() != 100 || foreignEP.Get("total_tokens").Int() != 550 {
+		t.Fatalf("expected folded 1-step self-consistent codex_turn_event with summed sampling_ms/tokens, got %s", foreignEP.Raw)
+	}
+	officialEP, ok := turnByID[o1.Meta.FinalTurnID]
+	if !ok || officialEP.Get("sampling_request_count").Int() != 2 || officialEP.Get("tool_blocking_ms").Int() != 500 ||
+		officialEP.Get("total_tool_call_count").Int() != 1 || officialEP.Get("shell_command_count").Int() != 1 {
+		t.Fatalf("expected official exec_command 2-step turn event with tool_blocking_ms=500, got %s", officialEP.Raw)
+	}
+}
+
+func TestHTTPFallbackFiveMinuteWindowAndProbeAnalyticsClosure(t *testing.T) {
+	ch := newClusterHarness(t)
+	svc := New(Config{Host: ch.baseHost, Clock: ch.clock, NodeID: "node-a"})
+	defer func() { _ = svc.Shutdown(context.Background()) }()
+	ctx := context.Background()
+	tok := makeJWT(1700000100, 1900000100)
+	ua := "codex-tui/0.179.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.179.0)"
+	dur := int64(150)
+
+	runTurn := func(turnID, transport string, isProbe bool) PrepareOutput {
+		out, err := svc.PrepareRequest(ctx, PrepareInput{
+			PrepareInput: simstate.PrepareInput{
+				AccountID: 7, IsProbe: isProbe, SessionPoolSize: 4, TurnPoolSize: 5,
+				LogicalThreadID: "thr-" + turnID, TurnID: turnID,
+				PrepareTurnContext: simstate.PrepareTurnContext{
+					TelemetryEnabled: true, WebSocket: transport == "ws", Model: "gpt-5.3-codex",
+				},
+			},
+			TurnAuthInput: TurnAuthInput{AccessToken: tok, UserAgent: ua, Originator: "codex-tui"},
+		})
+		if err != nil {
+			t.Fatalf("PrepareRequest(%s): %v", turnID, err)
+		}
+		status := 200
+		if transport == "ws" {
+			status = 101
+		}
+		obs, _ := json.Marshal(BridgeWireObservation{
+			Kind: ObsKindTurnDone, Transport: transport, Status: status, AccountID: 7,
+			ThreadID: out.Meta.FinalThreadID, LogicalThreadID: out.Meta.LogicalThreadID,
+			TurnID: out.Meta.FinalTurnID, RequestKind: out.Meta.EffectiveRequestKind,
+			AuxHelper: out.Meta.AuxHelper, ResponseID: "resp-" + turnID, CompletedStatus: "completed",
+			ObsTimingWire: ObsTimingWire{DurationMs: &dur},
+		})
+		svc.OnStdoutLine(obs)
+		_ = svc.Flush(ctx)
+		return out
+	}
+
+	countExportedFallback := func() int {
+		cnt := 0
+		for _, r := range ch.snapshotReqs() {
+			if strings.Contains(r.URL, "/otlp/v1/metrics") && strings.Contains(string(r.Body), `"codex.transport.fallback_to_http"`) {
+				if !strings.Contains(string(r.Body), `"responses_websocket"`) {
+					t.Fatalf("fallback_to_http missing from_wire_api=responses_websocket tag: %s", string(r.Body))
+				}
+				cnt++
+			}
+		}
+		return cnt
+	}
+
+	// 1. WS turn emits 0 fallback_to_http.
+	_ = runTurn("01970000-0000-7000-8000-000000000901", "ws", false)
+	ch.advance(65 * time.Second)
+	svc.TriggerOwnerTick(ctx)
+	if got := countExportedFallback(); got != 0 {
+		t.Fatalf("WS turn must emit 0 fallback_to_http, got %d", got)
+	}
+
+	// 2. First HTTP turn + second HTTP turn within 5m (+2m) + probe HTTP turn (+1m) -> exactly 1 fallback_to_http in window!
+	_ = runTurn("01970000-0000-7000-8000-000000000902", "http", false)
+	ch.advance(2 * time.Minute)
+	svc.TriggerOwnerTick(ctx)
+	if got := countExportedFallback(); got != 1 {
+		t.Fatalf("first HTTP turn must emit 1 fallback_to_http, got %d", got)
+	}
+	countThreadInits := func() int {
+		cnt := 0
+		for _, r := range ch.snapshotReqs() {
+			if !strings.Contains(r.URL, "/analytics-events/events") {
+				continue
+			}
+			for _, ev := range gjson.GetBytes(r.Body, "events").Array() {
+				if ev.Get("event_type").Str == EventThreadInitialized {
+					cnt++
+				}
+			}
+		}
+		return cnt
+	}
+
+	_ = runTurn("01970000-0000-7000-8000-000000000903", "http", false)
+	initsBeforeProbe := countThreadInits()
+	ch.advance(1 * time.Minute)
+	probeOut := runTurn("probe-1", "http", true)
+	if got := countThreadInits(); got != initsBeforeProbe {
+		t.Fatalf("IsProbe must not emit codex_thread_initialized (before=%d after=%d)", initsBeforeProbe, got)
+	}
+	// Also test a cold-account probe (account 8) to ensure fresh probe threads never emit codex_thread_initialized either!
+	coldProbeOut, err := svc.PrepareRequest(ctx, PrepareInput{
+		PrepareInput: simstate.PrepareInput{
+			AccountID: 8, IsProbe: true, SessionPoolSize: 4, TurnPoolSize: 5,
+			PrepareTurnContext: simstate.PrepareTurnContext{TelemetryEnabled: true, Model: "gpt-5.3-codex"},
+		},
+		TurnAuthInput: TurnAuthInput{AccessToken: tok, UserAgent: ua, Originator: "codex-tui"},
+	})
+	if err != nil {
+		t.Fatalf("cold probe PrepareRequest: %v", err)
+	}
+	coldObs, _ := json.Marshal(BridgeWireObservation{
+		Kind: ObsKindTurnDone, Transport: "http", Status: 200, AccountID: 8,
+		ThreadID: coldProbeOut.Meta.FinalThreadID, LogicalThreadID: coldProbeOut.Meta.LogicalThreadID,
+		TurnID: coldProbeOut.Meta.FinalTurnID, RequestKind: "probe", AuxHelper: true,
+		ResponseID: "resp-cold-probe", CompletedStatus: "completed", ObsTimingWire: ObsTimingWire{DurationMs: &dur},
+	})
+	svc.OnStdoutLine(coldObs)
+	_ = svc.Flush(ctx)
+	if got := countThreadInits(); got != initsBeforeProbe {
+		t.Fatalf("cold IsProbe must not emit codex_thread_initialized (before=%d after=%d)", initsBeforeProbe, got)
+	}
+	ch.advance(65 * time.Second)
+	svc.TriggerOwnerTick(ctx)
+	if got := countExportedFallback(); got != 2 { // 1 for account 7 + 1 for cold account 8!
+		t.Fatalf("expected 1 fallback_to_http on acct 7 and 1 on cold acct 8, got %d", got)
+	}
+
+	// 3. After 5m window expires on account 7, next HTTP turn emits 1 new fallback_to_http.
+	ch.advance(2 * time.Minute)
+	_ = runTurn("01970000-0000-7000-8000-000000000904", "http", false)
+	ch.advance(65 * time.Second)
+	svc.TriggerOwnerTick(ctx)
+	if got := countExportedFallback(); got != 3 {
+		t.Fatalf("HTTP turn after 5m window must re-emit fallback_to_http (want 3, got %d)", got)
+	}
+
+	// 4. Verify IsProbe with TelemetryEnabled=true emitted 1 clean codex_turn_event and created 0 thr:meta for probe thread!
+	sawProbeTurnEvent, sawColdProbeTurnEvent := false, false
+	for _, r := range ch.snapshotReqs() {
+		if !strings.Contains(r.URL, "/analytics-events/events") {
+			continue
+		}
+		for _, ev := range gjson.GetBytes(r.Body, "events").Array() {
+			if ev.Get("event_type").Str == EventTurn {
+				switch ev.Get("event_params.turn_id").Str {
+				case probeOut.Meta.FinalTurnID:
+					sawProbeTurnEvent = true
+				case coldProbeOut.Meta.FinalTurnID:
+					sawColdProbeTurnEvent = true
+				}
+			}
+		}
+	}
+	if !sawProbeTurnEvent || !sawColdProbeTurnEvent {
+		t.Fatalf("expected IsProbe with TelemetryEnabled=true to emit clean codex_turn_event (active=%v cold=%v)",
+			sawProbeTurnEvent, sawColdProbeTurnEvent)
+	}
+	if _, found := svc.Store().GetFresh(ctx, simstate.KeyThreadMeta(8, coldProbeOut.Meta.FinalThreadID), simstate.TTLThreadMeta); found {
+		t.Fatal("IsProbe must never persist thr:meta")
 	}
 }
 
@@ -236,7 +451,8 @@ func TestP1_5BuildTurnEventsPayloadPlacesTurnEventLast(t *testing.T) {
 	}
 }
 
-func countResidencyCalls(reqs []recordedHTTPReq) (procStarts, acctChecks, startupBundles, refreshBundles, modelsCalls int) {
+func countResidencyCalls(t *testing.T, reqs []recordedHTTPReq) (procStarts, acctChecks, bundleCalls, modelsCalls int) {
+	t.Helper()
 	for _, r := range reqs {
 		switch {
 		case strings.Contains(r.URL, "/wham/accounts/check"):
@@ -248,11 +464,11 @@ func countResidencyCalls(reqs []recordedHTTPReq) (procStarts, acctChecks, startu
 				procStarts++
 			}
 		case strings.Contains(r.URL, "/wham/config/bundle"):
-			if strings.Contains(r.Headers["user-agent"], "Codex Desktop/") || strings.Contains(r.Headers["user-agent"], "codex-tui/") {
-				refreshBundles++
-			} else {
-				startupBundles++
+			ua := r.Headers["user-agent"]
+			if !strings.Contains(ua, "(codex-tui;") && !strings.Contains(ua, "(Codex Desktop;") {
+				t.Fatalf("/wham/config/bundle sent non-BackendClient UA %q", ua)
 			}
+			bundleCalls++
 		}
 	}
 	return
@@ -266,7 +482,7 @@ func TestP1_7IdleParkWarmResumeWithin8hAndColdRestartAfter8hOrPersonaChange(t *t
 	tok := makeJWT(1700000100, 1900000100)
 	tuiUA := "codex-tui/0.179.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.179.0)"
 	desktopUA := "Codex Desktop/0.179.0 (Ubuntu 24.4.0; x86_64) unknown (Codex Desktop; 26.1215.22330)"
-	countCalls := func() (int, int, int, int, int) { return countResidencyCalls(ch.snapshotReqs()) }
+	countCalls := func() (int, int, int, int) { return countResidencyCalls(t, ch.snapshotReqs()) }
 	sendTurn := func(turnID, ua, orig string) {
 		_, err := svc.PrepareRequest(ctx, PrepareInput{
 			PrepareInput: simstate.PrepareInput{
@@ -303,38 +519,52 @@ func TestP1_7IdleParkWarmResumeWithin8hAndColdRestartAfter8hOrPersonaChange(t *t
 	if !stParked.BootCompleted || !stParked.ProcessStartRecorded || stParked.LastActiveMs != 0 || stParked.ProcessResidentUntilMs <= ch.clock().UnixMilli() {
 		t.Fatalf("expected daemon residency preserved across 16m idle park, got %+v", stParked)
 	}
-	p1, ac1, sb1, _, m1 := countCalls()
-	if p1 != 1 || ac1 != 1 || sb1 != 1 || m1 != 1 {
-		t.Fatalf("after initial boot+park: proc=%d acct=%d startupBundle=%d models=%d", p1, ac1, sb1, m1)
+	// Verify AccountsCheckDueMs is scheduled for 30..60m periodic re-check (not 1<<60 sentinel).
+	if stParked.AccountsCheckDueMs <= stParked.BootedAtMs || stParked.AccountsCheckDueMs > stParked.BootedAtMs+(61*time.Minute).Milliseconds() {
+		t.Fatalf("expected AccountsCheckDueMs within 30..60m jitter window, got %d (booted=%d)", stParked.AccountsCheckDueMs, stParked.BootedAtMs)
+	}
+	p1, ac1, b1, m1 := countCalls()
+	if p1 != 1 || ac1 != 1 || b1 != 1 || m1 != 1 {
+		t.Fatalf("after initial boot+park: proc=%d acct=%d bundle=%d models=%d", p1, ac1, b1, m1)
 	}
 
-	// 2. Warm resume at +2h (< 8h): 0 duplicate codex.process.start, 0 cold-boot accounts/check, periodic models+bundle run.
-	ch.advance(2 * time.Hour)
+	// 2a. Warm resume at +10m (total 26m < 30m AccountsCheckDueMs): 0 duplicate process.start, 0 accounts/check, periodic models+bundle run.
+	ch.advance(10 * time.Minute)
 	sendTurn("01970000-0000-7000-8000-000000000302", tuiUA, "codex-tui")
+	p2a, ac2a, b2a, m2a := countCalls()
+	if p2a != 1 || ac2a != 1 || b2a <= b1 || m2a <= m1 {
+		t.Fatalf("warm resume <30m must NOT re-run process.start or accounts/check: proc=%d acct=%d bundle=%d->%d models=%d->%d",
+			p2a, ac2a, b1, b2a, m1, m2a)
+	}
+
+	// 2b. Advance +2h (>60m periodic AccountsCheckDueMs, <8h residency): periodic accounts/check re-runs with 0 duplicate process.start!
+	ch.advance(2 * time.Hour)
+	sendTurn("01970000-0000-7000-8000-000000000303", tuiUA, "codex-tui")
 	ch.advance(16 * time.Minute)
 	svc.TriggerOwnerTick(ctx)
-	p2, ac2, sb2, rb2, m2 := countCalls()
-	if p2 != 1 || ac2 != 1 || sb2 != 1 || m2 <= m1 || rb2 == 0 {
-		t.Fatalf("warm resume within 8h must NOT re-emit process.start or cold-boot: proc=%d acct=%d sb=%d rb=%d models=%d->%d", p2, ac2, sb2, rb2, m1, m2)
+	p2b, ac2b, b2b, m2b := countCalls()
+	if p2b != 1 || ac2b != 2 || b2b <= b2a || m2b <= m2a {
+		t.Fatalf("periodic recheck at +2h (<8h) must refresh accounts/check without process.start: proc=%d acct=%d bundle=%d models=%d",
+			p2b, ac2b, b2b, m2b)
 	}
 
 	// 3. Idle >= 8h expires residency -> fresh codex.process.start + cold boot!
 	ch.advance(8*time.Hour + time.Minute)
-	sendTurn("01970000-0000-7000-8000-000000000303", tuiUA, "codex-tui")
+	sendTurn("01970000-0000-7000-8000-000000000304", tuiUA, "codex-tui")
 	ch.advance(16 * time.Minute)
 	svc.TriggerOwnerTick(ctx)
-	p3, ac3, _, _, _ := countCalls()
-	if p3 != 2 || ac3 != 2 {
+	p3, ac3, _, _ := countCalls()
+	if p3 != 2 || ac3 != 3 {
 		t.Fatalf("idle >= 8h must trigger fresh process.start and accounts/check: proc=%d acct=%d", p3, ac3)
 	}
 
 	// 4. Persona change while parked (< 8h) also triggers fresh codex.process.start + cold boot!
-	ch.advance(30 * time.Minute)
-	sendTurn("01970000-0000-7000-8000-000000000304", desktopUA, "Codex Desktop")
+	ch.advance(20 * time.Minute)
+	sendTurn("01970000-0000-7000-8000-000000000305", desktopUA, "Codex Desktop")
 	ch.advance(16 * time.Minute)
 	svc.TriggerOwnerTick(ctx)
-	p4, ac4, _, _, _ := countCalls()
-	if p4 != 3 || ac4 != 3 {
+	p4, ac4, _, _ := countCalls()
+	if p4 != 3 || ac4 != 4 {
 		t.Fatalf("persona change after idle park must trigger fresh process.start and cold-boot: proc=%d acct=%d", p4, ac4)
 	}
 }
