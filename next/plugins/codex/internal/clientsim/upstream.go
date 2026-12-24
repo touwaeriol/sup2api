@@ -230,7 +230,7 @@ func (s *Simulator) prepareAndBackfillUpstream(
 	})
 	if !env.IsPrewarm && !env.IsProbe && !prep.Meta.AuxHelper && env.HasMissingReasoningTargets {
 		rawBody = svc.BackfillReasoningContext(
-			ctx, rawBody, accountID, logicalThr,
+			ctx, rawBody, accountID, logicalThr, prep.ReasoningBackendFetched,
 			env.MissingReasoningCallIDs, env.MissingReasoningMsgHashes,
 		)
 	}

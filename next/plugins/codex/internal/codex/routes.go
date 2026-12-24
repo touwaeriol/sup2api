@@ -25,6 +25,12 @@ func (p *Plugin) registerRoutes() {
 
 // OnBroadcast implements pluginsdk.BroadcastHandler.
 func (p *Plugin) OnBroadcast(ctx context.Context, in *pluginv1.OnBroadcastRequest) (*pluginv1.OnBroadcastResponse, error) {
+	if in.GetTopic() == acctpkg.AutoResetBroadcastTopic {
+		if err := p.acct.HandleBroadcast(ctx, in.GetTopic(), in.GetPayload()); err != nil {
+			return nil, err
+		}
+		return &pluginv1.OnBroadcastResponse{}, nil
+	}
 	if err := p.sim.HandleBroadcast(ctx, in.GetTopic(), in.GetPayload()); err != nil {
 		return nil, err
 	}

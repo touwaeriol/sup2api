@@ -208,26 +208,24 @@ func (a *AuthSync) ClearAllMemo() {
 }
 
 // MutateClientState atomically mutates cli:state:<acct_id> with TokenGeneration broadcast fencing ([P1] F-03).
-func (a *AuthSync) MutateClientState(
-	ctx context.Context,
-	accountID int64,
-	broadcastEvent string,
-	fn func(cur *ClientState, exists bool) bool,
+func (a *AuthSync) MutateClientState(ctx context.Context, accountID int64, broadcastEvent string, fn func(cur *ClientState, exists bool) bool) (ClientState, bool) {
+	return a.mutateClientStateWithInitial(ctx, accountID, broadcastEvent, false, nil, fn)
+}
+
+func (a *AuthSync) mutateClientStateWithInitial(
+	ctx context.Context, accountID int64, broadcastEvent string, initialKnown bool, initialRaw []byte, fn func(cur *ClientState, exists bool) bool,
 ) (ClientState, bool) {
 	if accountID <= 0 {
 		return ClientState{}, false
 	}
 	res, committed, err := kvstore.CASUpdateJSON(ctx, a.store, simstate.KeyClientState(accountID), simstate.TTLClientState, kvstore.CASOptions[ClientState]{
-		BroadcastEvent:  broadcastEvent,
-		BroadcastAcctID: accountID,
-		BroadcastRev:    func(st *ClientState) uint64 { return st.TokenGeneration },
+		InitialKnown: initialKnown, InitialRaw: initialRaw,
+		BroadcastEvent: broadcastEvent, BroadcastAcctID: accountID,
+		BroadcastRev: func(st *ClientState) uint64 { return st.TokenGeneration },
 	}, func(cur *ClientState, exists bool) (bool, error) {
 		return fn(cur, exists), nil
 	})
-	if err != nil {
-		return res, false
-	}
-	return res, committed
+	return res, err == nil && committed
 }
 
 func (a *AuthSync) shouldSaveClientAuth(accountID int64, auth accountAuthSnapshot, stateDirty bool, nowMs int64) bool {
@@ -280,7 +278,7 @@ func (a *AuthSync) LoadFreshClientAuth(ctx context.Context, accountID int64) (ac
 	return snap, true
 }
 
-// DeleteClientAuth deletes cli:auth:<acct_id> under ioMu via CASDeleteIf ([P2] F-13) and broadcasts eviction.
+// DeleteClientAuth deletes cli:auth:<acct_id> under its per-key shard lock via CASDeleteIf ([P2] F-13) and broadcasts eviction.
 func (a *AuthSync) DeleteClientAuth(ctx context.Context, accountID int64) {
 	if accountID <= 0 {
 		return
@@ -292,7 +290,7 @@ func (a *AuthSync) DeleteClientAuth(ctx context.Context, accountID int64) {
 	a.store.PublishState(ctx, simstate.BroadcastEventClientStateSync, accountID, k, nil, TTLClientAuth, 0)
 }
 
-// DeleteClientAuthIfIdle conditionally deletes cli:auth:<acct_id> under ioMu via CASDeleteIf ([P2] F-13).
+// DeleteClientAuthIfIdle conditionally deletes cli:auth:<acct_id> under its per-key shard lock via CASDeleteIf ([P2] F-13).
 func (a *AuthSync) DeleteClientAuthIfIdle(ctx context.Context, accountID, idleCutoffMs int64) {
 	if accountID <= 0 {
 		return
@@ -309,7 +307,7 @@ func (a *AuthSync) DeleteClientAuthIfIdle(ctx context.Context, accountID, idleCu
 	}
 }
 
-// DeleteClientAuthMatchingHash conditionally deletes cli:auth:<acct_id> under ioMu via CASDeleteIf ([P2] F-13).
+// DeleteClientAuthMatchingHash conditionally deletes cli:auth:<acct_id> under its per-key shard lock via CASDeleteIf ([P2] F-13).
 func (a *AuthSync) DeleteClientAuthMatchingHash(ctx context.Context, accountID int64, rejectedHash string) bool {
 	if accountID <= 0 {
 		return false

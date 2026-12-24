@@ -4,80 +4,76 @@ import (
 	"context"
 	"strings"
 
-	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/tokenizer"
 )
 
-// promptCount is the local token estimate of one body version, computed off
-// the request path. The goroutine fills it and closes done; the handler reads
-// it only after receiving from done.
-type promptCount struct {
-	version uint64
-	done    chan struct{}
-	tokens  int64
-	err     error
+// promptByteUpperBound returns a strict upper bound on the UTF-8 byte length
+// (and therefore the BPE token count, since every BPE token in cl100k_base /
+// o200k_base encodes at least 1 UTF-8 byte) of
+// extractPromptText(c.body, c.ep.Request.PromptTextPaths, limit).
+func (c *call) promptByteUpperBound(limit int) int64 {
+	paths := c.ep.Request.PromptTextPaths
+	if len(c.body) == 0 || len(paths) == 0 || limit <= 0 {
+		return 0
+	}
+	capBytes := int64(limit)
+	bodyBytes := int64(len(c.body))
+	if disjointSimplePromptPaths(paths) {
+		return min(bodyBytes, capBytes)
+	}
+	if bodyBytes >= capBytes/int64(len(paths)) {
+		return capBytes
+	}
+	return min(bodyBytes*int64(len(paths)), capBytes)
 }
 
-// startPromptCount launches the local tokenizer count of the final request
-// body. It is started just before the balance check, so 60–70 ms of counting
-// a ~1 MB prompt overlaps its database round trips instead of delaying
-// precharge. It runs only where precharge will certainly take the local
-// path: a built-in platform (no plugin estimator), a billing endpoint that is
-// not free, and not task.submit (which refuses a local estimate). A platform plugin is never affected: its EstimateUsage
-// request is built and sent exactly as before.
-//
-// The one case it cannot rule out from here is a model the price policy
-// leaves free (precharge returns before estimating): the count then runs for
-// nothing, but it overlaps the upstream request, both concurrency slots are
-// released before the join, and the result is dropped, so it costs CPU only.
-func (c *call) startPromptCount(ctx context.Context) {
-	if c.prompt != nil || c.ep.TaskSubmit() || strings.EqualFold(c.ep.Billing, "free") {
-		return
+// disjointSimplePromptPaths reports whether paths extract disjoint JSON
+// subtrees of a duplicate-key-free JSON object: each path uses only plain
+// dotted keys and '#' array selectors, with distinct top-level keys.
+func disjointSimplePromptPaths(paths []string) bool {
+	seen := make(map[string]struct{}, len(paths))
+	for _, p := range paths {
+		if p == "" || strings.ContainsAny(p, "|@*?[]{}()=!<>%\"\\") {
+			return false
+		}
+		top, _, _ := strings.Cut(p, ".")
+		if top == "" || top == "#" {
+			return false
+		}
+		if _, dup := seen[top]; dup {
+			return false
+		}
+		seen[top] = struct{}{}
 	}
-	if pb, ok := c.gen.Platform(c.platform); ok && pb.Client != nil {
-		return
-	}
-	// Capture body and paths: the goroutine must not read c.body, which
-	// submit may release once the handler returns. The version detects a body
-	// replaced after this point (none exists today) without touching c.
-	body, paths, version := c.body, c.ep.Request.PromptTextPaths, c.bodyVersion
-	pc := &promptCount{version: version, done: make(chan struct{})}
-	c.prompt = pc
-	go func() {
-		defer close(pc.done)
-		text := extractPromptText(body, paths, tokenizer.MaxTextBytes)
-		pc.tokens, _, pc.err = tokenizer.Count(ctx, text, "")
-	}()
+	return true
 }
 
-// joinPromptCount waits for the prefetch and drops it. It runs on every exit
-// path of run, before submit may free the body, so no goroutine outlives the
-// handler.
-func (c *call) joinPromptCount() {
-	if pc := c.prompt; pc != nil {
-		<-pc.done
-		c.prompt = nil
+// perRequestOnly reports whether the request's price (and any referenced
+// model prices) are per-request rules with no token-variable dependency.
+func (c *call) perRequestOnly() bool {
+	if c.price == nil || !c.price.PerRequest {
+		return false
 	}
-}
-
-// localPromptEstimate is the local tokenizer estimate of the current body:
-// the prefetched count while it still belongs to this body version, else the
-// same count taken now. The number is identical; startPromptCount only moves
-// the work off the request path.
-func (c *call) localPromptEstimate(ctx context.Context, floor int64) (*pluginv1.UsageReport, error) {
-	if pc := c.prompt; pc != nil {
-		<-pc.done
-		c.prompt = nil
-		if pc.version == c.bodyVersion {
-			if pc.err != nil {
-				return nil, pc.err
-			}
-			return tokenReport(pc.tokens, floor), nil
+	for _, ref := range c.modelRefs {
+		if ref.priced.Price == nil || !ref.priced.Price.PerRequest {
+			return false
 		}
 	}
-	return localTokenizerEstimate(ctx, c.promptText(tokenizer.MaxTextBytes), floor)
+	return true
 }
 
-func tokenReport(tokens, floor int64) *pluginv1.UsageReport {
-	return &pluginv1.UsageReport{Tokens: &pluginv1.UsageTokens{InputTokens: max(tokens, floor)}}
+// resolveLazyPrompt replaces a byte-upper-bound precharge estimate with the
+// exact BPE token count when a canceled stream settles against precharge.
+// It detaches cancellation from ctx because the client has already left.
+func (c *call) resolveLazyPrompt(ctx context.Context, est *prechargeEstimate) {
+	if est == nil || !est.lazyPrompt {
+		return
+	}
+	exact, err := localTokenizerEstimate(context.WithoutCancel(ctx), c.promptText(tokenizer.MaxTextBytes), est.floor)
+	if err != nil {
+		return
+	}
+	est.tokens.Input = exact.GetTokens().GetInputTokens()
+	est.additional = c.estimatedAdditional(est.tokens, est.semantics)
+	est.lazyPrompt = false
 }

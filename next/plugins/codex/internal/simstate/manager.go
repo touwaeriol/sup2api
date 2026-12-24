@@ -104,20 +104,21 @@ type PreparedMeta struct {
 
 // PrepareOutput holds the wire-ready runtime state produced by Manager.PrepareTurnState.
 type PrepareOutput struct {
-	CrossAccountFailover  bool
-	PoolDecision          PoolDecision
-	CookieHeader          string
-	ReplayTurnState       string
-	LookupPrevTurn        *ResponseLineage
-	TurnHistory           []string
-	MinWindowNumber       int
-	LockedHistoryInit     string
-	ObsHeaderValue        string
-	WSObsMetaValue        string
-	Meta                  PreparedMeta
-	PrefetchedClientState []byte
-	ReasoningCacheChecked bool
-	ReasoningIDsByEncHash map[string]string
+	CrossAccountFailover    bool
+	PoolDecision            PoolDecision
+	CookieHeader            string
+	ReplayTurnState         string
+	LookupPrevTurn          *ResponseLineage
+	TurnHistory             []string
+	MinWindowNumber         int
+	LockedHistoryInit       string
+	ObsHeaderValue          string
+	WSObsMetaValue          string
+	Meta                    PreparedMeta
+	PrefetchedClientState   []byte
+	ReasoningCacheChecked   bool
+	ReasoningBackendFetched bool
+	ReasoningIDsByEncHash   map[string]string
 }
 
 // Manager coordinates distributed client runtime state across cluster nodes
@@ -282,7 +283,7 @@ func (m *Manager) claimThreadOwner(ctx context.Context, kOwner string, accountID
 		}
 	}
 	acctBytes := []byte(strconv.FormatInt(accountID, 10))
-	raw, swapped, err := m.store.ClaimOrUpdateRawCAS(ctx, kOwner, TTLThreadOwner, func(cur []byte) ([]byte, bool, bool) {
+	raw, swapped, err := m.store.ClaimOrUpdateRawCASWithInitial(ctx, kOwner, TTLThreadOwner, len(prefetched) == 0, nil, func(cur []byte) ([]byte, bool, bool) {
 		if len(cur) > 0 {
 			return nil, false, true
 		}

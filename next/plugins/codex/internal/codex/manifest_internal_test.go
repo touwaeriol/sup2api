@@ -28,8 +28,8 @@ func TestManifest080CoreValidationAndPermissions(t *testing.T) {
 		t.Errorf("check.Validate %s: %s (%s)", f.Field, f.Message, f.Code)
 	}
 
-	if m.Version != "0.8.8" || Version != "0.8.8" {
-		t.Fatalf("manifest version = %q, plugin Version = %q, want 0.8.8", m.Version, Version)
+	if m.Version != "0.8.9" || Version != "0.8.9" {
+		t.Fatalf("manifest version = %q, plugin Version = %q, want 0.8.9", m.Version, Version)
 	}
 	if !strings.Contains(m.Description["en"], "0.179.0") || strings.Contains(m.Description["en"], "0.177.3") ||
 		!strings.Contains(m.Description["zh"], "0.179.0") || strings.Contains(m.Description["zh"], "0.177.3") {

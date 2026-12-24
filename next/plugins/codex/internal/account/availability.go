@@ -2,11 +2,9 @@ package account
 
 import (
 	"context"
-	"encoding/json"
 	"time"
 
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
-	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk"
 )
 
 const (
@@ -185,63 +183,34 @@ func (s *Service) waitSingleCandidateInflight(ctx context.Context, id int64, max
 		case <-t.C:
 		case <-ctx.Done():
 		}
-		return s.loadAutoResetState(ctx, id)
+		return s.refreshAutoResetState(ctx, id)
 	}
 	deadline := time.Now().Add(maxWait)
 	for time.Now().Before(deadline) {
 		if !sleepWithCtx(ctx, remoteInflightPollStep) {
 			break
 		}
-		rec, ok := s.loadAutoResetState(ctx, id)
+		rec, ok := s.refreshAutoResetState(ctx, id)
 		if !ok || rec.State != autoResetStateInflight {
 			return rec, ok
 		}
 	}
-	return s.loadAutoResetState(ctx, id)
+	return s.refreshAutoResetState(ctx, id)
 }
 
 func (s *Service) loadAutoResetStatesBatch(ctx context.Context, candidates []*pluginv1.ModelAvailabilityCandidate) map[int64]autoResetRecord {
-	out := make(map[int64]autoResetRecord, len(candidates))
-	if s == nil {
-		return out
+	if s == nil || len(candidates) == 0 {
+		return nil
 	}
 	seen := make(map[int64]bool, len(candidates))
 	ids := make([]int64, 0, len(candidates))
-	keys := make([]string, 0, len(candidates))
 	for _, c := range candidates {
 		if id := c.GetAccountId(); id > 0 && !seen[id] {
 			seen[id] = true
 			ids = append(ids, id)
-			keys = append(keys, accountKey(id))
 		}
 	}
-	if len(ids) == 0 {
-		return out
-	}
-	if kv, err := s.kv(); err == nil {
-		if vals, err := pluginsdk.KVGetMany(ctx, kv, KVAutoResetNamespace, keys); err == nil {
-			for i, v := range vals {
-				if !v.Found || len(v.Value) == 0 {
-					s.clearLocalResetState(ids[i])
-					continue
-				}
-				var rec autoResetRecord
-				if json.Unmarshal(v.Value, &rec) == nil {
-					out[ids[i]] = rec
-					s.setLocalResetState(ids[i], rec)
-				}
-			}
-			return out
-		}
-	}
-	s.resetMu.RLock()
-	for _, id := range ids {
-		if rec, ok := s.resetStates[id]; ok {
-			out[id] = rec
-		}
-	}
-	s.resetMu.RUnlock()
-	return out
+	return s.loadAutoResetStates(ctx, ids)
 }
 
 func availabilityAnswer(

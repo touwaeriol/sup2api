@@ -253,8 +253,24 @@ func (m *Manager) UpdateThreadMetaCAS(
 	broadcastPayload func(*ThreadMeta) []byte,
 	mutate func(meta *ThreadMeta, exists bool) bool,
 ) (ThreadMeta, bool, error) {
+	return m.UpdateThreadMetaCASWithInitial(ctx, accountID, logicalThreadID, nowMs, false, nil, broadcastPayload, mutate)
+}
+
+// UpdateThreadMetaCASWithInitial executes UpdateThreadMetaCAS using prefetched bytes when initialKnown is true.
+func (m *Manager) UpdateThreadMetaCASWithInitial(
+	ctx context.Context,
+	accountID int64,
+	logicalThreadID string,
+	nowMs int64,
+	initialKnown bool,
+	initialRaw []byte,
+	broadcastPayload func(*ThreadMeta) []byte,
+	mutate func(meta *ThreadMeta, exists bool) bool,
+) (ThreadMeta, bool, error) {
 	kMeta := KeyThreadMeta(accountID, logicalThreadID)
 	return kvstore.CASUpdateJSON(ctx, m.store, kMeta, TTLThreadMeta, kvstore.CASOptions[ThreadMeta]{
+		InitialKnown:     initialKnown,
+		InitialRaw:       initialRaw,
 		BroadcastEvent:   BroadcastEventThreadStateSync,
 		BroadcastAcctID:  accountID,
 		BroadcastRev:     func(t *ThreadMeta) uint64 { return t.Revision },

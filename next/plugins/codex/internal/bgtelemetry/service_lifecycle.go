@@ -14,18 +14,6 @@ import (
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk"
 )
 
-// BackfillReasoningContext splices missing cached reasoning.encrypted_content blocks into rawBody
-// using pre-scanned missingCalls and missingMsgs targets without re-scanning rawBody ([P1-3]).
-func (s *Service) BackfillReasoningContext(
-	ctx context.Context,
-	rawBody []byte,
-	accountID int64,
-	logicalThreadID string,
-	missingCalls, missingMsgs []string,
-) []byte {
-	return s.stateMgr.BackfillReasoningContext(ctx, rawBody, accountID, logicalThreadID, missingCalls, missingMsgs)
-}
-
 // SyncActiveTurn updates post-rewrite model, service_tier, effort, summary, and request_kind,
 // strictly isolating AuxHelper requests from main conversation L1 thr:meta and fallback TurnRecords ([P1-3]).
 func (s *Service) SyncActiveTurn(

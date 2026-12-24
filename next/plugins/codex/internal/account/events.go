@@ -73,6 +73,7 @@ func (s *Service) HandleAccountEvents(ctx context.Context, events []AccountEvent
 			s.deleteEntry(ctx, KVAutoResetNamespace, k)
 			s.deleteEntry(ctx, KVAutoHistoryNamespace, k)
 			s.purgeLocalAccountState(e.AccountID)
+			s.publishAutoResetBroadcast(ctx, e.AccountID)
 		case EventAccountUpdated:
 			if e.Changed("credentials") {
 				s.subs.Delete(ctx, e.AccountID)
@@ -104,7 +105,6 @@ func (s *Service) purgeLocalAccountState(id int64) {
 	s.obsMu.Unlock()
 
 	s.resetMu.Lock()
-	delete(s.resetStates, id)
-	delete(s.resetChecked, id)
+	delete(s.resetCache, id)
 	s.resetMu.Unlock()
 }

@@ -133,9 +133,12 @@ type Gateway struct {
 	availabilityPluginTimeout        time.Duration
 	availabilityGuardSnapshotTimeout time.Duration
 	// availabilityBreakers stops asking a plugin whose availability calls
-	// fail; availabilityWarns throttles the precheck's logs.
+	// fail; availabilityWarns throttles the precheck's logs;
+	// availabilityCache shares positive multi-account availability checks
+	// across concurrent bursts for 200ms.
 	availabilityBreakers availabilityBreakers
 	availabilityWarns    warnSampler
+	availabilityCache    availabilityCache
 
 	stop chan struct{}
 	// readsAbandoned ends when AbandonReads is called (disconnect.go).

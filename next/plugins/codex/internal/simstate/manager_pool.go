@@ -59,14 +59,17 @@ func (m *Manager) ClearPoolSlotInFlight(ctx context.Context, accountID int64, fi
 		return
 	}
 	kPool := KeyPool(accountID)
-	if raw, ok := m.store.PeekL1(kPool); ok && len(raw) > 0 {
+	l1Raw, hasL1 := m.store.PeekL1(kPool)
+	if hasL1 && len(l1Raw) > 0 {
 		var check AccountPoolState
-		if json.Unmarshal(raw, &check) == nil && !check.ClearSlotInFlight(finalThreadID) {
+		if json.Unmarshal(l1Raw, &check) == nil && !check.ClearSlotInFlight(finalThreadID) {
 			return
 		}
 	}
 	_, _, _ = kvstore.CASUpdateJSON(ctx, m.store, kPool, TTLPool, kvstore.CASOptions[AccountPoolState]{
-		Marshal: func(ps *AccountPoolState) ([]byte, error) { return ps.MarshalBounded(), nil },
+		InitialKnown: hasL1 && len(l1Raw) > 0,
+		InitialRaw:   l1Raw,
+		Marshal:      func(ps *AccountPoolState) ([]byte, error) { return ps.MarshalBounded(), nil },
 	}, func(ps *AccountPoolState, exists bool) (bool, error) {
 		return exists && ps.ClearSlotInFlight(finalThreadID), nil
 	})

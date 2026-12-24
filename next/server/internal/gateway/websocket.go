@@ -686,23 +686,15 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 	if len(all) == 0 && cl.endpointUnserved(ctx) {
 		return nil, errEndpointNotServed
 	}
-	cands, verdict := cl.eligibleAccounts(all)
+	eligible, verdict := cl.eligibleAccounts(all)
 	if e := cl.notServed(ctx, verdict); e != nil {
 		return nil, e
 	}
-	eligible := cands
-	cands, availabilityErr := cl.filterAvailability(ctx, cands)
-	cl.noteDropped(eligible, cands, core.SchedAvailabilityBlocked)
-	cl.sched.eligible = len(cands)
-	if availabilityErr != nil {
-		return nil, availabilityErr
+	// The session's context outlives the client; the sticky read must not.
+	if e := cl.preparePool(ctx, s.present, eligible, core.ConnectionSession); e != nil {
+		return nil, e
 	}
-	// The session's context outlives the client; the read must not.
-	cl.sticky = cl.resolveSticky(s.present)
-	if cl.failureState.stickyErr != nil {
-		return nil, stickyUnavailable(s.present)
-	}
-	cl.session = cl.sessionIdentity(core.ConnectionSession)
+	defer cl.finishPoolAvailability(ctx)
 	excluded := map[int64]bool{}
 	var last *gwError
 	var pendingRelease func()
@@ -712,13 +704,10 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 		}
 	}()
 	for cl.rec.Attempts < cl.attemptLimit() {
-		available, err := cl.policyCandidates(ctx, cands)
-		if err != nil {
-			cl.endFailurePolicy("no_eligible_account")
-			cl.finishSticky(ctx, 0, false)
-			return nil, fromCore(core.ErrUnavailable.WithMessage("account selection unavailable"), errTypeInternal)
+		ref, release, busy, gwe := cl.pickAttempt(ctx, excluded)
+		if gwe != nil {
+			return nil, gwe
 		}
-		ref, release, busy := cl.pick(ctx, available, excluded)
 		if ref == nil {
 			if cl.leaveRetry(ctx, cl.rec.Attempts, excluded) {
 				continue

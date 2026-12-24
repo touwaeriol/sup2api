@@ -17,7 +17,8 @@ func (a *AuthSync) TouchClientLastActive(ctx context.Context, accountID, nowMs i
 		return
 	}
 	kState := simstate.KeyClientState(accountID)
-	if rawL1, ok := a.store.PeekL1(kState); ok && len(rawL1) > 0 {
+	rawL1, hasL1 := a.store.PeekL1(kState)
+	if hasL1 && len(rawL1) > 0 {
 		var st ClientState
 		if json.Unmarshal(rawL1, &st) == nil {
 			expired := st.ProcessResidentUntilMs > 0 && nowMs >= st.ProcessResidentUntilMs
@@ -26,7 +27,7 @@ func (a *AuthSync) TouchClientLastActive(ctx context.Context, accountID, nowMs i
 			}
 		}
 	}
-	_, updated := a.MutateClientState(ctx, accountID, simstate.BroadcastEventClientStateSync, func(st *ClientState, exists bool) bool {
+	_, updated := a.mutateClientStateWithInitial(ctx, accountID, simstate.BroadcastEventClientStateSync, hasL1 && len(rawL1) > 0, rawL1, func(st *ClientState, exists bool) bool {
 		if !exists {
 			return false
 		}
@@ -151,7 +152,8 @@ func (a *AuthSync) activateFrozenWSContinuation(
 	}
 
 	if cliState.LastActiveMs == 0 || nowMs-cliState.LastActiveMs >= ActiveWriteStepMs {
-		updatedSt, applied := a.MutateClientState(ctx, accountID, simstate.BroadcastEventClientStateSync, func(st *ClientState, exists bool) bool {
+		rawSt := out.PrefetchedClientState
+		updatedSt, applied := a.mutateClientStateWithInitial(ctx, accountID, simstate.BroadcastEventClientStateSync, len(rawSt) > 0, rawSt, func(st *ClientState, exists bool) bool {
 			if !exists || (st.LastActiveMs > 0 && nowMs-st.LastActiveMs < ActiveWriteStepMs) {
 				return false
 			}
@@ -183,11 +185,15 @@ func (a *AuthSync) activateFreshRequestAuth(
 	curTokHash := tokenShortHash(authSnap.AccessToken)
 	isStaleTok := (curTokHash != "" && slices.Contains(cliState.RetiredTokenHashes, curTokHash)) ||
 		isJWTStrictlyOlder(authSnap.IssuedAtSec, authSnap.ExpiresAtSec, cliState.LastTokenIssuedAtSec, cliState.LastTokenExpiresAtSec)
+	hadPlan := len(rawState) > 0 && cliState.PlanType == inPlan
 	if !isStaleTok && inPlan != "" && cliState.PlanType != inPlan {
 		cliState.PlanType, out.PlanType = inPlan, inPlan
 	}
 
 	effAuth := authSnap
+	if !isStaleTok && effAuth.TokenGeneration == 0 && curTokHash != "" && cliState.LastTokenHash == curTokHash {
+		effAuth.TokenGeneration = cliState.TokenGeneration
+	}
 	if isStaleTok {
 		if ownerAuth, ok := a.owners.OwnerAuthSnapshot(in.AccountID); ok && ownerAuth.AccessToken != "" {
 			effAuth = ownerAuth
@@ -204,11 +210,11 @@ func (a *AuthSync) activateFreshRequestAuth(
 	needStateCAS := cliState.BootedAtMs == 0 || cliState.LastActiveMs == 0 || nowMs-cliState.LastActiveMs >= ActiveWriteStepMs ||
 		residencyExpired || (!isStaleTok && pHash != "" && cliState.PersonaHash != pHash) ||
 		(!isStaleTok && curTokHash != "" && cliState.LastTokenHash != curTokHash) ||
-		(!isStaleTok && inPlan != "" && !strings.Contains(string(rawState), `"plan_type":"`+inPlan+`"`))
+		(!isStaleTok && inPlan != "" && !hadPlan)
 	stateDirty := false
 	if needStateCAS {
 		var rejectedByState bool
-		updatedSt, applied := a.MutateClientState(ctx, in.AccountID, simstate.BroadcastEventClientStateSync, func(st *ClientState, _ bool) bool {
+		updatedSt, applied := a.mutateClientStateWithInitial(ctx, in.AccountID, simstate.BroadcastEventClientStateSync, len(rawState) > 0, rawState, func(st *ClientState, _ bool) bool {
 			return applyRequestClientStateMutation(st, *cliState, authSnap, &effAuth, curTokHash, pHash, inPlan, isStaleTok, nowMs, &rejectedByState)
 		})
 		if applied || updatedSt.BootedAtMs != 0 {

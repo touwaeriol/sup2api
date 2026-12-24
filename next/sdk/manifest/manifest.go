@@ -966,6 +966,19 @@ type SchedulerRank struct {
 	Match HookMatch `json:"match,omitempty"`
 	// TimeoutMs bounds one call; 0 uses the host default.
 	TimeoutMs int `json:"timeoutMs,omitempty"`
+	// IncludeQuota controls whether the host attaches each candidate's
+	// AccountQuotaSnapshot to RankCandidate.Quota. When nil (omitted) or true,
+	// the host populates RankCandidate.Quota to preserve the ProtocolVersion 4
+	// contract; plugins that do not rank by quota windows set
+	// "includeQuota": false to skip snapshot lookup and protobuf serialization
+	// overhead.
+	IncludeQuota *bool `json:"includeQuota,omitempty"`
+}
+
+// IncludesQuota reports whether the ranker expects RankCandidate.Quota to be
+// populated (true when IncludeQuota is omitted or true).
+func (r SchedulerRank) IncludesQuota() bool {
+	return r.IncludeQuota == nil || *r.IncludeQuota
 }
 
 type Events struct {

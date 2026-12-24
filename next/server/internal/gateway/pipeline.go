@@ -53,10 +53,6 @@ type call struct {
 	stream    bool
 
 	promptCache map[int]string
-	// prompt is the local token count started once the hooks released the
-	// body (prompt_count.go); precharge joins it instead of counting on the
-	// request path. nil when not started or already joined.
-	prompt *promptCount
 	// bodyVersion counts hook body replacements. scanned/scannedBodyVersion
 	// remember the version whose referenced-model check passed, so the
 	// second checkModel can reuse it; doc caches the parsed document of that
@@ -81,6 +77,7 @@ type call struct {
 	upstreamPrimaryModel string
 
 	sticky       *stickySession
+	poolAvail    poolAvailability
 	availability map[int64]availabilityAdmission
 	// availabilityOpen marks the plugins whose availability check already
 	// failed open in this request: the guard does not ask them again.
@@ -337,12 +334,6 @@ func (c *call) applyHooks(ctx context.Context) *gwError {
 // billAndDispatch prepares billing of the final model, plans the account types
 // serving the protocol and dispatches.
 func (c *call) billAndDispatch(ctx context.Context) {
-	// The body is final from here on: the local precharge estimate is the
-	// slowest part of preparing a large request, so it runs while the
-	// balance check waits on the database. The defer joins it on every path,
-	// so no goroutine outlives the handler.
-	c.startPromptCount(ctx)
-	defer c.joinPromptCount()
 	// Check the final model against the plugin's billing declaration before
 	// route planning, account scheduling or any upstream request.
 	if e := c.prepareBilling(ctx); e != nil {

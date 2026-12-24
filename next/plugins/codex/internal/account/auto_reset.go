@@ -121,6 +121,7 @@ func (s *Service) tryClaimAutoReset(ctx context.Context, id, reset7dUnix, nowUni
 		if casErr != nil {
 			if chk, ok := s.readAutoResetFromKV(ctx, kv, id); ok && chk.AttemptID == attemptID {
 				s.setLocalResetState(id, chk)
+				s.publishAutoResetBroadcast(ctx, id)
 				return chk, true
 			}
 			s.log().Warn("codex: claim auto_reset lease", "account_id", id, "error", casErr.Error())
@@ -128,6 +129,7 @@ func (s *Service) tryClaimAutoReset(ctx context.Context, id, reset7dUnix, nowUni
 		}
 		if r.Swapped {
 			s.setLocalResetState(id, next)
+			s.publishAutoResetBroadcast(ctx, id)
 			return next, true
 		}
 	}

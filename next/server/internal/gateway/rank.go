@@ -84,9 +84,11 @@ func (c *call) rankOverrides(ctx context.Context, cands []core.AccountRef) map[i
 	c.rankDone = true
 
 	var rankers []core.AccountRankerBinding
+	includeQuota := false
 	for _, rb := range c.gen.AccountRankers() {
 		if rb.Client != nil && c.matchesRequest(rb.Rank.Match) {
 			rankers = append(rankers, rb)
+			includeQuota = includeQuota || rb.Rank.IncludesQuota()
 		}
 	}
 	if len(rankers) == 0 {
@@ -111,16 +113,18 @@ func (c *call) rankOverrides(ctx context.Context, cands []core.AccountRef) map[i
 	if len(list) == 0 {
 		return nil
 	}
-	ids := make([]int64, len(list))
-	for i, rc := range list {
-		ids[i] = rc.AccountId
-	}
-	// Ranking is advice: it takes the mirrored snapshots as they are, stale
-	// or missing, without waiting for a read (budget 0); the read begun for
-	// stale or absent entries refreshes them in the background.
-	quota := c.readQuota(ctx, ids, 0)
-	for _, rc := range list {
-		rc.Quota = quota.snapshots[rc.AccountId]
+	if includeQuota {
+		ids := make([]int64, len(list))
+		for i, rc := range list {
+			ids[i] = rc.AccountId
+		}
+		// Ranking is advice: it takes the mirrored snapshots as they are, stale
+		// or missing, without waiting for a read (budget 0); the read begun for
+		// stale or absent entries refreshes them in the background.
+		quota := c.readQuota(ctx, ids, 0)
+		for _, rc := range list {
+			rc.Quota = quota.snapshots[rc.AccountId]
+		}
 	}
 
 	changedAny := false

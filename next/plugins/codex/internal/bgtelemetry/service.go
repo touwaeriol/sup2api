@@ -209,6 +209,13 @@ func (s *Service) State() *simstate.Manager { return s.stateMgr }
 func (s *Service) Store() *kvstore.Store    { return s.store }
 func (s *Service) NodeID() string           { return s.stateMgr.NodeID() }
 
+// BackfillReasoningContext splices missing cached reasoning.encrypted_content blocks into rawBody ([P1-3]).
+func (s *Service) BackfillReasoningContext(
+	ctx context.Context, rawBody []byte, accountID int64, logicalThreadID string, backendQueried bool, missingCalls, missingMsgs []string,
+) []byte {
+	return s.stateMgr.BackfillReasoningContext(ctx, rawBody, accountID, logicalThreadID, backendQueried, missingCalls, missingMsgs)
+}
+
 // RotateSessionSlots clears all pooled SessionSlots and slot-backed SessionRoutes
 // for accountID without disturbing cookies or background telemetry heartbeats.
 func (s *Service) RotateSessionSlots(ctx context.Context, accountID int64) {

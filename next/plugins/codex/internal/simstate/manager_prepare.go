@@ -52,7 +52,7 @@ func (m *Manager) PrepareTurnState(ctx context.Context, in PrepareInput) (Prepar
 		ctx, in.AccountID, kPool, prefetched[kPool],
 		buildPoolResolveParams(in, reqKind, out.CrossAccountFailover, claimFirstTurn, out.LookupPrevTurn, nowMs),
 	)
-	out.Meta = m.prepareThreadMeta(ctx, in, &out, logicalInput, reqKind, obsReqKind, isAux, nowMs)
+	out.Meta = m.prepareThreadMeta(ctx, in, &out, logicalInput, kMeta, prefetched[kMeta], reqKind, obsReqKind, isAux, nowMs)
 	m.finalizePreparedTurnOutput(&out, in, prefetched[kCookies], proxyFP, targetURL, obsReqKind, isAux, now)
 	return out, nil
 }
@@ -88,7 +88,12 @@ func (m *Manager) prefetchAndClaimTurnState(
 		kWS = KeyWSLeases(in.AccountID)
 	}
 
+	var hadL1Reasoning bool
+	if kReasoning != "" {
+		_, hadL1Reasoning = m.store.PeekL1(kReasoning)
+	}
 	prefetched = m.batchPrefetchTurnKeys(ctx, in, kCookies, kPool, kState, kPrevResp, kReasoning, kMeta, kWS, kMain, kParent, kFork)
+	out.ReasoningBackendFetched = kReasoning != "" && !hadL1Reasoning && m.store.Host() != nil && m.store.Host().KV() != nil
 	out.PrefetchedClientState = prefetched[kState]
 	out.CrossAccountFailover = in.ForceSalted
 	if !in.OwnerPrechecked && in.AccountID > 0 {
@@ -325,6 +330,8 @@ func (m *Manager) resolveAccountPools(ctx context.Context, accountID int64, kPoo
 
 	var lastDecision PoolDecision
 	committedState, committed, casErr := kvstore.CASUpdateJSON(ctx, m.store, kPool, TTLPool, kvstore.CASOptions[AccountPoolState]{
+		InitialKnown:    true,
+		InitialRaw:      baseRaw,
 		BroadcastEvent:  BroadcastEventPoolSlotAssigned,
 		BroadcastAcctID: accountID,
 		Marshal:         func(ps *AccountPoolState) ([]byte, error) { return ps.MarshalBounded(), nil },

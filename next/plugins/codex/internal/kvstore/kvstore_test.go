@@ -72,6 +72,8 @@ type fakeBackend struct {
 	clock       func() time.Time
 	kv          map[string]fakeKVEntry
 	published   []BroadcastMsg
+	getCalls    atomic.Int64
+	casCalls    atomic.Int64
 	onGetMany   func(keys []string)
 	casOverride func(key string, req pluginsdk.KVCASRequest) (pluginsdk.KVCASResult, error, bool)
 	kvErr       error
@@ -113,6 +115,7 @@ func (b *fakeBackend) liveLocked(ns, key string) (fakeKVEntry, bool) {
 }
 
 func (b *fakeBackend) Get(_ context.Context, ns, key string) ([]byte, bool, error) {
+	b.getCalls.Add(1)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.kvErr != nil {
@@ -229,15 +232,16 @@ func (b *fakeBackend) DeleteMany(ctx context.Context, ns string, keys []string) 
 }
 
 func (b *fakeBackend) CompareAndSwap(_ context.Context, ns, key string, req pluginsdk.KVCASRequest) (pluginsdk.KVCASResult, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.kvErr != nil {
-		return pluginsdk.KVCASResult{}, b.kvErr
-	}
+	b.casCalls.Add(1)
 	if b.casOverride != nil {
 		if res, err, handled := b.casOverride(key, req); handled {
 			return res, err
 		}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.kvErr != nil {
+		return pluginsdk.KVCASResult{}, b.kvErr
 	}
 	cur, found := b.liveLocked(ns, key)
 	if found != req.ExpectFound || (found && !bytes.Equal(cur.val, req.Expect)) {
@@ -457,7 +461,7 @@ func TestP2F11CASUpdateJSONExhaustionReturnsAuthoritativeCurrent(t *testing.T) {
 	}
 }
 
-func TestP2F13CASDeleteIfAndClaimOrUpdateRawCASUnderIOMu(t *testing.T) {
+func TestP2F13CASDeleteIfAndClaimOrUpdateRawCASUnderKeyShardLock(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 21, 5, 30, 0, 0, time.UTC)
 	backend := newFakeBackend(func() time.Time { return now })
@@ -487,7 +491,7 @@ func TestP2F13CASDeleteIfAndClaimOrUpdateRawCASUnderIOMu(t *testing.T) {
 		t.Fatal("cli:auth:42 was deleted despite pred=false")
 	}
 
-	// Predicate true -> deletes atomically under ioMu.
+	// Predicate true -> deletes atomically under per-key shard lock.
 	deleted, err = store.CASDeleteIf(ctx, "cli:auth:42", func(cur []byte) bool {
 		return gjson.GetBytes(cur, "hash").Str == "new_hash"
 	})
@@ -668,7 +672,7 @@ func TestAlwaysRevalidateReadsThroughFreshL1(t *testing.T) {
 	}
 }
 
-func TestConcurrentIOMuLockHierarchyAndCASContentionStress(t *testing.T) {
+func TestConcurrentKeyShardLockHierarchyAndCASContentionStress(t *testing.T) {
 	ctx := context.Background()
 	backend := newFakeBackend(time.Now)
 	store := New(Config{
@@ -707,5 +711,225 @@ func TestConcurrentIOMuLockHierarchyAndCASContentionStress(t *testing.T) {
 	raw, ok := store.ReadBackendOnly(ctx, "shared:counter")
 	if !ok || gjson.GetBytes(raw, "count").Uint() == 0 {
 		t.Fatalf("expected non-zero CAS counter after concurrent stress, got ok=%v raw=%s", ok, raw)
+	}
+}
+
+func TestShardedKeyLocksParallelismAndMultiKeyDeadlockFreedom(t *testing.T) {
+	ctx := context.Background()
+	backend := newFakeBackend(time.Now)
+	store := New(Config{Host: backend, Namespace: "telemetry"})
+
+	// 1. Prove two keys on distinct shards execute CAS concurrently without blocking each other.
+	k1 := "cli:pool:1"
+	var k2 string
+	for i := 2; i < 500; i++ {
+		cand := fmt.Sprintf("cli:pool:%d", i)
+		if keyShard(cand) != keyShard(k1) {
+			k2 = cand
+			break
+		}
+	}
+	if k2 == "" {
+		t.Fatal("failed to find distinct shard key")
+	}
+
+	k1Entered := make(chan struct{})
+	k1Release := make(chan struct{})
+	backend.casOverride = func(key string, _ pluginsdk.KVCASRequest) (pluginsdk.KVCASResult, error, bool) {
+		if key == k1 {
+			close(k1Entered)
+			<-k1Release
+		}
+		return pluginsdk.KVCASResult{}, nil, false
+	}
+
+	type doc struct {
+		V int `json:"v"`
+	}
+	k1Done := make(chan error, 1)
+	go func() {
+		_, _, err := CASUpdateJSON(ctx, store, k1, time.Minute, CASOptions[doc]{InitialKnown: true}, func(cur *doc, _ bool) (bool, error) {
+			cur.V = 1
+			return true, nil
+		})
+		k1Done <- err
+	}()
+
+	<-k1Entered
+	k2Done := make(chan error, 1)
+	go func() {
+		_, _, err := CASUpdateJSON(ctx, store, k2, time.Minute, CASOptions[doc]{InitialKnown: true}, func(cur *doc, _ bool) (bool, error) {
+			cur.V = 2
+			return true, nil
+		})
+		k2Done <- err
+	}()
+
+	select {
+	case err := <-k2Done:
+		if err != nil {
+			t.Fatalf("k2 CAS failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(k1Release)
+		t.Fatal("k2 on distinct shard was blocked by k1's shard lock!")
+	}
+	close(k1Release)
+	if err := <-k1Done; err != nil {
+		t.Fatalf("k1 CAS failed: %v", err)
+	}
+	backend.casOverride = nil
+
+	// 2. Concurrent multi-key WriteNow / DeleteNow / DeleteBackendOnly / FlushDirty / CASUpdateJSON
+	//    with intersecting keys in opposite orders across all shards -> provably deadlock-free.
+	keys := make([]string, 32)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("multi:key:%02d", i)
+	}
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := range 40 {
+				a := keys[(id+iter)%len(keys)]
+				b := keys[(id*3+iter+5)%len(keys)]
+				c := keys[(id*7+iter+11)%len(keys)]
+				if iter%2 == 0 {
+					_ = store.WriteNow(ctx,
+						pluginsdk.KVItem{Key: a, Value: []byte(`{"v":1}`), TTL: time.Minute},
+						pluginsdk.KVItem{Key: b, Value: []byte(`{"v":2}`), TTL: time.Minute},
+						pluginsdk.KVItem{Key: c, Value: []byte(`{"v":3}`), TTL: time.Minute},
+					)
+				} else {
+					_ = store.WriteNow(ctx,
+						pluginsdk.KVItem{Key: c, Value: []byte(`{"v":3}`), TTL: time.Minute},
+						pluginsdk.KVItem{Key: b, Value: []byte(`{"v":2}`), TTL: time.Minute},
+						pluginsdk.KVItem{Key: a, Value: []byte(`{"v":1}`), TTL: time.Minute},
+					)
+				}
+				_, _, _ = CASUpdateJSON(ctx, store, a, time.Minute, CASOptions[doc]{InitialKnown: true}, func(cur *doc, _ bool) (bool, error) {
+					cur.V++
+					return true, nil
+				})
+				store.StageDirty(b, []byte(`{"v":9}`), time.Minute)
+				if iter%4 == 0 {
+					_ = store.FlushDirty(ctx)
+				}
+				if iter%5 == 0 {
+					_ = store.DeleteNow(ctx, c, a)
+				}
+				if iter%7 == 0 {
+					_ = store.DeleteBackendOnly(ctx, b, c)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestCASOptionsInitialKnownZeroGetConflictRecoveryAndSoftAgePreservation(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	backend := newFakeBackend(func() time.Time { return now })
+	store := New(Config{
+		Host:      backend,
+		Clock:     func() time.Time { return now },
+		Namespace: "telemetry",
+	})
+
+	type stateDoc struct {
+		Seq int `json:"seq"`
+	}
+
+	// 1. Brand-new key with InitialKnown: true, InitialRaw: nil -> 0 KV.Get, 1 CompareAndSwap.
+	v1, committed, err := CASUpdateJSON(ctx, store, "k:pref", time.Hour, CASOptions[stateDoc]{
+		InitialKnown: true,
+		InitialRaw:   nil,
+	}, func(cur *stateDoc, exists bool) (bool, error) {
+		if exists {
+			t.Fatal("expected exists=false for nil InitialRaw")
+		}
+		cur.Seq = 1
+		return true, nil
+	})
+	if err != nil || !committed || v1.Seq != 1 {
+		t.Fatalf("create with InitialKnown: committed=%v err=%v val=%+v", committed, err, v1)
+	}
+	if backend.getCalls.Load() != 0 || backend.casCalls.Load() != 1 {
+		t.Fatalf("expected 0 Get and 1 CAS on initial create, got get=%d cas=%d", backend.getCalls.Load(), backend.casCalls.Load())
+	}
+
+	// 2. No-op (changed == false) with InitialKnown: true -> 0 KV.Get, 0 CompareAndSwap,
+	//    AND cachedAtMs is NOT reset so 20s softAges still expires on schedule!
+	l1Raw, ok := store.PeekL1("k:pref")
+	if !ok {
+		t.Fatal("expected k:pref in L1")
+	}
+	now = now.Add(15 * time.Second) // t+15s (< 20s soft age)
+	vNoop, committed, err := CASUpdateJSON(ctx, store, "k:pref", time.Hour, CASOptions[stateDoc]{
+		InitialKnown: true,
+		InitialRaw:   l1Raw,
+	}, func(cur *stateDoc, exists bool) (bool, error) {
+		if !exists || cur.Seq != 1 {
+			t.Fatalf("expected exists=true seq=1, got exists=%v cur=%+v", exists, cur)
+		}
+		return false, nil
+	})
+	if err != nil || committed || vNoop.Seq != 1 {
+		t.Fatalf("no-op InitialKnown: committed=%v err=%v val=%+v", committed, err, vNoop)
+	}
+	if backend.getCalls.Load() != 0 || backend.casCalls.Load() != 1 {
+		t.Fatalf("expected 0 extra Get/CAS on no-op, got get=%d cas=%d", backend.getCalls.Load(), backend.casCalls.Load())
+	}
+
+	// Simulate a peer writing seq=2 directly to backend KV without broadcast, then advance +6s (t+21s > 20s soft age).
+	_ = backend.Set(ctx, "telemetry", "k:pref", []byte(`{"seq":2}`), time.Hour)
+	now = now.Add(6 * time.Second)
+	revalidated := store.GetManyWithSoftMaxAge(ctx,
+		[]string{"k:pref"},
+		map[string]time.Duration{"k:pref": time.Hour},
+		map[string]time.Duration{"k:pref": 20 * time.Second},
+	)
+	if string(revalidated["k:pref"]) != `{"seq":2}` {
+		t.Fatalf("InitialKnown no-op reset cachedAtMs and defeated 20s soft-age revalidation: got %s, want {\"seq\":2}", revalidated["k:pref"])
+	}
+
+	// 3. Uncontended swap with InitialKnown: true -> 0 KV.Get, +1 CompareAndSwap.
+	v3, committed, err := CASUpdateJSON(ctx, store, "k:pref", time.Hour, CASOptions[stateDoc]{
+		InitialKnown: true,
+		InitialRaw:   revalidated["k:pref"],
+	}, func(cur *stateDoc, exists bool) (bool, error) {
+		if !exists || cur.Seq != 2 {
+			t.Fatalf("expected seq=2, got exists=%v cur=%+v", exists, cur)
+		}
+		cur.Seq = 3
+		return true, nil
+	})
+	if err != nil || !committed || v3.Seq != 3 {
+		t.Fatalf("uncontended swap: committed=%v err=%v val=%+v", committed, err, v3)
+	}
+	if backend.getCalls.Load() != 0 || backend.casCalls.Load() != 2 {
+		t.Fatalf("expected 0 Get and 2 total CAS calls, got get=%d cas=%d", backend.getCalls.Load(), backend.casCalls.Load())
+	}
+
+	// 4. Stale InitialRaw conflict recovery when backend changed meanwhile -> 0 KV.Get, 2 CAS attempts (fail + retry swap).
+	staleRaw, _ := store.PeekL1("k:pref") // {"seq":3}
+	_ = backend.Set(ctx, "telemetry", "k:pref", []byte(`{"seq":10}`), time.Hour)
+	v11, committed, err := CASUpdateJSON(ctx, store, "k:pref", time.Hour, CASOptions[stateDoc]{
+		InitialKnown: true,
+		InitialRaw:   staleRaw,
+	}, func(cur *stateDoc, exists bool) (bool, error) {
+		if !exists {
+			t.Fatal("expected exists=true")
+		}
+		cur.Seq++
+		return true, nil
+	})
+	if err != nil || !committed || v11.Seq != 11 {
+		t.Fatalf("conflict recovery failed: committed=%v err=%v val=%+v", committed, err, v11)
+	}
+	if backend.getCalls.Load() != 0 || backend.casCalls.Load() != 4 {
+		t.Fatalf("expected 0 Get and +2 CAS calls on conflict retry, got get=%d cas=%d", backend.getCalls.Load(), backend.casCalls.Load())
 	}
 }

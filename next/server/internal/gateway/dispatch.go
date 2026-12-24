@@ -54,7 +54,7 @@ func (c *call) dispatch(ctx context.Context) {
 		c.fail(errEndpointNotServed)
 		return
 	}
-	cands, verdict := c.eligibleAccounts(all)
+	eligible, verdict := c.eligibleAccounts(all)
 	// Every account offered is closed to the request by its configuration
 	// (protocol binding: a 404 like the one above; model list: a plain 503),
 	// before anything is checked, bound or converted for the request.
@@ -62,20 +62,11 @@ func (c *call) dispatch(ctx context.Context) {
 		c.fail(e)
 		return
 	}
-	eligible := cands
-	cands, availabilityErr := c.filterAvailability(ctx, cands)
-	c.noteDropped(eligible, cands, core.SchedAvailabilityBlocked)
-	c.sched.eligible = len(cands)
-	if availabilityErr != nil {
-		c.fail(availabilityErr)
+	if e := c.preparePool(ctx, ctx, eligible, core.RequestSession); e != nil {
+		c.fail(e)
 		return
 	}
-	c.sticky = c.resolveSticky(ctx)
-	if c.failureState.stickyErr != nil {
-		c.fail(stickyUnavailable(ctx))
-		return
-	}
-	c.session = c.sessionIdentity(core.RequestSession)
+	defer c.finishPoolAvailability(ctx)
 	excluded := map[int64]bool{}
 	var last *gwError
 	var lastAccount int64
@@ -84,14 +75,11 @@ func (c *call) dispatch(ctx context.Context) {
 		c.rec.Attempts = attempts
 	}()
 	for attempts < c.attemptLimit() {
-		available, err := c.policyCandidates(ctx, cands)
-		if err != nil {
-			c.endFailurePolicy("no_eligible_account")
-			c.fail(fromCore(core.ErrUnavailable.WithMessage("account selection unavailable"), errTypeInternal))
-			c.finishSticky(ctx, 0, false)
+		ref, release, busy, gwe := c.pickAttempt(ctx, excluded)
+		if gwe != nil {
+			c.fail(gwe)
 			return
 		}
-		ref, release, busy := c.pick(ctx, available, excluded)
 		if ref == nil {
 			if c.leaveRetry(ctx, attempts, excluded) {
 				continue
@@ -282,20 +270,43 @@ func (c *call) sessionIdentity(own func(requestID string) string) string {
 // whose rate-limit window is exhausted are skipped, and a converting route
 // converts the request only when one of its accounts comes up (usable). It
 // returns busy when candidates exist but none could be used right now.
-func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[int64]bool) (*core.AccountRef, func(), bool) {
-	exhausted := c.exhausted(ctx, cands, excluded)
-	if ref, release := c.tryStickyBinding(ctx, cands, excluded, exhausted); ref != nil {
-		return ref, release, false
+func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[int64]bool) (*core.AccountRef, func(), bool, *gwError) {
+	var boundCleared int64
+	if s := c.sticky; s != nil && !s.tried {
+		var boundExhausted map[int64]bool
+		if s.bound != 0 && !excluded[s.bound] {
+			if i := slices.IndexFunc(cands, func(r core.AccountRef) bool { return r.ID == s.bound }); i >= 0 {
+				boundExhausted = c.exhausted(ctx, cands[i:i+1], excluded)
+			}
+		}
+		wasExhausted := boundExhausted[s.bound]
+		if ref, release := c.tryStickyBinding(ctx, cands, excluded, boundExhausted); ref != nil {
+			return ref, release, false, nil
+		}
+		if wasExhausted && !boundExhausted[s.bound] {
+			boundCleared = s.bound
+		}
 	}
 	// The client left while queueing for its bound account.
 	if ctx.Err() != nil {
-		return nil, nil, false
+		return nil, nil, false, nil
 	}
 	// CONTRACTS §18.1: a stick rule does not leave a bound account that has no
 	// room, it answers 429; nor does a request that queued for its bound
 	// account and could not get in, whatever the rule.
 	if c.sticky != nil && c.sticky.refused {
-		return nil, nil, true
+		return nil, nil, true, nil
+	}
+	if c.needFullPool(excluded) {
+		var gwe *gwError
+		cands, gwe = c.expandPoolInPick(ctx)
+		if gwe != nil {
+			return nil, nil, false, gwe
+		}
+	}
+	exhausted := c.exhausted(ctx, cands, excluded)
+	if boundCleared != 0 {
+		delete(exhausted, boundCleared)
 	}
 	if ref, release := c.preferredAccount(ctx, cands, excluded, exhausted); ref != nil {
 		return c.finishPick(ctx, ref, release, cands, excluded)
@@ -352,7 +363,7 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 	usable := func(r core.AccountRef) bool { return c.usable(ctx, &r) }
 	pool = slices.DeleteFunc(pool, func(r core.AccountRef) bool { return !usable(r) })
 	if len(pool) == 0 {
-		return nil, nil, slices.ContainsFunc(limited, usable)
+		return nil, nil, slices.ContainsFunc(limited, usable), nil
 	}
 	if ref := c.queueTarget(ctx, pool); ref != nil {
 		claim := c.accountClaim(ref)
@@ -361,7 +372,7 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 			return c.finishPick(ctx, ref, release, cands, excluded)
 		}
 	}
-	return nil, nil, true
+	return nil, nil, true, nil
 }
 
 // orderPick orders pool as orderPool does, the accounts others queue for
@@ -484,7 +495,7 @@ func (c *call) orderPool(pool []core.AccountRef) {
 // finishPick settles an account picked outside the binding: a session without
 // one is bound to it now, and when a concurrent request of the session got
 // there first this one follows that request instead.
-func (c *call) finishPick(ctx context.Context, ref *core.AccountRef, release func(), cands []core.AccountRef, excluded map[int64]bool) (*core.AccountRef, func(), bool) {
+func (c *call) finishPick(ctx context.Context, ref *core.AccountRef, release func(), cands []core.AccountRef, excluded map[int64]bool) (*core.AccountRef, func(), bool, *gwError) {
 	if s := c.sticky; s != nil {
 		if winner := c.claimBinding(ctx, ref.ID); winner != 0 && winner != ref.ID {
 			release()
@@ -492,7 +503,7 @@ func (c *call) finishPick(ctx context.Context, ref *core.AccountRef, release fun
 			return c.pick(ctx, cands, excluded)
 		}
 	}
-	return ref, release, false
+	return ref, release, false, nil
 }
 
 // queuedAccounts are the accounts requests queue for, which a request without
@@ -601,10 +612,13 @@ func (c *call) offeredNow(ctx context.Context, id int64) (*core.AccountRef, erro
 		return nil, nil
 	}
 	// The precheck of the request's accounts did not see this one; its trace
-	// stays that of those.
-	verdict := c.judgeAvailability(ctx, refs[i:i+1])[id]
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+	// stays that of those. If the precheck already judged it, reuse that verdict.
+	verdict, judged := c.poolAvail.verdicts[id]
+	if !judged {
+		verdict = c.judgeAvailability(ctx, refs[i:i+1])[id]
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 	}
 	if verdict.blocked {
 		return nil, nil

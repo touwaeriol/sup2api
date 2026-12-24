@@ -2,9 +2,12 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
+	"github.com/Sub2API-Devs/sup2api/next/server/internal/tokenizer"
 )
 
 // A client that hangs up before the usage event pays the pre-upstream
@@ -140,4 +143,76 @@ func TestFinalizeBillabilityCanceledStreamBillsPrecharge(t *testing.T) {
 			t.Fatalf("estimate overrode the plugin's attempts: %+v", rec)
 		}
 	})
+}
+
+// When a 64KB prompt was admitted via the lazyPrompt byte upper bound and the
+// client disconnects mid-stream before any prompt usage event under
+// DisconnectPrecharge, settleCanceled lazily tokenizes the prompt using
+// context.WithoutCancel(ctx) so the client is billed the exact BPE token count
+// rather than len(c.body).
+func TestFinalizeBillabilityLazyPromptResolvesExactBPEOnCanceledCtx(t *testing.T) {
+	largePrompt := strings.Repeat("The quick brown fox jumps over the lazy dog. ", 1500) // ~67.5 KB
+	exactTokens, _, err := tokenizer.Count(context.Background(), largePrompt, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]any{
+		"model":    testModel,
+		"messages": []any{map[string]any{"role": "user", "content": largePrompt}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int64(len(raw)) <= exactTokens*2 {
+		t.Fatalf("expected raw byte length %d >> exact BPE tokens %d", len(raw), exactTokens)
+	}
+
+	pf := builtinPlatform(t, "anthropic")
+	ep := endpointOf(t, pf, "anthropic.messages")
+	perToken := &core.PriceRule{Mode: "visual"}
+	refRule := &core.PriceRule{Mode: "visual"}
+
+	c := &call{
+		pf:   pf,
+		ep:   ep,
+		body: raw,
+		modelRefs: []modelReference{{
+			kind:   "advisor",
+			model:  "claude-advisor",
+			priced: core.PricedUsage{Kind: "advisor", Model: "claude-advisor", Price: refRule},
+		}},
+		upstreamResponded: true,
+		disconnect:        core.DisconnectPrecharge,
+	}
+	upperTokens := core.UsageTokens{Input: int64(len(raw)), Output: 4000}
+	c.precharged = &prechargeEstimate{
+		tokens:     upperTokens,
+		semantics:  "exclusive",
+		additional: c.estimatedAdditional(upperTokens, "exclusive"),
+		lazyPrompt: true,
+		floor:      100,
+	}
+
+	// Pass an already-canceled context to prove settleCanceled detaches cancellation.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	rec := &core.UsageRecord{
+		ErrorType:  errTypeClientCanceled,
+		StatusCode: statusClientClosed,
+		Price:      perToken,
+	}
+	c.finalizeBillability(canceledCtx, rec, "paid")
+	if !rec.Billable || rec.UsageExtract != core.UsageExtractPrecharge {
+		t.Fatalf("billable=%v extract=%q", rec.Billable, rec.UsageExtract)
+	}
+	if rec.Tokens.Input != exactTokens || rec.Tokens.Output != 4000 {
+		t.Fatalf("billed tokens = %+v, want exact BPE input %d (not upper bound %d) and output 4000", rec.Tokens, exactTokens, len(raw))
+	}
+	if len(rec.Additional) != 1 || rec.Additional[0].Tokens.Input != exactTokens {
+		t.Fatalf("additional tokens = %+v, want exact BPE input %d", rec.Additional, exactTokens)
+	}
+	if c.precharged.lazyPrompt {
+		t.Fatal("lazyPrompt should be cleared once resolved")
+	}
 }

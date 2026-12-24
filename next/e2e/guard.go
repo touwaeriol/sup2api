@@ -17,7 +17,7 @@ import (
 //   POST /debug/dial {"address"} -> {"ok":false,"error"}; POST /debug/alloc?mb=N[&free=1]
 
 const (
-	guardTestVersion = "0.5.1-test"
+	guardTestVersion = "0.5.2-test"
 	guardTestPath    = "/market/test/guard-" + guardTestVersion + ".s2plugin"
 	guardDenyCode    = "guard_blocked"
 )

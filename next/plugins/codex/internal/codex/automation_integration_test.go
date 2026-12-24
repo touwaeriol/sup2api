@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	acctpkg "github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/account"
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
@@ -241,5 +243,188 @@ func TestBridgeRateLimitsPreemptiveAutoResetRotatesSessionSlotsAndAccountsCheckV
 		s88.Credits == nil || s88.Credits.Balance != "19.90" ||
 		s88.LastEvent == nil || s88.LastEvent.Kind != acctpkg.HistoryKindResetOK || len(s88.History) != 1 {
 		t.Fatalf("unexpected automation summary for 88: %+v", s88)
+	}
+}
+
+type rpcCountingKV struct {
+	pluginsdk.KV
+	getCalls     atomic.Int64
+	getManyCalls atomic.Int64
+	setCalls     atomic.Int64
+	casCalls     atomic.Int64
+	mu           sync.Mutex
+	getKeys      []string
+}
+
+func (k *rpcCountingKV) reset() {
+	k.getCalls.Store(0)
+	k.getManyCalls.Store(0)
+	k.setCalls.Store(0)
+	k.casCalls.Store(0)
+	k.mu.Lock()
+	k.getKeys = nil
+	k.mu.Unlock()
+}
+
+func (k *rpcCountingKV) total() int64 {
+	return k.getCalls.Load() + k.getManyCalls.Load() + k.setCalls.Load() + k.casCalls.Load()
+}
+
+func (k *rpcCountingKV) Get(ctx context.Context, ns, key string) ([]byte, bool, error) {
+	k.getCalls.Add(1)
+	k.mu.Lock()
+	k.getKeys = append(k.getKeys, ns+":"+key)
+	k.mu.Unlock()
+	return k.KV.Get(ctx, ns, key)
+}
+
+func (k *rpcCountingKV) GetMany(ctx context.Context, ns string, keys []string) ([]pluginsdk.KVValue, error) {
+	k.getManyCalls.Add(1)
+	return pluginsdk.KVGetMany(ctx, k.KV, ns, keys)
+}
+
+type rpcCountingHost struct {
+	pluginsdk.Host
+	kv     pluginsdk.KV
+	client pluginv1.HostServiceClient
+	acc    *pluginv1.Account
+}
+
+func (h *rpcCountingHost) KV() pluginsdk.KV                   { return h.kv }
+func (h *rpcCountingHost) Client() pluginv1.HostServiceClient { return h.client }
+func (h *rpcCountingHost) Account(_ context.Context, _ int64) (*pluginv1.Account, error) {
+	return h.acc, nil
+}
+
+func (h *rpcCountingHost) ListAccounts(_ context.Context, _ pluginsdk.AccountQuery) ([]pluginsdk.AccountSummary, string, error) {
+	return []pluginsdk.AccountSummary{{
+		ID:      h.acc.GetId(),
+		Type:    h.acc.GetType(),
+		Status:  "active",
+		Enabled: true,
+	}}, "", nil
+}
+
+func (k *rpcCountingKV) Set(ctx context.Context, ns, key string, val []byte, ttl time.Duration) error {
+	k.setCalls.Add(1)
+	return k.KV.Set(ctx, ns, key, val, ttl)
+}
+
+func (k *rpcCountingKV) SetMany(ctx context.Context, ns string, items []pluginsdk.KVItem) error {
+	k.setCalls.Add(1)
+	return pluginsdk.KVSetMany(ctx, k.KV, ns, items)
+}
+
+func (k *rpcCountingKV) DeleteMany(ctx context.Context, ns string, keys []string) error {
+	return pluginsdk.KVDeleteMany(ctx, k.KV, ns, keys)
+}
+
+func (k *rpcCountingKV) CompareAndSwap(ctx context.Context, ns, key string, req pluginsdk.KVCASRequest) (pluginsdk.KVCASResult, error) {
+	k.casCalls.Add(1)
+	return pluginsdk.KVCompareAndSwap(ctx, k.KV, ns, key, req)
+}
+
+func TestPluginOnBroadcastAutoResetAndWarmExecuteKVRPCBudget(t *testing.T) {
+	t.Setenv("SUB2API_PLUGIN_BIN_DIR", "")
+	t.Setenv("SUB2API_CODEX_CLI", "")
+
+	p, err := New(testManifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.fixedNowUnixNano.Store(testNow.UnixNano())
+	_ = pluginsdktest.Start(t, p, pluginsdktest.Options{Manifest: testManifest})
+	t.Cleanup(func() { _ = p.Shutdown(context.Background()) })
+
+	acc := &pluginv1.Account{
+		Id:              91,
+		Platform:        PlatformID,
+		Type:            TypeOAuth,
+		CredentialsJson: `{"access_token":"at-91","chatgpt_account_id":"acct-91","plan_type":"pro"}`,
+		Properties:      &pluginv1.AccountProperties{Status: "active"},
+	}
+	ctx := context.Background()
+	ckv := &rpcCountingKV{KV: p.host.KV()}
+	ch := &rpcCountingHost{
+		Host:   p.host,
+		kv:     ckv,
+		client: &autoIntegrationClient{HostServiceClient: p.host.Client()},
+		acc:    acc,
+	}
+	p.host = ch
+	if err := p.sim.Init(ctx, ch); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Prime CheckModelAvailability L1 -> repeat calls take 0 KV RPCs, and OnBroadcast invalidates immediately.
+	cand := &pluginv1.ModelAvailabilityCandidate{
+		AccountId:   91,
+		AccountType: TypeOAuth,
+		Model:       "gpt-6.3-astra",
+		Quota: &pluginv1.AccountQuotaSnapshot{
+			UpdatedAtUnix: testNow.Unix(),
+			Windows: []*pluginv1.QuotaWindow{
+				{Key: "5h", Utilization: 15, ResetsAtUnix: testNow.Unix() + 3600},
+				{Key: "7d", Utilization: 20, ResetsAtUnix: testNow.Unix() + 5*86400},
+			},
+		},
+	}
+	if _, err := p.CheckModelAvailability(ctx, &pluginv1.CheckModelAvailabilityRequest{
+		NowUnix: testNow.Unix(), Candidates: []*pluginv1.ModelAvailabilityCandidate{cand},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ckv.reset()
+	if _, err := p.CheckModelAvailability(ctx, &pluginv1.CheckModelAvailabilityRequest{
+		NowUnix: testNow.Unix(), Candidates: []*pluginv1.ModelAvailabilityCandidate{cand},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ckv.total() != 0 {
+		t.Fatalf("expected 0 KV RPCs on warm CheckModelAvailability, got total=%d", ckv.total())
+	}
+
+	// Simulate remote peer writing inflight to KV and delivering OnBroadcast(AutoResetBroadcastTopic).
+	_ = p.host.KV().Set(ctx, acctpkg.KVAutoResetNamespace, "91", []byte(`{"cycle_reset_at":`+strconv.FormatInt(testNow.Unix()+5*86400, 10)+`,"state":"inflight","lease_until":`+strconv.FormatInt(testNow.Unix()+60, 10)+`}`), 0)
+	if _, err := p.OnBroadcast(ctx, &pluginv1.OnBroadcastRequest{
+		Topic:   acctpkg.AutoResetBroadcastTopic,
+		Payload: []byte(`{"account_id":91}`),
+	}); err != nil {
+		t.Fatalf("OnBroadcast: %v", err)
+	}
+	availAfterBcast, err := p.CheckModelAvailability(ctx, &pluginv1.CheckModelAvailabilityRequest{
+		NowUnix:    testNow.Unix(),
+		Candidates: []*pluginv1.ModelAvailabilityCandidate{cand, {AccountId: 92, AccountType: TypeOAuth, Model: "gpt-6.3-astra"}},
+	})
+	if err != nil || availAfterBcast.GetResults()[0].GetState() != pluginv1.ModelAvailability_UNAVAILABLE {
+		t.Fatalf("expected OnBroadcast invalidation to expose remote inflight immediately, got %+v (err=%v)", availAfterBcast, err)
+	}
+
+	// 2. Warm account + session BuildUpstream -> 0 redundant KV.Get calls (only 1 GetMany for AlwaysRevalidate cookies + 0..2 CAS)!
+	execReq := &pluginv1.ExecuteRequest{
+		Account: acc,
+		Meta:    &pluginv1.RequestMeta{Protocol: ProtocolResponses, ClientProtocol: ProtocolChat, ApiKeyId: 12, SessionFingerprint: "bench-sess"},
+		Body:    []byte(`{"model":"gpt-6.3-astra","prompt_cache_key":"bench-pck","input":[{"role":"user","content":"turn 1"}]}`),
+	}
+	if _, err := p.BuildUpstream(ctx, execReq); err != nil {
+		t.Fatalf("cold BuildUpstream: %v", err)
+	}
+	p.sim.TriggerOwnerTick(ctx)
+
+	ckv.reset()
+	execReq2 := &pluginv1.ExecuteRequest{
+		Account: acc,
+		Meta:    &pluginv1.RequestMeta{Protocol: ProtocolResponses, ClientProtocol: ProtocolChat, ApiKeyId: 12, SessionFingerprint: "bench-sess"},
+		Body:    []byte(`{"model":"gpt-6.3-astra","prompt_cache_key":"bench-pck","input":[{"role":"user","content":"turn 1"},{"role":"assistant","content":"hi"},{"role":"user","content":"turn 2"}]}`),
+	}
+	if _, err := p.BuildUpstream(ctx, execReq2); err != nil {
+		t.Fatalf("warm BuildUpstream: %v", err)
+	}
+	if gotGet := ckv.getCalls.Load(); gotGet != 0 {
+		t.Fatalf("expected 0 KV.Get calls during warm BuildUpstream, got %d keys=%v (getMany=%d cas=%d)", gotGet, ckv.getKeys, ckv.getManyCalls.Load(), ckv.casCalls.Load())
+	}
+	if gotTotal := ckv.total(); gotTotal > 3 {
+		t.Fatalf("expected <= 3 total synchronous KV RPCs on warm BuildUpstream, got %d (get=%d getMany=%d cas=%d set=%d)",
+			gotTotal, ckv.getCalls.Load(), ckv.getManyCalls.Load(), ckv.casCalls.Load(), ckv.setCalls.Load())
 	}
 }

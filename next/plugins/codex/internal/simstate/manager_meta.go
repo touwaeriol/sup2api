@@ -43,7 +43,9 @@ func (m *Manager) prepareThreadMeta(
 	ctx context.Context,
 	in PrepareInput,
 	out *PrepareOutput,
-	logicalInput, reqKind, obsReqKind string,
+	logicalInput, kPrefetchedMeta string,
+	prefetchedMeta []byte,
+	reqKind, obsReqKind string,
 	isAux bool,
 	nowMs int64,
 ) PreparedMeta {
@@ -53,11 +55,20 @@ func (m *Manager) prepareThreadMeta(
 		return pm
 	}
 
+	var initKnown bool
+	var initRaw []byte
+	kTarget := KeyThreadMeta(in.AccountID, pm.LogicalThreadID)
+	if kPrefetchedMeta != "" && kTarget == kPrefetchedMeta {
+		initKnown, initRaw = true, prefetchedMeta
+	} else if l1Raw, ok := m.store.PeekL1(kTarget); ok && len(l1Raw) > 0 {
+		initKnown, initRaw = true, l1Raw
+	}
+
 	baseMeta := pm
 	baseDec := out.PoolDecision
 	var broadcastSnap bool
 
-	_, _, _ = m.UpdateThreadMetaCAS(ctx, in.AccountID, pm.LogicalThreadID, nowMs,
+	_, _, _ = m.UpdateThreadMetaCASWithInitial(ctx, in.AccountID, pm.LogicalThreadID, nowMs, initKnown, initRaw,
 		func(cur *ThreadMeta) []byte {
 			if !broadcastSnap {
 				return nil

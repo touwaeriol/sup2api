@@ -18,6 +18,7 @@ type accountWorker struct {
 	proxyFP        string
 	installID      string
 	lastWokenMs    int64
+	lastSignalMs   int64
 	holdingOwner   bool
 	lockHandle     *kvstore.LockHandle
 	stopKeep       context.CancelFunc

@@ -290,14 +290,23 @@ func TestBoundAccountBackWithoutQuotaLosesTheSession(t *testing.T) {
 			_, key := bindSession(t, e, "s1")
 			source.deny(1, 3)
 			e.gw.d.Accounts = &lateAccounts{fakeAccounts: e.accounts, late: 1}
-			for range 2 {
+			for i := range 2 {
 				r := e.messages(req)
 				if r.status != 200 || key != "acc-1" || e.up.last().key != "acc-2" {
 					t.Fatalf("%d %s", r.status, r.body)
 				}
 				rec := e.record()
-				if rec.Attempts != 1 || rec.Availability == nil || rec.Availability.Candidates < 2 || rec.Availability.Admitted != 1 {
-					t.Fatalf("attempts %d, availability %+v", rec.Attempts, rec.Availability)
+				if rec.Attempts != 1 {
+					t.Fatalf("iter %d: attempts %d", i, rec.Attempts)
+				}
+				if i == 0 {
+					if rec.StickyHit || rec.Availability == nil || rec.Availability.Candidates < 2 || rec.Availability.Admitted != 1 {
+						t.Fatalf("first request: hit=%v availability=%+v", rec.StickyHit, rec.Availability)
+					}
+				} else {
+					if !rec.StickyHit || rec.Availability != nil {
+						t.Fatalf("second request sticky fast path: hit=%v availability=%+v", rec.StickyHit, rec.Availability)
+					}
 				}
 			}
 		})

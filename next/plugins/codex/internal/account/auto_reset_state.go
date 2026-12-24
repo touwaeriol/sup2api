@@ -117,7 +117,9 @@ func (s *Service) storeAutoResetState(ctx context.Context, id int64, rec autoRes
 	b, _ := json.Marshal(rec)
 	if err := kv.Set(ctx, KVAutoResetNamespace, accountKey(id), b, 0); err != nil {
 		s.log().Warn("codex: update auto_reset state", "account_id", id, "state", rec.State, "error", err.Error())
+		return
 	}
+	s.publishAutoResetBroadcast(ctx, id)
 }
 
 func (s *Service) releaseInflightAutoResetClaim(ctx context.Context, id int64, attemptID string) {
@@ -137,11 +139,8 @@ func (s *Service) releaseInflightAutoResetClaim(ctx context.Context, id int64, a
 	if r, err := pluginsdk.KVCompareAndSwap(ctx, kv, KVAutoResetNamespace, key, pluginsdk.KVCASRequest{
 		ExpectFound: true, Expect: raw, Delete: true,
 	}); err == nil && r.Swapped {
-		s.resetMu.Lock()
-		if local, ok := s.resetStates[id]; ok && local.AttemptID == attemptID {
-			delete(s.resetStates, id)
-		}
-		s.resetMu.Unlock()
+		s.clearLocalResetStateIfAttempt(id, attemptID)
+		s.publishAutoResetBroadcast(ctx, id)
 	}
 }
 
@@ -165,11 +164,8 @@ func (s *Service) clearNoCreditAutoResetState(ctx context.Context, id int64) {
 	if r, err := pluginsdk.KVCompareAndSwap(ctx, kv, KVAutoResetNamespace, key, pluginsdk.KVCASRequest{
 		ExpectFound: true, Expect: raw, Delete: true,
 	}); err == nil && r.Swapped {
-		s.resetMu.Lock()
-		if local, ok := s.resetStates[id]; ok && local.State == autoResetStateNoCredit {
-			delete(s.resetStates, id)
-		}
-		s.resetMu.Unlock()
+		s.clearLocalResetStateIfState(id, autoResetStateNoCredit)
+		s.publishAutoResetBroadcast(ctx, id)
 	}
 }
 
@@ -183,51 +179,6 @@ func (s *Service) readAutoResetFromKV(ctx context.Context, kv pluginsdk.KV, id i
 		return autoResetRecord{}, false
 	}
 	return rec, true
-}
-
-func (s *Service) loadAutoResetState(ctx context.Context, id int64) (autoResetRecord, bool) {
-	if s == nil || id <= 0 {
-		return autoResetRecord{}, false
-	}
-	if kv, err := s.kv(); err == nil {
-		raw, found, kvErr := kv.Get(ctx, KVAutoResetNamespace, accountKey(id))
-		if kvErr == nil {
-			if !found || len(raw) == 0 {
-				s.clearLocalResetState(id)
-				return autoResetRecord{}, false
-			}
-			var rec autoResetRecord
-			if json.Unmarshal(raw, &rec) != nil {
-				return autoResetRecord{}, false
-			}
-			s.setLocalResetState(id, rec)
-			return rec, true
-		}
-	}
-	s.resetMu.RLock()
-	rec, ok := s.resetStates[id]
-	s.resetMu.RUnlock()
-	return rec, ok
-}
-
-func (s *Service) setLocalResetState(id int64, rec autoResetRecord) {
-	nowUnix := s.now().Unix()
-	s.resetMu.Lock()
-	s.resetStates[id] = rec
-	if rec.State == autoResetStateInflight || (rec.State == autoResetStateDone && !rec.QuotaRecovered) {
-		delete(s.resetChecked, id)
-	} else {
-		s.resetChecked[id] = nowUnix
-	}
-	s.resetMu.Unlock()
-}
-
-func (s *Service) clearLocalResetState(id int64) {
-	nowUnix := s.now().Unix()
-	s.resetMu.Lock()
-	delete(s.resetStates, id)
-	s.resetChecked[id] = nowUnix
-	s.resetMu.Unlock()
 }
 
 // onResetConsumed executes the shared post-redemption cleanup for manual and
@@ -250,6 +201,7 @@ func (s *Service) deleteAutoResetRecord(ctx context.Context, id int64) {
 	}
 	s.clearLocalResetState(id)
 	s.deleteEntry(ctx, KVAutoResetNamespace, accountKey(id))
+	s.publishAutoResetBroadcast(ctx, id)
 }
 
 func (s *Service) maybeMarkQuotaRecoveredAsync(id, nowUnix int64) {
@@ -257,11 +209,10 @@ func (s *Service) maybeMarkQuotaRecoveredAsync(id, nowUnix int64) {
 		return
 	}
 	s.resetMu.RLock()
-	rec, hasLocal := s.resetStates[id]
-	checkedAt, hasChecked := s.resetChecked[id]
+	entry, hasEntry := s.resetCache[id]
 	s.resetMu.RUnlock()
-	needSync := (hasLocal && (rec.State == autoResetStateInflight || (rec.State == autoResetStateDone && !rec.QuotaRecovered))) ||
-		!hasChecked || nowUnix-checkedAt >= creditsWriteThrottleSec
+	needSync := (hasEntry && entry.present && (entry.rec.State == autoResetStateInflight || (entry.rec.State == autoResetStateDone && !entry.rec.QuotaRecovered))) ||
+		!hasEntry || entry.checkedAt.IsZero() || nowUnix-entry.checkedAt.Unix() >= creditsWriteThrottleSec
 	if !needSync {
 		return
 	}
@@ -308,6 +259,7 @@ func (s *Service) markAutoResetQuotaRecovered(ctx context.Context, id int64) {
 		}
 		if r.Swapped {
 			s.setLocalResetState(id, cur)
+			s.publishAutoResetBroadcast(ctx, id)
 			return
 		}
 	}

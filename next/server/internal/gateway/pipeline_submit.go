@@ -161,6 +161,10 @@ func (c *call) settleCanceled(ctx context.Context, rec *core.UsageRecord, billin
 	if est == nil {
 		return false, false
 	}
+	needAdditional := len(est.additional) > 0 && len(rec.Additional) == 0 && rec.SegmentsDropped == ""
+	if est.lazyPrompt && (!hasReportedPrompt(rec.Tokens) || needAdditional) {
+		c.resolveLazyPrompt(ctx, est)
+	}
 	rec.Tokens = canceledTokens(rec.Tokens, est.tokens)
 	if len(rec.Additional) == 0 && rec.SegmentsDropped == "" {
 		// Segments that could not be read stay dropped (CONTRACTS §120.4).
@@ -174,6 +178,10 @@ func (c *call) settleCanceled(ctx context.Context, rec *core.UsageRecord, billin
 	}
 	rec.UsageExtract = core.UsageExtractPrecharge
 	return true, false
+}
+
+func hasReportedPrompt(t core.UsageTokens) bool {
+	return t.Input != 0 || t.CacheRead != 0 || t.CacheCreation != 0 || t.CacheCreation1h != 0
 }
 
 // canceledTokens is the usage of a request cut off mid-answer: what the
@@ -191,7 +199,7 @@ func (c *call) settleCanceled(ctx context.Context, rec *core.UsageRecord, billin
 // produced when the client left, the estimate is the reserve.
 func canceledTokens(reported, est core.UsageTokens) core.UsageTokens {
 	out := reported
-	if reported.Input == 0 && reported.CacheRead == 0 && reported.CacheCreation == 0 && reported.CacheCreation1h == 0 {
+	if !hasReportedPrompt(reported) {
 		out = est
 	}
 	out.Output = max(reported.Output, est.Output)

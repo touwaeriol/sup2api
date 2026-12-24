@@ -191,7 +191,7 @@ func (s *Store) StageDirty(key string, value []byte, ttl time.Duration) {
 	s.mu.Unlock()
 }
 
-// FlushDirty flushes unsuperseded dirty items (plus optional extra items) under ioMu.
+// FlushDirty flushes unsuperseded dirty items (plus optional extra items) under per-key shard locks.
 func (s *Store) FlushDirty(ctx context.Context, extra ...pluginsdk.KVItem) error {
 	nowMs := s.NowMs()
 	hasBackend := s.host != nil && s.host.KV() != nil
@@ -211,13 +211,15 @@ func (s *Store) FlushDirty(ctx context.Context, extra ...pluginsdk.KVItem) error
 		return nil
 	}
 	snap := make(map[string]dirtyEntry, len(s.dirty))
+	var mask uint64
 	for k, de := range s.dirty {
 		snap[k] = de
+		mask |= uint64(1) << keyShard(k)
 	}
 	s.mu.Unlock()
 
-	s.ioMu.Lock()
-	defer s.ioMu.Unlock()
+	unlock := s.lockShardMask(mask)
+	defer unlock()
 
 	batch := make([]pluginsdk.KVItem, 0, len(snap))
 	sentSeq := make(map[string]uint64, len(snap))

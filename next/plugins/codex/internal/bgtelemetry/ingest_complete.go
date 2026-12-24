@@ -14,7 +14,7 @@ import (
 
 func (p *IngestPool) completeTurnTelemetry(
 	ctx context.Context, obs BridgeWireObservation, rec *activeTurnRecord, meta simstate.ThreadMeta,
-	hasMeta, isAux bool, metaThreadID, effectiveThreadID, turnID string,
+	hasMeta, metaKnown bool, rawMeta []byte, isAux bool, metaThreadID, effectiveThreadID, turnID string,
 	failed, rollbackFirst bool, now time.Time, nowMs int64,
 ) {
 	auth, per, telemetryOn := p.resolveTurnTelemetryAuth(obs.AccountID, rec)
@@ -46,7 +46,7 @@ func (p *IngestPool) completeTurnTelemetry(
 			})
 		}
 		if hasMeta {
-			_ = p.syncThreadMetaObsCAS(ctx, obs.AccountID, metaThreadID, obs, failed, rollbackFirst, nowMs)
+			_ = p.syncThreadMetaObsCASWithInitial(ctx, obs.AccountID, metaThreadID, obs, failed, rollbackFirst, metaKnown, rawMeta, nowMs)
 		}
 		auth.zero()
 		return
@@ -54,7 +54,7 @@ func (p *IngestPool) completeTurnTelemetry(
 
 	holdPending := !failed && strings.EqualFold(strings.TrimSpace(obs.CompletedStatus), "completed") && obs.HasPendingToolCalls
 	finalAgg, isFirstStep, emitTTFT, emitTTFM := p.commitTurnAggregateCAS(
-		ctx, obs, rec, meta, hasMeta, metaThreadID, effectiveThreadID, effTurnID,
+		ctx, obs, rec, meta, hasMeta, metaKnown, rawMeta, metaThreadID, effectiveThreadID, effTurnID,
 		model, multiAgentVer, effThreadSrc, effReqKind, effSub, effParentThr,
 		effIsSub, effSubDepth, failed, rollbackFirst, holdPending, nowMs,
 	)
@@ -126,7 +126,7 @@ func (p *IngestPool) recordCompletedTurnOTLPMetrics(
 
 func (p *IngestPool) commitTurnAggregateCAS(
 	ctx context.Context, obs BridgeWireObservation, rec *activeTurnRecord, meta simstate.ThreadMeta,
-	hasMeta bool, metaThreadID, effectiveThreadID, effTurnID, model, multiAgentVer, effThreadSrc, effReqKind, effSub, effParentThr string,
+	hasMeta, metaKnown bool, rawMeta []byte, metaThreadID, effectiveThreadID, effTurnID, model, multiAgentVer, effThreadSrc, effReqKind, effSub, effParentThr string,
 	effIsSub bool, effSubDepth int, failed, rollbackFirst, holdPending bool, nowMs int64,
 ) (finalAgg simstate.PendingTurnAggregate, isFirstStep, emitTTFT, emitTTFM bool) {
 	effSessionID := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.SessionID }), meta.LastSessionID, effectiveThreadID)
@@ -183,7 +183,7 @@ func (p *IngestPool) commitTurnAggregateCAS(
 		return &agg
 	}
 	if hasMeta {
-		_, _, _ = p.stateMgr.UpdateThreadMetaCAS(ctx, obs.AccountID, metaThreadID, nowMs, nil, func(cur *simstate.ThreadMeta, _ bool) bool {
+		_, _, _ = p.stateMgr.UpdateThreadMetaCASWithInitial(ctx, obs.AccountID, metaThreadID, nowMs, metaKnown, rawMeta, nil, func(cur *simstate.ThreadMeta, _ bool) bool {
 			simstate.ApplyObsFieldsToMeta(cur, obs.TurnState, obs.ResponseID, failed, rollbackFirst)
 			cur.MultiAgentVersion = cmp.Or(cur.MultiAgentVersion, multiAgentVer)
 			cur.LastTurnFirstClaimed = false

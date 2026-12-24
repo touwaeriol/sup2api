@@ -339,9 +339,7 @@ func TestAutoResetCASDedupTakeoverFalseNegativeLockAndOutcomes(t *testing.T) {
 		UpdatedAt:       nowUnix - 105,
 	})
 	_ = svc.host().KV().Set(ctx, KVAutoResetNamespace, "42", expiredClaim, 0)
-	svc.resetMu.Lock()
-	delete(svc.resetStates, 42)
-	svc.resetMu.Unlock()
+	svc.invalidateLocalResetState(42)
 
 	svc.MaybeTriggerAutoReset(ctx, 42, cycle2)
 	_ = svc.WaitAsync(ctx)
@@ -383,7 +381,7 @@ func TestAutoResetCASDedupTakeoverFalseNegativeLockAndOutcomes(t *testing.T) {
 	if env.consumeCalls.Load() != 3 {
 		t.Fatalf("auto-reset must not call /consume while manual lock is held, calls=%d", env.consumeCalls.Load())
 	}
-	if _, stillClaimed := svc.loadAutoResetState(ctx, 42); stillClaimed {
+	if _, stillClaimed := svc.refreshAutoResetState(ctx, 42); stillClaimed {
 		t.Fatalf("expected yielded auto-reset to release inflight KV claim")
 	}
 
@@ -597,7 +595,7 @@ func TestPostResetCreditsShieldPreservedAndManualResetCleanup(t *testing.T) {
 		t.Fatalf("expected inflight, got %q", stClaim)
 	}
 	_ = svc.WaitAsync(ctx)
-	rec, ok := svc.loadAutoResetState(ctx, 42)
+	rec, ok := svc.refreshAutoResetState(ctx, 42)
 	if !ok || rec.State != autoResetStateDone {
 		t.Fatalf("expected done record, got ok=%v rec=%+v", ok, rec)
 	}
@@ -650,7 +648,7 @@ func TestPostResetCreditsShieldPreservedAndManualResetCleanup(t *testing.T) {
 	if env.sessionRotated.Load() != rotBefore+1 {
 		t.Fatalf("expected manual HandleResetConsume to rotate session slots: %d -> %d", rotBefore, env.sessionRotated.Load())
 	}
-	if _, hasRec := svc.loadAutoResetState(ctx, 42); hasRec {
+	if _, hasRec := svc.refreshAutoResetState(ctx, 42); hasRec {
 		t.Fatalf("expected manual HandleResetConsume to clear prior auto_reset record")
 	}
 	if counts, _ := svc.LoadResetCounts(ctx, []int64{42}); len(counts) != 0 {
@@ -689,7 +687,7 @@ func TestNothingToResetFallbackAndSecondCardInSameWeek(t *testing.T) {
 	svc.MaybeTriggerAutoReset(ctx, 42, cycleNothing)
 	_ = svc.WaitAsync(ctx)
 
-	recNothing, ok := svc.loadAutoResetState(ctx, 42)
+	recNothing, ok := svc.refreshAutoResetState(ctx, 42)
 	if !ok || recNothing.State != autoResetStateNothing {
 		t.Fatalf("expected state=%q, got ok=%v rec=%+v", autoResetStateNothing, ok, recNothing)
 	}
@@ -770,7 +768,7 @@ func TestNothingToResetFallbackAndSecondCardInSameWeek(t *testing.T) {
 		SecondaryResetAt:       ptrInt64(cycleWeek),
 	})
 	_ = svc.WaitAsync(ctx)
-	recRecovered, ok := svc.loadAutoResetState(ctx, 42)
+	recRecovered, ok := svc.refreshAutoResetState(ctx, 42)
 	if !ok || !recRecovered.QuotaRecovered {
 		t.Fatalf("expected QuotaRecovered=true after observing 7d<100%%, got %+v", recRecovered)
 	}
@@ -893,7 +891,7 @@ func TestCreditsHeaderBoolParityAndSymmetricalFailedRetryCap(t *testing.T) {
 		t.Fatalf("attempt #1 should enter auto_reset_inflight, got %+v", avail1.GetResults()[0])
 	}
 	_ = svc.WaitAsync(ctx)
-	rec1, _ := svc.loadAutoResetState(ctx, 42)
+	rec1, _ := svc.refreshAutoResetState(ctx, 42)
 	if rec1.State != autoResetStateFailed || rec1.FailCount != 1 || env.consumeCalls.Load() != 1 {
 		t.Fatalf("expected FailCount=1 after first failure, got rec=%+v calls=%d", rec1, env.consumeCalls.Load())
 	}
@@ -918,7 +916,7 @@ func TestCreditsHeaderBoolParityAndSymmetricalFailedRetryCap(t *testing.T) {
 		t.Fatalf("after 30s backoff CheckModelAvailability must symmetrically retry once, got %+v", availRetry.GetResults()[0])
 	}
 	_ = svc.WaitAsync(ctx)
-	rec2, _ := svc.loadAutoResetState(ctx, 42)
+	rec2, _ := svc.refreshAutoResetState(ctx, 42)
 	if rec2.State != autoResetStateFailed || rec2.FailCount != 2 || env.consumeCalls.Load() != 2 {
 		t.Fatalf("expected terminal FailCount=2 after second failure, got rec=%+v calls=%d", rec2, env.consumeCalls.Load())
 	}
