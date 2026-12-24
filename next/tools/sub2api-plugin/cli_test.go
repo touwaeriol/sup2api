@@ -550,9 +550,16 @@ func TestBuildRealPlugin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var patch struct {
+		Version string `json:"version"`
+	}
+	patchRaw, err := os.ReadFile(filepath.Join(dir, "testdata", "upgrade", "manifest.patch.json"))
+	if err != nil || json.Unmarshal(patchRaw, &patch) != nil || patch.Version == "" {
+		t.Fatalf("read upgrade overlay version: %v", err)
+	}
 	info, err := pluginv1.NewPluginServiceClient(raw.(*protocol.Client).Conn).GetInfo(context.Background(), &pluginv1.GetInfoRequest{})
-	if err != nil || info.GetPluginKey() != "anthropic" || info.GetVersion() != "0.6.3-test" {
-		t.Fatalf("GetInfo = %v %v", info, err)
+	if err != nil || info.GetPluginKey() != "anthropic" || info.GetVersion() != patch.Version {
+		t.Fatalf("GetInfo = %v %v (want version %q)", info, err, patch.Version)
 	}
 }
 
