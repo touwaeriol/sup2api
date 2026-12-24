@@ -376,12 +376,27 @@
         {
           "type": "body",
           "path": "prompt_cache_key"
+        },
+        {
+          "type": "body",
+          "path": "metadata.user_id"
+        },
+        {
+          "type": "body",
+          "path": "user"
+        },
+        {
+          "type": "header",
+          "name": "session_id"
+        },
+        {
+          "type": "header",
+          "name": "conversation_id"
         }
       ],
       "ttlSeconds": 3600,
       "keyIncludes": [
         "group",
-        "model",
         "rule"
       ],
       "onFailure": "failover"

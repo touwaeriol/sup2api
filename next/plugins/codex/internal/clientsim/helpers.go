@@ -1,9 +1,13 @@
 package clientsim
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/json"
 	"slices"
 	"strings"
+
+	"github.com/tidwall/gjson"
 
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/account"
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/bgtelemetry"
@@ -11,7 +15,103 @@ import (
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/persona"
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/simstate"
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/wiredisguise"
+	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk/jsonedit"
 )
+
+const (
+	defaultLinuxEnvContextMarker   = "<environment_context>"
+	defaultLinuxEnvContextItemJSON = `{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/home/user</cwd>\n  <shell>bash</shell>\n</environment_context>"}]}`
+)
+
+func testInputWithDefaultLinuxEnvContext(prompt string) json.RawMessage {
+	userArr := wiredisguise.UserMessageJSON(prompt)
+	if len(userArr) < 2 || userArr[0] != '[' {
+		return json.RawMessage(userArr)
+	}
+	out := make([]byte, 0, len(defaultLinuxEnvContextItemJSON)+len(userArr)+1)
+	out = append(out, '[')
+	out = append(out, defaultLinuxEnvContextItemJSON...)
+	out = append(out, ',')
+	out = append(out, userArr[1:]...)
+	return json.RawMessage(out)
+}
+
+func injectDefaultLinuxEnvContextIfBareProbe(rawBody []byte) []byte {
+	if len(rawBody) == 0 || bytes.Contains(rawBody, []byte(defaultLinuxEnvContextMarker)) {
+		return rawBody
+	}
+	d, err := jsonedit.Parse(rawBody)
+	if err != nil || !d.Root().IsObject() {
+		return rawBody
+	}
+	root := d.Root()
+	if strings.Contains(root.Get("instructions").Str, defaultLinuxEnvContextMarker) {
+		return rawBody
+	}
+	inField := root.Get("input")
+	if !inField.Exists() {
+		return rawBody
+	}
+	switch {
+	case inField.Type == gjson.String:
+		if strings.TrimSpace(inField.Str) == "" || strings.Contains(inField.Str, defaultLinuxEnvContextMarker) {
+			return rawBody
+		}
+		d.Replace(inField, testInputWithDefaultLinuxEnvContext(inField.Str))
+		if out, err := d.Bytes(); err == nil {
+			return out
+		}
+		return rawBody
+	case inField.IsArray():
+		items := inField.Array()
+		if len(items) != 1 || !isBareSingleUserPromptWithoutEnv(items[0]) {
+			return rawBody
+		}
+		rawItem := strings.TrimSpace(items[0].Raw)
+		spliced := make([]byte, 0, len(defaultLinuxEnvContextItemJSON)+len(rawItem)+3)
+		spliced = append(spliced, '[')
+		spliced = append(spliced, defaultLinuxEnvContextItemJSON...)
+		spliced = append(spliced, ',')
+		spliced = append(spliced, rawItem...)
+		spliced = append(spliced, ']')
+		d.Replace(inField, spliced)
+		if out, err := d.Bytes(); err == nil {
+			return out
+		}
+		return rawBody
+	default:
+		return rawBody
+	}
+}
+
+func isBareSingleUserPromptWithoutEnv(item gjson.Result) bool {
+	if !item.IsObject() {
+		return false
+	}
+	typ := strings.TrimSpace(item.Get("type").Str)
+	if (typ != "" && typ != "message") || strings.TrimSpace(item.Get("role").Str) != "user" {
+		return false
+	}
+	content := item.Get("content")
+	if content.Type == gjson.String {
+		return strings.TrimSpace(content.Str) != "" && !strings.Contains(content.Str, defaultLinuxEnvContextMarker)
+	}
+	if !content.IsArray() {
+		return false
+	}
+	hasText := false
+	for _, part := range content.Array() {
+		if t := part.Get("text"); t.Type == gjson.String {
+			if strings.Contains(t.Str, defaultLinuxEnvContextMarker) {
+				return false
+			}
+			if strings.TrimSpace(t.Str) != "" {
+				hasText = true
+			}
+		}
+	}
+	return hasText
+}
 
 func buildPrepareInput(
 	req UpstreamInput,

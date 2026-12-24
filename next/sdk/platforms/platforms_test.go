@@ -50,13 +50,30 @@ func TestBuiltinPlatforms(t *testing.T) {
 			}
 		}
 		for _, r := range p.StickyRules {
-			// Built-in rules match by protocol only (user requirement 2026-11-10).
+			// Built-in rules match by protocol only (user requirement 2026-11-10)
+			// and omit "model" from keyIncludes so mid-session model switches and
+			// auxiliary helper calls stay bound to the same account.
 			if len(r.Match.Protocols) == 0 || len(r.Match.Models) > 0 || len(r.Match.UserAgentContains) > 0 {
 				t.Errorf("%s: sticky rule %s must match by protocol only, got %+v", p.ID, r.Name, r.Match)
+			}
+			if !slices.Equal(r.KeyIncludes, []string{"group", "rule"}) {
+				t.Errorf("%s: sticky rule %s keyIncludes = %v, want [group rule]", p.ID, r.Name, r.KeyIncludes)
 			}
 			for _, pr := range r.Match.Protocols {
 				if !slices.Contains(p.Protocols(), pr) {
 					t.Errorf("%s: sticky rule %s matches foreign protocol %s", p.ID, r.Name, pr)
+				}
+			}
+			if r.Name == "openai-prompt-cache-key" {
+				wantSources := []manifest.StickyKeySource{
+					{Type: "body", Path: "prompt_cache_key"},
+					{Type: "body", Path: "metadata.user_id"},
+					{Type: "body", Path: "user"},
+					{Type: "header", Name: "session_id"},
+					{Type: "header", Name: "conversation_id"},
+				}
+				if !slices.Equal(r.KeySources, wantSources) {
+					t.Errorf("openai-prompt-cache-key keySources = %+v, want %+v", r.KeySources, wantSources)
 				}
 			}
 		}

@@ -104,26 +104,27 @@ type PendingTurnMeta struct {
 
 // PendingTurnStats accumulates per-step timing, token usage, and tool observations of an active turn.
 type PendingTurnStats struct {
-	TTFTRecorded         bool                    `json:"ttft_recorded,omitempty"`
-	TTFMRecorded         bool                    `json:"ttfm_recorded,omitempty"`
-	StartedAtMs          int64                   `json:"started_at_ms"`
-	LastStepCompletedMs  int64                   `json:"last_step_completed_ms"`
-	FirstTTFTMs          *int64                  `json:"first_ttft_ms,omitempty"`
-	SamplingRequestCount uint32                  `json:"sampling_request_count"`
-	SamplingMs           uint64                  `json:"sampling_ms"`
-	CompactionMs         uint64                  `json:"compaction_ms"`
-	OverheadMs           uint64                  `json:"overhead_ms"`
-	ToolBlockingMs       uint64                  `json:"tool_blocking_ms"`
-	HasUsage             bool                    `json:"has_usage,omitempty"`
-	Usage                UsageObservation        `json:"usage"`
-	Tools                ToolsObservation        `json:"tools"`
-	PendingTools         []PendingToolRecord     `json:"pending_tools,omitempty"`
-	WebSearchCalls       []ObservedWebSearchCall `json:"web_search_calls,omitempty"`
-	ImageGenCalls        []ObservedImageGenCall  `json:"image_gen_calls,omitempty"`
-	WebSearchIDs         []string                `json:"web_search_ids,omitempty"`
-	ImageGenerationIDs   []string                `json:"image_generation_ids,omitempty"`
-	CompactionCompleted  bool                    `json:"compaction_completed,omitempty"`
-	LastResponseID       string                  `json:"last_response_id,omitempty"`
+	TTFTRecorded              bool                    `json:"ttft_recorded,omitempty"`
+	TTFMRecorded              bool                    `json:"ttfm_recorded,omitempty"`
+	StartedAtMs               int64                   `json:"started_at_ms"`
+	LastStepCompletedMs       int64                   `json:"last_step_completed_ms"`
+	FirstTTFTMs               *int64                  `json:"first_ttft_ms,omitempty"`
+	SamplingRequestCount      uint32                  `json:"sampling_request_count"`
+	SamplingMs                uint64                  `json:"sampling_ms"`
+	CompactionMs              uint64                  `json:"compaction_ms"`
+	OverheadMs                uint64                  `json:"overhead_ms"`
+	ToolBlockingMs            uint64                  `json:"tool_blocking_ms"`
+	HasUsage                  bool                    `json:"has_usage,omitempty"`
+	Usage                     UsageObservation        `json:"usage"`
+	Tools                     ToolsObservation        `json:"tools"`
+	PendingTools              []PendingToolRecord     `json:"pending_tools,omitempty"`
+	WebSearchCalls            []ObservedWebSearchCall `json:"web_search_calls,omitempty"`
+	ImageGenCalls             []ObservedImageGenCall  `json:"image_gen_calls,omitempty"`
+	WebSearchIDs              []string                `json:"web_search_ids,omitempty"`
+	ImageGenerationIDs        []string                `json:"image_generation_ids,omitempty"`
+	CompactionCompleted       bool                    `json:"compaction_completed,omitempty"`
+	LastStepHadReportableWork bool                    `json:"last_step_reportable,omitempty"`
+	LastResponseID            string                  `json:"last_response_id,omitempty"`
 }
 
 // PendingTurnAggregate accumulates multi-step tool-call sampling loops across nodes.

@@ -52,11 +52,12 @@ func resolvePreliminaryThreadSource(tm gjson.Result, rawReqKind, subagent, rawPa
 	if isGuardian {
 		return "guardian_review"
 	}
-	if ts := strings.TrimSpace(tm.Get("thread_source").Str); ts != "" {
-		return ts
-	}
-	if strings.EqualFold(rawReqKind, "thread_title") {
+	inTS := strings.TrimSpace(tm.Get("thread_source").Str)
+	if strings.EqualFold(rawReqKind, "thread_title") || strings.EqualFold(inTS, "thread_title") {
 		return "thread_title"
+	}
+	if strings.EqualFold(rawReqKind, "memory") || strings.EqualFold(subagent, "memory_consolidation") || strings.EqualFold(inTS, "memory_consolidation") {
+		return "memory_consolidation"
 	}
 	if subagent != "" || rawParentThread != "" {
 		return "subagent"

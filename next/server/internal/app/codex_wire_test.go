@@ -1120,7 +1120,10 @@ func TestCodexEndToEndWireAlignment(t *testing.T) {
 	}
 	assertCodex0172Headers(t, "account test", testWire.Headers, accessToken, "model=gpt-6-luna")
 	testBody := assertCodex0172Body(t, "account test", testWire.Body)
-	if testBody.Get("model").String() != "gpt-6-luna" || testBody.Get("input.0.content.0.text").String() != "ping" ||
+	if testBody.Get("model").String() != "gpt-6-luna" ||
+		testBody.Get("input.#").Int() != 2 ||
+		!strings.Contains(testBody.Get("input.0.content.0.text").String(), "<environment_context>") ||
+		testBody.Get("input.1.content.0.text").String() != "ping" ||
 		testBody.Get("client_metadata.x-codex-installation-id").String() != savedInstID {
 		t.Fatalf("account test body: %s", testWire.Body)
 	}
@@ -1200,7 +1203,7 @@ func TestCodexEndToEndWireAlignment(t *testing.T) {
 		jb1.Get("input.0.role").String() != "developer" || jb1.Get("input.0.content.0.text").String() != "Follow strict format." ||
 		!strings.HasPrefix(jb1.Get("input.0.id").String(), "msg_") ||
 		jb1.Get("input.1.role").String() != "user" || jb1.Get("input.1.content.0.text").String() != "hello stream" ||
-		!strings.HasPrefix(jb1.Get("input.1.id").String(), "msg_input_") ||
+		!strings.HasPrefix(jb1.Get("input.1.id").String(), "msg_") || strings.HasPrefix(jb1.Get("input.1.id").String(), "msg_input_") ||
 		strings.Contains(string(respCall1.Body), "<environment_context>") || strings.Contains(string(respCall1.Body), "You are Codex") {
 		t.Fatalf("responses stream body rewrite mismatch: %s", respCall1.Body)
 	}

@@ -1,6 +1,7 @@
 package clientsim
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"net/http"
@@ -61,6 +62,9 @@ func (s *Simulator) SimulateUpstream(ctx context.Context, req UpstreamInput) (*p
 	if err != nil {
 		return nil, err
 	}
+	if env.IsProbe {
+		rawBody = injectDefaultLinuxEnvContextIfBareProbe(rawBody)
+	}
 
 	// 2. Single merged PrecheckRequest for cross-account failover + WS previous_response_id continuation ([P1-4]).
 	svc := s.svc.Load()
@@ -72,11 +76,12 @@ func (s *Simulator) SimulateUpstream(ctx context.Context, req UpstreamInput) (*p
 	// 3. Derive deterministic base TurnIdentity.
 	agent := req.Credentials.ResolveAgent(settings)
 	sb, expSB := wiredisguise.SandboxForUserAgent(agent.UserAgent)
-	telemetryOn := settings.EffectiveTelemetryEnabled() && !env.IsProbe
+	telemetryOn := settings.EffectiveTelemetryEnabled()
 	ids := wiredisguise.DeriveIdentityWithOptions(
 		accountID, apiKeyID, req.Credentials.InstallationID, sb,
 		telemetryOn, env, nowMs, forceSalted, restored,
 	)
+	ids.TelemetryDisabled = !telemetryOn
 	ids.Originator, ids.ExplicitSandbox = agent.Originator, expSB
 
 	// 4-5. Resolve distributed pools/cookies/ObsContext and conditionally backfill missing reasoning ([P1-3]).
@@ -229,10 +234,15 @@ func (s *Simulator) prepareAndBackfillUpstream(
 		ReasoningIDsByEncHash: prep.ReasoningIDsByEncHash,
 	})
 	if !env.IsPrewarm && !env.IsProbe && !prep.Meta.AuxHelper && env.HasMissingReasoningTargets {
-		rawBody = svc.BackfillReasoningContext(
+		if patched := svc.BackfillReasoningContext(
 			ctx, rawBody, accountID, logicalThr, prep.ReasoningBackendFetched,
 			env.MissingReasoningCallIDs, env.MissingReasoningMsgHashes,
-		)
+		); !bytes.Equal(patched, rawBody) {
+			rawBody = patched
+			if m := svc.State().ReasoningIDMapL1(accountID, logicalThr); len(m) > 0 {
+				ids.ReasoningIDsByEncHash = m
+			}
+		}
 	}
 	return rawBody, ids, prep.CookieHeader, obsHeader, wsMaxConnsOverride, prep.Meta
 }

@@ -71,6 +71,13 @@ func extractExternalClientSessionKey(root gjson.Result, inboundHeaders map[strin
 	return ""
 }
 
+func extractClaudeParentHeader(inboundHeaders map[string]string) string {
+	return firstNonEmpty(
+		inboundHeader(inboundHeaders, "x-claude-code-parent-agent-id"),
+		inboundHeader(inboundHeaders, "x-claude-code-parent-session-id"),
+	)
+}
+
 func applyClaudeSubagentCorrelation(
 	root gjson.Result,
 	inboundHeaders map[string]string,
@@ -79,7 +86,7 @@ func applyClaudeSubagentCorrelation(
 	if rawParentThread != "" {
 		return externalSessKey, rawParentThread, subagent
 	}
-	if parentSessHdr := inboundHeader(inboundHeaders, "x-claude-code-parent-session-id"); parentSessHdr != "" && !strings.HasPrefix(strings.ToLower(parentSessHdr), "conformance-client-") {
+	if parentSessHdr := extractClaudeParentHeader(inboundHeaders); parentSessHdr != "" && !strings.HasPrefix(strings.ToLower(parentSessHdr), "conformance-client-") {
 		lowerHdr := strings.ToLower(parentSessHdr)
 		parentKey := "cc_sess:" + lowerHdr
 		if externalSessKey == "" || strings.EqualFold(externalSessKey, parentKey) {
@@ -104,7 +111,7 @@ func isClaudeCodeTaskSubagent(root gjson.Result, inboundHeaders map[string]strin
 	case "main", "interactive", "background", "helper", "title":
 		return false
 	}
-	if inboundHeader(inboundHeaders, "x-claude-code-parent-session-id") != "" {
+	if extractClaudeParentHeader(inboundHeaders) != "" {
 		return true
 	}
 	tools := root.Get("tools")

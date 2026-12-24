@@ -184,7 +184,7 @@ func TestIdleSessionSlotEvictionAdvancesWindowAndCleansRoutes(t *testing.T) {
 		mgr.ClearPoolSlotInFlight(ctx, acctID, slotIDs[i])
 	}
 
-	// User 4 arrives when all 4 slots are IDLE -> evicts LRU Slot 0 (slotIDs[0]), bumps window to 1 ("cleared"), deletes user-conv-0 route!
+	// User 4 arrives when all 4 slots are IDLE -> evicts LRU Slot 0 (slotIDs[0]), bumps window to 1 ("new" by default), deletes user-conv-0 route!
 	curNow = curNow.Add(20 * time.Millisecond)
 	out4, err := mgr.PrepareTurnState(ctx, PrepareInput{
 		AccountID: acctID, LogicalThreadID: "user-conv-4", SynthesizedThreadUUID: true, SynthesizedTurnUUID: true,
@@ -194,8 +194,8 @@ func TestIdleSessionSlotEvictionAdvancesWindowAndCleansRoutes(t *testing.T) {
 		t.Fatalf("evict idle slot: %v", err)
 	}
 	if out4.PoolDecision.ThreadID != slotIDs[0] || out4.PoolDecision.BorrowedSubagent != "" ||
-		out4.MinWindowNumber != 1 || out4.LockedHistoryInit != "cleared" {
-		t.Fatalf("expected clean idle eviction onto S0:1/cleared, got thr=%s win=%d hist=%q dec=%+v",
+		out4.MinWindowNumber != 1 || out4.LockedHistoryInit != "new" {
+		t.Fatalf("expected clean idle eviction onto S0:1/new, got thr=%s win=%d hist=%q dec=%+v",
 			out4.PoolDecision.ThreadID, out4.MinWindowNumber, out4.LockedHistoryInit, out4.PoolDecision)
 	}
 	mgr.ClearPoolSlotInFlight(ctx, acctID, slotIDs[0])
@@ -208,22 +208,42 @@ func TestIdleSessionSlotEvictionAdvancesWindowAndCleansRoutes(t *testing.T) {
 	if _, stale := ps.SessionRoutes["user-conv-0"]; stale {
 		t.Fatal("stale SessionRoutes[user-conv-0] was not deleted on idle eviction")
 	}
-	if ps.SessionSlots[0].BoundLogical != "user-conv-4" || ps.SessionSlots[0].MaxWindowNumber != 1 || ps.SessionSlots[0].HistoryInit != "cleared" {
+	if ps.SessionSlots[0].BoundLogical != "user-conv-4" || ps.SessionSlots[0].MaxWindowNumber != 1 || ps.SessionSlots[0].HistoryInit != "new" {
 		t.Fatalf("unexpected evicted slot 0 state: %+v", ps.SessionSlots[0])
 	}
 
-	// User 0 returns later and evicts LRU idle Slot 1 (slotIDs[1], which was at window 0) -> starts S1:1 ("cleared").
+	// User 0 returns later with explicit HistoryInit="resumed" and evicts LRU idle Slot 1 -> starts S1:1 ("resumed").
 	curNow = curNow.Add(20 * time.Millisecond)
 	out0Return, err := mgr.PrepareTurnState(ctx, PrepareInput{
 		AccountID: acctID, LogicalThreadID: "user-conv-0", SynthesizedThreadUUID: true, SynthesizedTurnUUID: true,
 		TurnID: MintUUIDv7WithMinTs(curNow.UnixMilli()), SessionPoolSize: 4, TurnPoolSize: 5,
+		PrepareTurnContext: PrepareTurnContext{HistoryInit: "resumed"},
 	})
 	if err != nil {
 		t.Fatalf("user 0 return: %v", err)
 	}
-	if out0Return.PoolDecision.ThreadID != slotIDs[1] || out0Return.MinWindowNumber != 1 || out0Return.LockedHistoryInit != "cleared" {
-		t.Fatalf("expected user 0 returning onto idle S1 to start S1:1/cleared, got thr=%s win=%d hist=%q",
+	if out0Return.PoolDecision.ThreadID != slotIDs[1] || out0Return.MinWindowNumber != 1 || out0Return.LockedHistoryInit != "resumed" {
+		t.Fatalf("expected user 0 returning onto idle S1 to start S1:1/resumed, got thr=%s win=%d hist=%q",
 			out0Return.PoolDecision.ThreadID, out0Return.MinWindowNumber, out0Return.LockedHistoryInit)
+	}
+
+	// Verify rebinding an unclaimed slot (!FirstTurnClaimed, e.g. prewarm-only slot) does NOT bump MaxWindowNumber or force "cleared".
+	var unclaimedPool AccountPoolState
+	pCfg := NormalizePoolConfig(4, 30, 5, 10)
+	for i := range 4 {
+		unclaimedPool.Resolve(PoolResolveParams{
+			Cfg: pCfg, NowMs: curNow.UnixMilli() + int64(i), LogicalThreadID: fmt.Sprintf("prewarm-%d", i),
+			SynthesizedThreadUUID: true, IsPrewarm: true, RequestKind: "prewarm",
+		})
+	}
+	reboundDec, _ := unclaimedPool.Resolve(PoolResolveParams{
+		Cfg: pCfg, NowMs: curNow.UnixMilli() + 50, LogicalThreadID: "fresh-after-prewarm",
+		SynthesizedThreadUUID: true, SynthesizedTurnUUID: true, TurnID: MintUUIDv7WithMinTs(curNow.UnixMilli() + 50),
+		ClaimFirstTurn: true,
+	})
+	if reboundDec.MinWindowNumber != 0 || reboundDec.LockedHistoryInit != "" {
+		t.Fatalf("unclaimed slot rebind must keep window=0 and empty LockedHistoryInit, got win=%d hist=%q",
+			reboundDec.MinWindowNumber, reboundDec.LockedHistoryInit)
 	}
 }
 
@@ -237,11 +257,12 @@ func TestAllSessionSlotsInFlightConcurrentOverflowZeroCollision(t *testing.T) {
 	defer func() { _ = mgr.Shutdown(ctx) }()
 
 	const acctID int64 = 530
-	seenThreads := make(map[string]int, 8)
+	seenThreads := make(map[string]struct{}, 4)
 	seenRoots := make(map[string]struct{}, 5)
 	decisions := make([]PoolDecision, 8)
 
-	// Launch 8 simultaneous active root streams without clearing InFlightUntilMs on slots 0..3.
+	// Launch 8 simultaneous active root streams without clearing InFlightUntilMs on slots 0..3:
+	// MUST strictly cap at 4 root SessionSlots and 5 RootTurnSlots with ZERO fake collab_spawn ghost subagents!
 	for i := range 8 {
 		curNow = curNow.Add(5 * time.Millisecond)
 		logical := fmt.Sprintf("active-stream-%d", i)
@@ -255,40 +276,43 @@ func TestAllSessionSlotsInFlightConcurrentOverflowZeroCollision(t *testing.T) {
 		}
 		dec := out.PoolDecision
 		decisions[i] = dec
-		if prev, collided := seenThreads[dec.ThreadID]; collided {
-			t.Fatalf("in-flight Thread-Id collision! stream %d collided with active stream %d on ThreadID=%s", i, prev, dec.ThreadID)
+		if dec.BorrowedSubagent != "" || dec.ParentThreadID != "" || out.Meta.EffectiveIsSubagent {
+			t.Fatalf("stream %d fabricated fake collab_spawn subagent on non-subagent request: dec=%+v meta=%+v", i, dec, out.Meta)
 		}
-		seenThreads[dec.ThreadID] = i
+		seenThreads[dec.ThreadID] = struct{}{}
 		seenRoots[dec.RootTurnID] = struct{}{}
-		if i < 4 && (dec.BorrowedSubagent != "" || dec.TurnBorrowed) {
-			t.Fatalf("stream %d should own a primary session & turn slot: %+v", i, dec)
+		if i < 5 && dec.TurnBorrowed {
+			t.Fatalf("stream %d should allocate one of the 5 primary RootTurnSlots: %+v", i, dec)
 		}
-		if i >= 4 && (dec.BorrowedSubagent != "collab_spawn" || dec.ParentThreadID == "" || !dec.TurnBorrowed || dec.TurnSlotNew) {
-			t.Fatalf("overflow stream %d must isolate via collab_spawn + borrowed root turn: %+v", i, dec)
+		if i >= 5 && (!dec.TurnBorrowed || dec.TurnSlotNew || dec.TurnID == dec.RootTurnID) {
+			t.Fatalf("overflow stream %d must borrow an existing RootTurnSlot without fake collab_spawn: %+v", i, dec)
 		}
 	}
-	if len(seenRoots) > 4 {
-		t.Fatalf("expected overflow streams to borrow existing 4 RootTurnSlots without burning slot 5, got %d distinct roots", len(seenRoots))
+	if len(seenThreads) != 4 {
+		t.Fatalf("expected strict 4-root-SessionSlot cap across 8 concurrent root streams, got %d distinct ThreadIDs", len(seenThreads))
+	}
+	if len(seenRoots) != 5 {
+		t.Fatalf("expected strict 5-RootTurnSlot cap across 8 concurrent root streams, got %d distinct RootTurnIDs", len(seenRoots))
 	}
 
-	// Complete stream 0 so SessionSlot 0 becomes idle, then run Step 2 tool continuation of overflow stream 4:
-	// Step 2 MUST satisfy 100% from L1 (0 cli:pool CAS) and preserve stream 4's isolated sub_thr ThreadID!
-	mgr.ClearPoolSlotInFlight(ctx, acctID, decisions[0].ThreadID)
+	// Complete stream 4 so another SessionSlot becomes idle while stream 7's SessionSlot remains in-flight;
+	// Step 2 tool continuation of overflow stream 7 MUST satisfy 100% from L1 (0 cli:pool CAS) and preserve stream 7's lineage!
+	mgr.ClearPoolSlotInFlight(ctx, acctID, decisions[4].ThreadID)
 	casBefore := poolCAS
 	curNow = curNow.Add(30 * time.Millisecond)
-	cont4, err := mgr.PrepareTurnState(ctx, PrepareInput{
-		AccountID: acctID, LogicalThreadID: "active-stream-4", SynthesizedThreadUUID: true, SynthesizedTurnUUID: true,
-		IsToolContinuation: true, TurnID: MintUUIDv7WithMinTs(curNow.UnixMilli()), ActiveTurnAnchor: "anc-active-stream-4",
+	cont7, err := mgr.PrepareTurnState(ctx, PrepareInput{
+		AccountID: acctID, LogicalThreadID: "active-stream-7", SynthesizedThreadUUID: true, SynthesizedTurnUUID: true,
+		IsToolContinuation: true, TurnID: MintUUIDv7WithMinTs(curNow.UnixMilli()), ActiveTurnAnchor: "anc-active-stream-7",
 		SessionPoolSize: 4, TurnPoolSize: 5, TurnTTLMinutes: 10,
 	})
 	if err != nil {
-		t.Fatalf("stream 4 continuation: %v", err)
+		t.Fatalf("stream 7 continuation: %v", err)
 	}
 	if poolCAS != casBefore {
-		t.Fatalf("expected stream 4 Step 2 continuation to satisfy from L1 with 0 cli:pool CAS, got %d", poolCAS-casBefore)
+		t.Fatalf("expected stream 7 Step 2 continuation to satisfy from L1 with 0 cli:pool CAS, got %d", poolCAS-casBefore)
 	}
-	if cont4.PoolDecision.ThreadID != decisions[4].ThreadID || cont4.PoolDecision.TurnID != decisions[4].TurnID ||
-		cont4.PoolDecision.ParentThreadID != decisions[4].ParentThreadID {
-		t.Fatalf("stream 4 continuation drifted lineage:\ngot:  %+v\nwant: %+v", cont4.PoolDecision, decisions[4])
+	if cont7.PoolDecision.ThreadID != decisions[7].ThreadID || cont7.PoolDecision.TurnID != decisions[7].TurnID ||
+		cont7.PoolDecision.RootTurnID != decisions[7].RootTurnID || cont7.PoolDecision.BorrowedSubagent != "" || cont7.PoolDecision.ParentThreadID != "" {
+		t.Fatalf("stream 7 continuation drifted lineage:\ngot:  %+v\nwant: %+v", cont7.PoolDecision, decisions[7])
 	}
 }

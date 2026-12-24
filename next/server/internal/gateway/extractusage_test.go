@@ -534,7 +534,7 @@ func TestUnreportedRequestDoesNotCreditTheAccount(t *testing.T) {
 	e.enableSticky(onFailureFailover)
 	sess := withSession(body(testModel, false), "unreported-session")
 	id, upKey := bindSession(t, e, "unreported-session")
-	binding := stickyKey(&stickyRule{Name: "claude-code-session", KeyIncludes: []string{"group", "model", "rule"}}, testGroup, testModel, "unreported-session")
+	binding := stickyKey(e.gw.rules.override[0], testGroup, testModel, "unreported-session")
 	account, _ := strconv.ParseInt(id, 10, 64)
 	touched := e.accounts.touched[account]
 	e.mr.FastForward(30 * time.Minute)

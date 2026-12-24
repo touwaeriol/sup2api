@@ -231,15 +231,14 @@ func TestWire0179FullOfficialCodexTUIRequestAndCaseAPassthrough(t *testing.T) {
 			t.Fatalf("turn_metadata leaked forbidden field %q: body=%s hdr=%s", forbidden, bodyTM.Raw, hdrTM.Raw)
 		}
 	}
-	// tool_namespaces_info kept in Body TM on responsesLite==true, stripped from Header TM.
-	if !bodyTM.Get("tool_namespaces_info").IsObject() || hdrTM.Get("tool_namespaces_info").Exists() {
-		t.Fatalf("tool_namespaces_info body/header split broken: body=%s hdr=%s", bodyTM.Raw, hdrTM.Raw)
+	// Downstream tool_namespaces_info is unconditionally discarded; with no additional_tools in reqBody, both body and header omit it.
+	if bodyTM.Get("tool_namespaces_info").Exists() || hdrTM.Get("tool_namespaces_info").Exists() {
+		t.Fatalf("fake downstream tool_namespaces_info without additional_tools must be omitted: body=%s hdr=%s", bodyTM.Raw, hdrTM.Raw)
 	}
 
-	// request_country "US" preserved as the final top-level field.
-	topKeys := topLevelKeys(t, out)
-	if topKeys[len(topKeys)-1] != "request_country" || g.Get("request_country").Str != "US" {
-		t.Fatalf("request_country position/value wrong: keys=%v val=%s", topKeys, g.Get("request_country").Raw)
+	// Geolocation request_country is unconditionally stripped so it never contradicts account proxy egress IP.
+	if g.Get("request_country").Exists() {
+		t.Fatalf("request_country must be unconditionally stripped, got %s", g.Get("request_country").Raw)
 	}
 
 	// Case A: historical turn_id on input[1] and input[3] MUST stay histTurn1 (never overwritten with curTurn2!),
@@ -397,13 +396,23 @@ func TestWire0179RelayNonStandardAndChatNonRLitePassthrough(t *testing.T) {
 		t.Fatalf("tool_namespaces_info must not exist when !responsesLite: %s", bodyTM.Raw)
 	}
 
-	// input[0] is promoted top-level `instructions` -> unconditional `model.base_instructions`
-	// (`W-01`: msg_<uuidv5>, NO turn_id, NO create_time, NO content_item_metadata on !RLite).
+	// input[0] is promoted non-official custom top-level `instructions` -> `generic.developer_instructions`
+	// (msg_<uuidv5>, NO turn_id, NO create_time, NO content_item_metadata on !RLite), while official
+	// "You are Codex..." top-level `instructions` classifies as `model.base_instructions`.
 	pt0 := g.Get("input.0.internal_chat_message_metadata_passthrough")
 	if pt0.Get("turn_id").Exists() || pt0.Get("create_time").Exists() ||
-		pt0.Get("content_item_kinds").Raw != `["model.base_instructions"]` ||
+		pt0.Get("content_item_kinds").Raw != `["generic.developer_instructions"]` ||
 		pt0.Get("content_item_metadata").Exists() {
-		t.Fatalf("input[0] promoted base instructions passthrough wrong on !RLite: %s", pt0.Raw)
+		t.Fatalf("input[0] promoted custom instructions passthrough wrong on !RLite: %s", pt0.Raw)
+	}
+	_, outOfficialBase, err := p.buildResponsesPayload(cred, 10, 5, []byte(`{"model":"gpt-6-sol","instructions":"You are Codex, an AI coding agent.","input":"hi"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptBase := gjson.GetBytes(outOfficialBase, "input.0.internal_chat_message_metadata_passthrough")
+	if ptBase.Get("content_item_kinds").Raw != `["model.base_instructions"]` ||
+		ptBase.Get("content_item_metadata.0.provenance.type").Str != "harness" {
+		t.Fatalf("official Codex base instructions passthrough wrong: %s", ptBase.Raw)
 	}
 
 	// input[1] is historical `system` message inside `input[]` -> `msg_<uuidv7>` + `turn_id` + `create_time` +
@@ -460,14 +469,14 @@ func TestWire0179RelayNonStandardAndChatNonRLitePassthrough(t *testing.T) {
 		t.Fatalf("Case A non-UUID turn_id not mapped to UUIDv7: %s", pt12.Raw)
 	}
 
-	// 2. Verify explicit `"request_country": null` is preserved at the end, whereas missing `request_country` is omitted.
+	// 2. Verify explicit `"request_country": null` and missing `request_country` are both unconditionally stripped.
 	_, outNullRC, err := p.buildResponsesPayload(cred, 10, 5, []byte(`{"model":"gpt-6-sol","input":"hi","request_country":null}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertNoDuplicateKeys(t, "explicit null request_country", outNullRC)
-	if rc := gjson.GetBytes(outNullRC, "request_country"); !rc.Exists() || rc.Type != gjson.Null {
-		t.Fatalf("explicit request_country:null must be preserved, got %v in %s", rc, outNullRC)
+	if rc := gjson.GetBytes(outNullRC, "request_country"); rc.Exists() {
+		t.Fatalf("explicit request_country:null must be stripped, got %v in %s", rc, outNullRC)
 	}
 	_, outOmittedRC, err := p.buildResponsesPayload(cred, 10, 5, []byte(`{"model":"gpt-6-sol","input":"hi"}`))
 	if err != nil {
@@ -1062,7 +1071,8 @@ func TestWire0179SanitizationSubagentFutureTimestampAndTurnHistory(t *testing.T)
 		t.Fatalf("expected 3 distinct epoch turn IDs, got %q, %q, %q", epochTurn0, epochTurn1, activeTurn)
 	}
 	if gMT.Get("input.0.internal_chat_message_metadata_passthrough.turn_id").Exists() ||
-		gMT.Get("input.0.internal_chat_message_metadata_passthrough.content_item_kinds.0").Str != "model.base_instructions" ||
+		gMT.Get("input.0.internal_chat_message_metadata_passthrough.content_item_kinds.0").Str != "generic.developer_instructions" ||
+		gMT.Get("input.0.internal_chat_message_metadata_passthrough.content_item_metadata.0.provenance.type").Str != "developer_instructions" ||
 		gMT.Get("input.1.internal_chat_message_metadata_passthrough.turn_id").Str != epochTurn0 ||
 		gMT.Get("input.3.internal_chat_message_metadata_passthrough.turn_id").Str != epochTurn1 ||
 		gMT.Get("input.5.internal_chat_message_metadata_passthrough.turn_id").Str != activeTurn {
@@ -1135,12 +1145,12 @@ func TestWire0179ModelProfilePersistentUltraRequestCountryAndDistroSandbox(t *te
 	if ptc := gRpi.Get("parallel_tool_calls"); ptc.Type != gjson.False {
 		t.Fatalf("expected RLite gpt-6.3-astra parallel_tool_calls forced to false, got %s", ptc.Raw)
 	}
-	if rc := gRpi.Get("request_country"); !rc.Exists() || rc.Type != gjson.Null {
-		t.Fatalf("expected request_country 'xx' rewritten to JSON null, got exists=%v type=%v raw=%s", rc.Exists(), rc.Type, rc.Raw)
+	if rc := gRpi.Get("request_country"); rc.Exists() {
+		t.Fatalf("expected request_country 'xx' unconditionally stripped, got raw=%s", rc.Raw)
 	}
 
 	// 2. Effort aliases: ultra -> xhigh on gpt-6.3, ultra -> max on gpt-6-sol, max -> xhigh on gpt-5.5;
-	//    lowercase request_country "us" -> "US"; non-RLite gpt-5.5 preserves parallel_tool_calls:true.
+	//    request_country "us" stripped unconditionally; non-RLite gpt-5.5 preserves parallel_tool_calls:true.
 	cases := []struct {
 		model      string
 		inEffort   string
@@ -1173,8 +1183,8 @@ func TestWire0179ModelProfilePersistentUltraRequestCountryAndDistroSandbox(t *te
 		if gotPTC := g.Get("parallel_tool_calls").Bool(); gotPTC != tc.wantPTC {
 			t.Fatalf("%s parallel_tool_calls = %v, want %v", tc.model, gotPTC, tc.wantPTC)
 		}
-		if g.Get("request_country").Str != "US" {
-			t.Fatalf("%s request_country = %q, want US", tc.model, g.Get("request_country").Str)
+		if g.Get("request_country").Exists() {
+			t.Fatalf("%s request_country must be stripped, got %s", tc.model, g.Get("request_country").Raw)
 		}
 	}
 
@@ -1285,8 +1295,15 @@ func TestWire0179Part1AuditFixes(t *testing.T) {
 	gAT := gjson.ParseBytes(outAT)
 	if gAT.Get("input.0.type").Str != "additional_tools" ||
 		gAT.Get("input.1.role").Str != "developer" ||
-		gAT.Get("input.1.internal_chat_message_metadata_passthrough.content_item_kinds.0").Str != "model.base_instructions" {
-		t.Fatalf("expected input[0]=additional_tools and input[1]=base_instructions: %s", gAT.Get("input").Raw)
+		gAT.Get("input.1.internal_chat_message_metadata_passthrough.content_item_kinds.0").Str != "generic.developer_instructions" ||
+		gAT.Get("input.1.internal_chat_message_metadata_passthrough.content_item_metadata.0.provenance.type").Str != "developer_instructions" {
+		t.Fatalf("expected input[0]=additional_tools and input[1]=generic.developer_instructions: %s", gAT.Get("input").Raw)
+	}
+	bodyATTM := gjson.Parse(gAT.Get("client_metadata.x-codex-turn-metadata").Str)
+	hdrATTM := gjson.Parse(hdrAT["x-codex-turn-metadata"])
+	if bodyATTM.Get("tool_namespaces_info.functions.functions.ping.source.kind").Str != "harness" ||
+		hdrATTM.Get("tool_namespaces_info").Exists() {
+		t.Fatalf("expected synthesized tool_namespaces_info in body TM only: body=%s hdr=%s", bodyATTM.Raw, hdrATTM.Raw)
 	}
 	normATTools := gAT.Get("input.0.tools").Raw
 	if !gAT.Get("input.0.tools.0.parameters.properties").IsObject() {
@@ -1375,8 +1392,8 @@ func TestWire0179Part1AuditFixes(t *testing.T) {
 	if gNonRL.Get("include").Raw != `["reasoning.encrypted_content","web_search_call.action.sources","output.encrypted_content"]` {
 		t.Fatalf("standard rewriteInclude mismatch: %s", gNonRL.Get("include").Raw)
 	}
-	if gNonRL.Get("prompt_cache_options").Raw != `{"ttl":"12h"}` || gNonRL.Get("access_programs").Raw != `{"cyber":"daybreak_blue"}` {
-		t.Fatalf("prompt_cache_options/access_programs sanitization failed: pco=%s ap=%s",
+	if gNonRL.Get("prompt_cache_options").Raw != `{"ttl":"12h"}` || gNonRL.Get("access_programs").Exists() {
+		t.Fatalf("prompt_cache_options keep / access_programs unconditional strip failed: pco=%s ap=%s",
 			gNonRL.Get("prompt_cache_options").Raw, gNonRL.Get("access_programs").Raw)
 	}
 	if gNonRL.Get("text.format.name").Str != "codex_output_schema" || !gNonRL.Get("text.format.schema.properties").IsObject() {
@@ -1386,8 +1403,8 @@ func TestWire0179Part1AuditFixes(t *testing.T) {
 		t.Fatalf("non-guardian guardian_credits_requested must always be 'true', got %q", gNonRL.Get("client_metadata.guardian_credits_requested").Str)
 	}
 	tmProbe := gjson.Parse(probeUp.GetHeaders()["x-codex-turn-metadata"])
-	if tmProbe.Get("analytics_enabled").Bool() || tmProbe.Get("turn_trigger").Str != "user" {
-		t.Fatalf("system probe analytics_enabled / >128B turn_trigger fallback failed: %s", tmProbe.Raw)
+	if !tmProbe.Get("analytics_enabled").Bool() || tmProbe.Get("turn_trigger").Str != "user" {
+		t.Fatalf("system probe analytics_enabled (follows EffectiveTelemetryEnabled=true) / persona turn_trigger=user failed: %s", tmProbe.Raw)
 	}
 
 	// Invalid prompt_cache_options & access_programs are deleted, and RLite drops standard-only include items.
@@ -1597,8 +1614,10 @@ func TestReasoningReplayIDVerificationRepairAndColdFallback(t *testing.T) {
 	if got := g2.Get("input.5.id").Str; got != trueRsUnanc {
 		t.Fatalf("unanchored id_binding rs_ ID not repaired: got %q, want %q (raw=%s)", got, trueRsUnanc, g2.Get("input.5").Raw)
 	}
-	// [6] Cold/cross-channel unverified ciphertext strips outer "id" while keeping encCold.
-	if g2.Get("input.6.id").Exists() || g2.Get("input.6.encrypted_content").Str != encCold {
-		t.Fatalf("cold unverified reasoning item must strip id and keep encrypted_content: %s", g2.Get("input.6").Raw)
+	// [6] Cold/cross-channel unverified empty-summary reasoning item (wrongRealRs + encCold) is safely filtered out
+	// so orphan foreign ciphertexts never trigger upstream decryption warnings, while same-account thr:rs items stay intact.
+	if strings.Contains(string(up2.GetBody()), encCold) || len(g2.Get("input").Array()) != 7 ||
+		g2.Get("input.6.role").Str != "user" || g2.Get("input.6.content.0.text").Str != "step 2" {
+		t.Fatalf("cold unverified orphan reasoning item must be filtered out while keeping step 2 user message: %s", g2.Get("input").Raw)
 	}
 }

@@ -1,7 +1,6 @@
 package simstate
 
 import (
-	"cmp"
 	"strings"
 )
 
@@ -66,60 +65,4 @@ func (s *AccountPoolState) threadSubagentDepth(threadID string) int {
 		}
 	}
 	return 0
-}
-
-func (s *AccountPoolState) activeCrossThreadBorrowParent(p PoolResolveParams) string {
-	if p.Cfg.TurnPoolSize <= 0 || p.isTurnPoolExempt() {
-		return ""
-	}
-	tk := p.effectiveTurnRouteKey()
-	if tk == "" {
-		return ""
-	}
-	if r, ok := s.TurnRoutes[tk]; ok && p.NowMs < r.ExpiresAtMs && r.ParentThreadID != "" {
-		return r.ParentThreadID
-	}
-	return ""
-}
-
-func (s *AccountPoolState) assignBorrowedOverflowSession(
-	p PoolResolveParams,
-	thrLogical, parentSlotID string,
-	ttlMs int64,
-	decision *PoolDecision,
-	dirty *bool,
-) string {
-	decision.SessionPooled = p.Cfg.SessionPoolSize > 0
-	decision.ParentThreadID = parentSlotID
-	decision.BorrowedSubagent = "collab_spawn"
-	childDepth := s.threadSubagentDepth(parentSlotID) + 1
-	decision.SubagentDepth = childDepth
-	subKey := "sub_thr:" + cmp.Or(thrLogical, p.TurnID, "sub")
-	cID, cNew, cReused, cChanged := s.resolveNonSlotThreadWithDepth(
-		subKey, "", false, parentSlotID, 0, childDepth, ttlMs, p.NowMs,
-	)
-	decision.ThreadID, decision.SessionSlotNew, decision.SessionReused = cID, cNew, cReused
-	decision.SessionID = formatNonSlotSessionID(p.LogicalSessionID, thrLogical, decision.ThreadID)
-	*dirty = *dirty || cChanged
-	return parentSlotID
-}
-
-func (s *AccountPoolState) preferredInFlightOverflowParent(logicalID, avoidID string, nowMs int64) string {
-	if logicalID == "" {
-		return ""
-	}
-	lin, ok := s.RootLineage[strings.ToLower(strings.TrimSpace(logicalID))]
-	if !ok || nowMs >= lin.ExpiresAtMs || lin.SlotIdx < 0 || lin.SlotIdx >= len(s.TurnSlots) {
-		return ""
-	}
-	tsl := s.TurnSlots[lin.SlotIdx]
-	if tsl == nil || nowMs >= tsl.ExpiresAtMs || tsl.OwnerSession == "" || (avoidID != "" && strings.EqualFold(tsl.OwnerSession, avoidID)) {
-		return ""
-	}
-	for _, sl := range s.SessionSlots {
-		if sl != nil && strings.EqualFold(sl.ID, tsl.OwnerSession) && nowMs < sl.IdleDeadlineMs && nowMs < sl.HardDeadlineMs {
-			return sl.ID
-		}
-	}
-	return ""
 }

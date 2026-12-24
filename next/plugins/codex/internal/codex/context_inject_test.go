@@ -113,7 +113,7 @@ func TestInputItemIDSanitizationAndAccountSaltedHashing(t *testing.T) {
 	g1Again := gjson.ParseBytes(b1Again)
 	g2 := gjson.ParseBytes(b2)
 
-	// 1. Client items with non-standard IDs are deterministically hashed into `msg_<uuidv5>` / `msg_input_<uuidv7>` and salted per account.
+	// 1. Client items with non-standard IDs are deterministically hashed into `msg_<uuidv5>` / `msg_<uuidv7>` and salted per account.
 	devID := g1.Get("input.0.id").Str
 	userFakeID := g1.Get("input.1.id").Str
 	userWrongPfxID := g1.Get("input.2.id").Str
@@ -124,10 +124,10 @@ func TestInputItemIDSanitizationAndAccountSaltedHashing(t *testing.T) {
 	}
 	for idx, gotID := range map[int]string{1: userFakeID, 2: userWrongPfxID, 3: userNumID} {
 		pStr := "input." + string(rune('0'+idx)) + ".id"
-		if !strings.HasPrefix(gotID, "msg_input_") || len(gotID) != 46 {
-			t.Fatalf("%s = %q, want msg_input_<uuidv7>", pStr, gotID)
+		if !strings.HasPrefix(gotID, "msg_") || strings.HasPrefix(gotID, "msg_input_") || len(gotID) != 40 {
+			t.Fatalf("%s = %q, want msg_<uuidv7>", pStr, gotID)
 		}
-		if _, ver, ok := parseUUIDBytes(strings.TrimPrefix(gotID, "msg_input_")); !ok || ver != 7 {
+		if _, ver, ok := parseUUIDBytes(strings.TrimPrefix(gotID, "msg_")); !ok || ver != 7 {
 			t.Fatalf("%s = %q is not valid UUIDv7", pStr, gotID)
 		}
 		if gotID != g1Again.Get(pStr).Str || gotID == g2.Get(pStr).Str {

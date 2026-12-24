@@ -1,6 +1,7 @@
 package account
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -217,6 +218,16 @@ func (s *Service) credentialsFromToken(tr TokenResponse, call RouteCall) Credent
 	if instID == "" {
 		instID = codexprim.NewUUIDv4()
 	}
+	ua := strings.TrimSpace(call.FormUserAgent)
+	orig := strings.TrimSpace(call.FormOriginator)
+	if ua == "" {
+		ua = persona.DeterministicLinuxUserAgent(instID)
+		if orig == "" {
+			orig = persona.DefaultOriginator
+		}
+	} else if orig == "" {
+		orig = cmp.Or(persona.FirstPartyOriginatorFromUserAgent(ua), persona.DefaultOriginator)
+	}
 	return Credentials{
 		AccessToken:      strings.TrimSpace(tr.AccessToken),
 		RefreshToken:     strings.TrimSpace(tr.RefreshToken),
@@ -226,8 +237,8 @@ func (s *Service) credentialsFromToken(tr TokenResponse, call RouteCall) Credent
 		PlanType:         id.PlanType,
 		ChatGPTAccountID: id.AccountID,
 		InstallationID:   instID,
-		UserAgent:        call.FormUserAgent,
-		Originator:       call.FormOriginator,
+		UserAgent:        ua,
+		Originator:       orig,
 
 		SubscriptionActiveUntil: id.SubscriptionActiveUntil,
 	}

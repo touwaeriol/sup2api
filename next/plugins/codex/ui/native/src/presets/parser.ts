@@ -57,6 +57,11 @@ export function extractOSFamily(ua: string): PresetOSFamily | '' {
   return ''
 }
 
+/** True when `ua` classifies as a Linux OS or distribution (Go: `codexprim.IsLinuxUserAgent`). */
+export function isLinuxUserAgent(ua: string): boolean {
+  return extractOSFamily(ua) === 'linux'
+}
+
 const OFFICIAL_UA_RE = /^([^/\r\n]+)\/([^\s(/]+) \(([^()]*)\) ([^\s()]+)(?: \(([^()]*)\))?$/
 const EXACT_FIRST_PARTY_ORIGINATORS = new Set([
   'codex-tui',

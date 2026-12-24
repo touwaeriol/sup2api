@@ -425,10 +425,14 @@ func TestWireDisguiseEndToEndAndClaudeSubagentIsolation(t *testing.T) {
 	if g1.Get("tool_choice").Str != "auto" || g1.Get("stream_options.reasoning_summary_delivery").Str != "sequential_cutoff" {
 		t.Fatalf("expected tool_choice=auto and stream_options sequential_cutoff: %s", out1)
 	}
+	if g1.Get("input.1.content.0.text").Str != "You are an interactive CLI coding agent." {
+		t.Fatalf("Claude Code brand sentence not neutralized: %q", g1.Get("input.1.content.0.text").Str)
+	}
 	ptBase := g1.Get("input.1.internal_chat_message_metadata_passthrough")
 	if ptBase.Get("turn_id").Exists() || ptBase.Get("create_time").Exists() ||
-		ptBase.Get("content_item_kinds.0").Str != "model.base_instructions" {
-		t.Fatalf("base instructions passthrough mismatch: %s", ptBase.Raw)
+		ptBase.Get("content_item_kinds.0").Str != "generic.developer_instructions" ||
+		ptBase.Get("content_item_metadata.0.provenance.type").Str != "developer_instructions" {
+		t.Fatalf("non-Codex instructions passthrough mismatch: %s", ptBase.Raw)
 	}
 	if _, ver, ok := codexprim.ParseUUIDBytes(strings.TrimPrefix(g1.Get("input.2.id").Str, "msg_")); !ok || ver != 7 {
 		t.Fatalf("historical developer item id = %q, want msg_<uuidv7>", g1.Get("input.2.id").Str)

@@ -20,9 +20,9 @@ func rewriteInputItemID(
 	ids TurnIdentity,
 	mappableCallIDs map[string]bool,
 	normalizedToolsJSON []byte,
-) string {
+) (string, bool) {
 	if !item.IsObject() {
-		return ""
+		return "", false
 	}
 	if shouldStripNonPairCallID(item) {
 		if item.Get("call_id").Exists() {
@@ -37,14 +37,13 @@ func rewriteInputItemID(
 		}
 	}
 	if !isClientAllocatedInputItem(item) {
-		sanitizeReplayItem(d, item, ids)
-		return ""
+		return "", sanitizeReplayItem(d, item, ids)
 	}
 	if strings.TrimSpace(item.Get("type").Str) == "configuration_update" {
 		if item.Get("id").Exists() {
 			d.Object(item).Delete("id")
 		}
-		return ""
+		return "", false
 	}
 
 	idRes := item.Get("id")
@@ -53,7 +52,7 @@ func rewriteInputItemID(
 		if genID != "" {
 			d.Object(item).Set("id", []byte(strconv.Quote(genID)))
 		}
-		return genID
+		return genID, false
 	}
 	if idRes.Type != gjson.String || strings.TrimSpace(idRes.Str) == "" {
 		genID := defaultClientItemID(src, item, idx, ids, normalizedToolsJSON)
@@ -62,7 +61,7 @@ func rewriteInputItemID(
 		} else {
 			d.Object(item).Delete("id")
 		}
-		return genID
+		return genID, false
 	}
 
 	rawID := strings.TrimSpace(idRes.Str)
@@ -82,15 +81,15 @@ func rewriteInputItemID(
 			if idRes.Str != finalID {
 				d.Replace(idRes, []byte(strconv.Quote(finalID)))
 			}
-			return finalID
+			return finalID, false
 		}
 	}
 
 	if mappedID := saltedNonStandardClientItemID(item, rawID, idx, ids); mappedID != "" {
 		d.Replace(idRes, []byte(strconv.Quote(mappedID)))
-		return mappedID
+		return mappedID, false
 	}
-	return rawID
+	return rawID, false
 }
 
 func clampItemUUIDv7ToThread(uuidStr string, ids TurnIdentity) string {
@@ -158,8 +157,8 @@ func defaultClientItemID(src []byte, item gjson.Result, idx int, ids TurnIdentit
 			seed := "msg_dev:" + strconv.Itoa(idx) + ":" + bodyDigestSeed(sliceOfResult(src, item))
 			return "msg_" + SaltedEntityUUIDv7(ids.Salt, ids.ApiKeyID, seed, threadItemTimestampMs(ids, idx), ids.NowMs)
 		case "user":
-			seed := "msg_input:" + strconv.Itoa(idx) + ":" + bodyDigestSeed(sliceOfResult(src, item))
-			return "msg_input_" + SaltedEntityUUIDv7(ids.Salt, ids.ApiKeyID, seed, threadItemTimestampMs(ids, idx), ids.NowMs)
+			seed := "msg_user:" + strconv.Itoa(idx) + ":" + bodyDigestSeed(sliceOfResult(src, item))
+			return "msg_" + SaltedEntityUUIDv7(ids.Salt, ids.ApiKeyID, seed, threadItemTimestampMs(ids, idx), ids.NowMs)
 		}
 	}
 	return ""
@@ -263,7 +262,7 @@ func saltedNonStandardClientItemID(item gjson.Result, rawID string, idx int, ids
 		case "developer", "system":
 			return "msg_" + SaltedEntityUUIDv7(ids.Salt, ids.ApiKeyID, "msg_dev_id:"+rawID, itemTs, ids.NowMs)
 		case "user":
-			return "msg_input_" + SaltedEntityUUIDv7(ids.Salt, ids.ApiKeyID, "msg_input_id:"+rawID, itemTs, ids.NowMs)
+			return "msg_" + SaltedEntityUUIDv7(ids.Salt, ids.ApiKeyID, "msg_user_id:"+rawID, itemTs, ids.NowMs)
 		}
 	}
 	return ""

@@ -135,13 +135,27 @@ func sanitizeExistingPassthrough(
 		return true
 	})
 
-	if keptCount == 0 {
+	var reclassifyKinds []string
+	var reclassifyMetas []json.RawMessage
+	reclassifyMsg := false
+	if ids.ForceSalted {
+		reclassifyKinds, reclassifyMetas, reclassifyMsg = classifyForceSaltedMessageParts(item, responsesLite)
+	}
+	if keptCount == 0 && !reclassifyMsg {
 		d.Object(item).Delete("internal_chat_message_metadata_passthrough")
 		return
 	}
 	ptObj := d.Object(pt)
 	for _, dk := range dropKeys {
 		ptObj.Delete(dk)
+	}
+	if reclassifyMsg {
+		ptObj.Set("content_item_kinds", marshalJSONNoEscape(reclassifyKinds))
+		if responsesLite && len(reclassifyMetas) > 0 && !emptyMsgContent {
+			ptObj.Set("content_item_metadata", marshalJSONNoEscape(reclassifyMetas))
+		} else {
+			ptObj.Delete("content_item_metadata")
+		}
 	}
 	if fixCreateTime {
 		itemTsMs := itemTimestampMs(finalItemID, ids, idx)
@@ -268,13 +282,18 @@ func buildUserMessagePassthroughJSON(content gjson.Result, effTurnID string, ite
 	return marshalMessagePassthroughJSON(effTurnID, itemTsMs, true, kinds, metas, responsesLite)
 }
 
-func buildBaseInstructionsPassthroughJSON(responsesLite bool) []byte {
-	kinds := []string{"model.base_instructions"}
+func buildPromotedInstructionsPassthroughJSON(text string, responsesLite bool) []byte {
+	kind := "generic.developer_instructions"
+	meta := provenanceDevJSON
+	if isOfficialCodexBaseInstructions(text) {
+		kind = "model.base_instructions"
+		meta = provenanceHarnessJSON
+	}
 	var metas []json.RawMessage
 	if responsesLite {
-		metas = []json.RawMessage{provenanceHarnessJSON}
+		metas = []json.RawMessage{meta}
 	}
-	return marshalMessagePassthroughJSON("", 0, false, kinds, metas, responsesLite)
+	return marshalMessagePassthroughJSON("", 0, false, []string{kind}, metas, responsesLite)
 }
 
 func buildDeveloperMessagePassthroughJSON(content gjson.Result, effTurnID string, itemTsMs int64, responsesLite bool) []byte {

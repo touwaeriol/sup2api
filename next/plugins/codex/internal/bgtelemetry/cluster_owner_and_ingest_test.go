@@ -361,7 +361,22 @@ func TestF02EndToEndAuxHelpersNeverEmitThreadInitTurnEventOrTouchThreadMeta(t *t
 			TurnAuthInput: TurnAuthInput{AccessToken: tok, UserAgent: ua, Originator: "codex-tui"},
 		},
 	}
-	auxThreads := map[string]bool{}
+	countAnalyticsTurnEvents := func() int {
+		cnt := 0
+		for _, r := range ch.snapshotReqs() {
+			if !strings.Contains(r.URL, "/analytics-events/events") {
+				continue
+			}
+			for _, ev := range gjson.GetBytes(r.Body, "events").Array() {
+				if ev.Get("event_type").Str == EventTurn {
+					cnt++
+				}
+			}
+		}
+		return cnt
+	}
+
+	var auxThreadID, preferBorrowTurn string
 	for i, in := range auxInputs {
 		auxOut, err := svc.PrepareRequest(ctx, in)
 		if err != nil {
@@ -374,7 +389,7 @@ func TestF02EndToEndAuxHelpersNeverEmitThreadInitTurnEventOrTouchThreadMeta(t *t
 		if !ok || !obsCtx.AuxHelper {
 			t.Fatalf("aux %d __sub2api_obs_ctx must carry AuxHelper=true: %s", i, auxOut.WSObsMetaValue)
 		}
-		auxThreads[auxOut.Meta.FinalThreadID] = true
+		auxThreadID = auxOut.Meta.FinalThreadID
 		for _, kind := range []string{ObsKindHeaders, ObsKindTurnStarted, ObsKindTurnDone} {
 			line, _ := json.Marshal(BridgeWireObservation{
 				Kind: kind, Status: 200, AccountID: 7,
@@ -385,8 +400,15 @@ func TestF02EndToEndAuxHelpersNeverEmitThreadInitTurnEventOrTouchThreadMeta(t *t
 			})
 			svc.OnStdoutLine(line)
 		}
+		_ = svc.WaitAsync(ctx)
+		if !in.PreferBorrow {
+			if got := countAnalyticsTurnEvents(); got != 0 {
+				t.Fatalf("memory aux %d must NOT emit codex_turn_event, got %d", i, got)
+			}
+		} else {
+			preferBorrowTurn = auxOut.Meta.FinalTurnID
+		}
 	}
-	_ = svc.WaitAsync(ctx)
 
 	step2, err := svc.PrepareRequest(ctx, PrepareInput{
 		PrepareInput: simstate.PrepareInput{
@@ -417,26 +439,38 @@ func TestF02EndToEndAuxHelpersNeverEmitThreadInitTurnEventOrTouchThreadMeta(t *t
 	svc.OnStdoutLine(step2Done)
 	_ = svc.WaitAsync(ctx)
 
-	mainTurns := 0
+	mainTurns, preferBorrowTurns := 0, 0
 	for _, r := range ch.snapshotReqs() {
 		if !strings.Contains(r.URL, "/analytics-events/events") {
 			continue
 		}
 		for _, ev := range gjson.GetBytes(r.Body, "events").Array() {
 			tid := ev.Get("event_params.thread_id").Str
-			if auxThreads[tid] && tid != step1.Meta.FinalThreadID {
-				t.Fatalf("[P0] F-02 VIOLATION: emitted analytics event %s for aux thread %s", ev.Get("event_type").Str, tid)
+			et := ev.Get("event_type").Str
+			if tid == auxThreadID && et == EventThreadInitialized {
+				t.Fatalf("AuxHelper must NEVER emit codex_thread_initialized: %s", ev.Raw)
 			}
-			if ev.Get("event_type").Str == EventTurn {
-				if ev.Get("event_params.turn_id").Str != step1.Meta.FinalTurnID || ev.Get("event_params.sampling_request_count").Int() != 2 {
+			if et == EventTurn {
+				switch ev.Get("event_params.turn_id").Str {
+				case step1.Meta.FinalTurnID:
+					if ev.Get("event_params.sampling_request_count").Int() != 2 {
+						t.Fatalf("unexpected main codex_turn_event: %s", ev.Raw)
+					}
+					mainTurns++
+				case preferBorrowTurn:
+					if ev.Get("event_params.sampling_request_count").Int() != 1 {
+						t.Fatalf("unexpected PreferBorrow codex_turn_event: %s", ev.Raw)
+					}
+					preferBorrowTurns++
+				default:
 					t.Fatalf("unexpected codex_turn_event: %s", ev.Raw)
 				}
-				mainTurns++
 			}
 		}
 	}
-	if mainTurns != 1 {
-		t.Fatalf("expected exactly 1 completed 2-step main codex_turn_event, got %d", mainTurns)
+	if mainTurns != 1 || preferBorrowTurns != 1 {
+		t.Fatalf("expected 1 main 2-step turn event and 1 PreferBorrow 1-step turn event, got main=%d preferBorrow=%d",
+			mainTurns, preferBorrowTurns)
 	}
 }
 

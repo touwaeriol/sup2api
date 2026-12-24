@@ -1,13 +1,135 @@
 package simstate
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"math"
 	"strings"
+	"sync"
 
+	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/codexprim"
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/kvstore"
 )
+
+const maxTrackedProbeAccounts = 4096
+
+type probeTurnClock struct {
+	mu     sync.Mutex
+	lastTs map[int64]int64
+}
+
+func (c *probeTurnClock) nextTs(accountID, minTsMs int64) int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lastTs == nil {
+		c.lastTs = make(map[int64]int64)
+	} else if len(c.lastTs) >= maxTrackedProbeAccounts {
+		if _, ok := c.lastTs[accountID]; !ok {
+			clear(c.lastTs)
+		}
+	}
+	ts := max(minTsMs, c.lastTs[accountID]+1)
+	c.lastTs[accountID] = ts
+	return ts
+}
+
+func (m *Manager) resolveReadOnlyProbeLineage(ctx context.Context, accountID, nowMs int64, pCfg PoolConfig) PoolDecision {
+	effNowMs := nowMs
+	if effNowMs < minPoolUUIDv7Ms {
+		effNowMs = codexprim.FallbackEpoch2026Ms
+	}
+	var ps AccountPoolState
+	if accountID > 0 {
+		kPool := KeyPool(accountID)
+		raw, ok := m.store.PeekL1(kPool)
+		if !ok {
+			raw, _ = m.store.GetFresh(ctx, kPool, TTLPool)
+		}
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &ps)
+		}
+	}
+	borrowedSess, borrowedTurn := pickReadOnlyProbeBorrow(ps, nowMs)
+	if borrowedTurn != nil {
+		rootTurnID := borrowedTurn.ID
+		parentTurnID := cmp.Or(borrowedTurn.LastTurnID, borrowedTurn.ID)
+		minTurnTs := max(effNowMs, UUIDv7TimestampMs(rootTurnID)+1, UUIDv7TimestampMs(parentTurnID)+1, UUIDv7TimestampMs(borrowedSess)+1, minPoolUUIDv7Ms+1)
+		turnTs := m.probeClock.nextTs(accountID, minTurnTs)
+		probeThr := borrowedSess
+		if probeThr == "" {
+			thrTs := max(min(effNowMs, turnTs-1), minPoolUUIDv7Ms)
+			probeThr = MintDistinctUUIDv7(rootTurnID, thrTs)
+		}
+		probeTurn := mintDistinctFromBoth(rootTurnID, parentTurnID, turnTs)
+		for strings.EqualFold(probeTurn, probeThr) {
+			probeTurn = mintDistinctFromBoth(rootTurnID, parentTurnID, turnTs)
+		}
+		return PoolDecision{
+			SessionPooled: pCfg.SessionPoolSize > 0, TurnPooled: pCfg.TurnPoolSize > 0,
+			ThreadID: probeThr, SessionID: probeThr, TurnID: probeTurn,
+			RootTurnID: rootTurnID, ParentTurnID: parentTurnID,
+			SessionReused: borrowedSess != "", TurnBorrowed: true,
+		}
+	}
+	minTurnTs := max(effNowMs, UUIDv7TimestampMs(borrowedSess)+1, minPoolUUIDv7Ms+1)
+	turnTs := m.probeClock.nextTs(accountID, minTurnTs)
+	probeThr := borrowedSess
+	if probeThr == "" {
+		thrTs := max(min(effNowMs, turnTs-1), minPoolUUIDv7Ms)
+		probeThr = MintUUIDv7WithMinTs(thrTs)
+	}
+	probeTurn := MintDistinctUUIDv7(probeThr, turnTs)
+	return PoolDecision{
+		SessionPooled: pCfg.SessionPoolSize > 0, TurnPooled: pCfg.TurnPoolSize > 0,
+		ThreadID: probeThr, SessionID: probeThr, TurnID: probeTurn, RootTurnID: probeTurn,
+		SessionReused: borrowedSess != "",
+	}
+}
+
+func pickReadOnlyProbeBorrow(ps AccountPoolState, nowMs int64) (sessionID string, turnSlot *RootTurnSlot) {
+	liveSessions := make(map[string]string, len(ps.SessionSlots))
+	var bestSessSeq uint64
+	for _, sl := range ps.SessionSlots {
+		if sl == nil || sl.ID == "" || nowMs >= sl.IdleDeadlineMs || nowMs >= sl.HardDeadlineMs {
+			continue
+		}
+		liveSessions[strings.ToLower(sl.ID)] = sl.ID
+		if sessionID == "" || sl.LastUsedSeq >= bestSessSeq {
+			sessionID, bestSessSeq = sl.ID, sl.LastUsedSeq
+		}
+	}
+	var pairedTurn, anyTurn *RootTurnSlot
+	var pairedSess string
+	for _, tsl := range ps.TurnSlots {
+		if tsl == nil || tsl.ID == "" || nowMs >= tsl.ExpiresAtMs {
+			continue
+		}
+		if anyTurn == nil || tsl.LastUsedSeq >= anyTurn.LastUsedSeq {
+			anyTurn = tsl
+		}
+		if ownerID, ok := liveSessions[strings.ToLower(tsl.OwnerSession)]; ok {
+			if pairedTurn == nil || tsl.LastUsedSeq >= pairedTurn.LastUsedSeq {
+				pairedTurn, pairedSess = tsl, ownerID
+			}
+		}
+	}
+	if pairedTurn != nil {
+		return pairedSess, pairedTurn
+	}
+	if ps.HelperTurn != nil && ps.HelperTurn.ID != "" && nowMs < ps.HelperTurn.ExpiresAtMs {
+		if sessionID != "" {
+			return sessionID, ps.HelperTurn
+		}
+		for _, r := range ps.SessionRoutes {
+			if r.SlotIdx == -1 && r.ID != "" && strings.EqualFold(r.ID, ps.HelperTurn.OwnerSession) && nowMs < r.ExpiresAtMs {
+				return r.ID, ps.HelperTurn
+			}
+		}
+		return "", ps.HelperTurn
+	}
+	return sessionID, anyTurn
+}
 
 // ClearSessionSlots clears all pooled SessionSlots and slot-backed SessionRoutes unconditionally.
 func (s *AccountPoolState) ClearSessionSlots() bool {

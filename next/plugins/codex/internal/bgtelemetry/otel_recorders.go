@@ -269,3 +269,11 @@ func (s *OtelMinuteShard) RecordThreadStarted(p persona.Persona, model, sessionS
 	tags["is_git"], tags["is_worktree"] = "false", "unknown"
 	s.AddCounter("codex.thread.started", 1, tags, nowNano)
 }
+
+// RecordTransportFallbackToHTTP records `codex.transport.fallback_to_http`
+// (`codex-rs/core/src/client.rs:798-802` & `otel/src/metrics/names.rs:41`).
+func (s *OtelMinuteShard) RecordTransportFallbackToHTTP(p persona.Persona, model, sessionSource string, nowNano int64) {
+	tags := SessionMetricTagsWithSource(p, model, sessionSource)
+	tags["from_wire_api"] = "responses_websocket"
+	s.AddCounter("codex.transport.fallback_to_http", 1, tags, nowNano)
+}
