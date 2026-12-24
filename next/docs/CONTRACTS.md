@@ -2317,7 +2317,7 @@ Linux 上 `go test -v ./...`（`next/server`）共 **599 个 `=== RUN`，只有 
 
 **已废止（#50）**：2026-10-04 至 2026-12-13 的做法是**预扣**：准入时在 PostgreSQL 事务里锁余额行、按估算写 `precharge:{request_id}` 流水和 `request_precharges`，请求结束后结算实际用量、多扣的退回。它让同一用户的每个请求两次在余额行锁下串行，2026-12-13 线上出现大量 503 "billing is busy"，已删除（§63.7）。旧核心留下的预扣由迁移 0137 退回，`request_precharges` 表随之删除（§170，讨论串 #78）。
 
-实现位置：`gateway/precharge.go`（估算，函数名沿用）、`billing/precharge.go`（检查）、`billing/billing.go` 的 `OutputReserveTokens` 方法。测试覆盖：输出预留生效、预留为 0 时不计输出费用、透支上限的边界（等于、低于、负余额、用户覆盖与全局默认）。
+实现位置：`gateway/precharge.go`（估算，函数名沿用）、`billing/precharge.go`（检查）。`pre_consume_tokens` 与 `output_reserve_tokens` 经正式端口 `core.RequestPrecharger` 的 `PreConsumeTokens`、`OutputReserveTokens` 读取（`core/ports_precharge.go`）；读不到输出预留时按 0 处理并记一条 WARN，请求继续，读不到输入下限则请求失败。测试覆盖：输出预留生效、预留为 0 时不计输出费用、透支上限的边界（等于、低于、负余额、用户覆盖与全局默认）。
 
 #### 插件 EstimateUsage 返回 Unimplemented 的处理（2026-10-04，与 PL-P1-3 协作）
 

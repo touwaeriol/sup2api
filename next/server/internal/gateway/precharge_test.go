@@ -1,7 +1,10 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -95,6 +98,36 @@ func TestEstimateIsJudgedOnTheBalanceRead(t *testing.T) {
 	}
 	if spy.reads != 1 || len(spy.judged) != 1 || !spy.judged[0].Equal(spy.balance) {
 		t.Fatalf("reads %d, judged on %v", spy.reads, spy.judged)
+	}
+	e.record()
+}
+
+// brokenReserve cannot read output_reserve_tokens.
+type brokenReserve struct{ admissionSpy }
+
+func (*brokenReserve) OutputReserveTokens(context.Context) (int64, error) {
+	return 9000, errors.New("settings unavailable")
+}
+
+// An output reserve that cannot be read reserves nothing: the request goes
+// on, and a warning says so.
+func TestUnreadableOutputReserveReservesNone(t *testing.T) {
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	e := newEnv(t)
+	gate := &brokenReserve{admissionSpy{fakeBalance: e.balance}}
+	e.gw.d.Balance = gate
+	if r := e.messages(body(testModel, false)); r.status != http.StatusOK {
+		t.Fatalf("response %d %s", r.status, r.body)
+	}
+	if gate.calls != 1 || gate.record.Tokens.Output >= 9000 {
+		t.Fatalf("calls %d, estimate %+v", gate.calls, gate.record.Tokens)
+	}
+	if !strings.Contains(logs.String(), "read output reserve") || !strings.Contains(logs.String(), "settings unavailable") {
+		t.Fatalf("no warning logged: %s", logs.String())
 	}
 	e.record()
 }
