@@ -500,6 +500,10 @@ func (p *Plugin) verify(ctx context.Context, mt rules.ModelTarget, accountID int
 		return verification{result: r}
 	}
 	defer releaseAcct()
+	if runEnding(ctx) {
+		r.Message = context.DeadlineExceeded.Error()
+		return verification{result: r}
+	}
 	checkedAt := p.now().UTC()
 	r.CheckedAt = &checkedAt
 

@@ -344,10 +344,21 @@ func TestBatchContinuesNearDeadline(t *testing.T) {
 
 // TestCutVerificationContinues: a verification the run's end cuts keeps its
 // probes in the history but stays running, for the next run to verify;
-// nothing is put in the error state.
+// nothing is put in the error state. A pair that acquires accountGate after
+// runEnding is already true exits early without firing a doomed probe and
+// cleanly releases the gate.
 func TestCutVerificationContinues(t *testing.T) {
 	e := newEnv(t)
 	newLoad(e, 1)
+	var probeCalls int
+	var probeMu sync.Mutex
+	origProbe := e.fh.ProbeAccountModelFunc
+	e.fh.ProbeAccountModelFunc = func(ctx context.Context, in *pluginv1.ProbeAccountModelRequest) (*pluginv1.ProbeAccountModelResponse, error) {
+		probeMu.Lock()
+		probeCalls++
+		probeMu.Unlock()
+		return origProbe(ctx, in)
+	}
 	e.putConfig(func(c *rules.Config) {
 		c.Groups = []rules.GroupRule{{GroupID: 9, Scope: rules.ScopeAll, Models: []string{"gpt-5", "o3"}}}
 	})
@@ -363,11 +374,17 @@ func TestCutVerificationContinues(t *testing.T) {
 		t.Fatalf("batch %v %v", b, err)
 	}
 	e.ver.cut = true
-	ending, cancel := context.WithTimeout(ctx, 20*time.Second) // probes are bounded by the deadline by now
+	// Start just outside runEnding (probeStoreMargin + 5s) so keys[0] begins probing,
+	// crosses into runEnding during its 200ms probeDelay, and records its partial run;
+	// keys[1] then acquires accountGate after runEnding is true and skips probing.
+	ending, cancel := context.WithTimeout(ctx, probeStoreMargin+5*time.Second+probeDelay/2)
 	defer cancel()
 	k := b.keys[0]
 	if state, err := e.p.verifyPair(ending, b, k); state != stateCut || err != nil {
 		t.Fatalf("verifyPair = %q %v", state, err)
+	}
+	if state, err := e.p.verifyPair(ending, b, b.keys[1]); state != stateCut || err != nil {
+		t.Fatalf("queued verifyPair after runEnding = %q %v", state, err)
 	}
 	if got := e.running(); got != "101:gpt-5 101:o3" {
 		t.Fatalf("running %q", got)
@@ -375,6 +392,22 @@ func TestCutVerificationContinues(t *testing.T) {
 	runs, err := s.runs(ctx, k.AccountID, k.Model)
 	if err != nil || len(runs) != 1 || runs[0].State != model.StateError {
 		t.Fatalf("history %+v %v", runs, err)
+	}
+	runsSkipped, err := s.runs(ctx, b.keys[1].AccountID, b.keys[1].Model)
+	if err != nil || len(runsSkipped) != 0 {
+		t.Fatalf("queued history after runEnding = %+v %v, want empty", runsSkipped, err)
+	}
+	probeMu.Lock()
+	gotProbes := probeCalls
+	probeMu.Unlock()
+	if gotProbes != 1 {
+		t.Fatalf("probeCalls = %d, want 1 (second pair must exit early without probing)", gotProbes)
+	}
+	e.p.gateMu.Lock()
+	leakedGates := len(e.p.gates)
+	e.p.gateMu.Unlock()
+	if leakedGates != 0 {
+		t.Fatalf("leaked account gates = %d, want 0", leakedGates)
 	}
 }
 

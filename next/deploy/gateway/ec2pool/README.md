@@ -2,7 +2,7 @@
 
 ec2pool（AWS us-west-2，x86_64）上的 sup2api 是一个独立集群，和 ovh/clicodeplus 集群不共用数据库。同一台机器上还有 sakura-2api、cli-proxy-api、antigravity 和 kin 容器，与 sup2api 无关，操作时不要碰。
 
-## 现状（2026-12-24 起）：ec2pool（32.191.20.99）Caddy 反代至内网 `10.60.1.7:18080`，网关托管单节点，网关 0.1.141、核心 0.3.28；codex 0.8.10（`sub2api-codex-cli` 0.179.0）、modelcheck 0.3.7、moderation 0.16.3、openai 0.7.3、anthropic 0.6.4、gemini 0.6.2、grok_build 0.3.3（另预装 dynweight 0.9.3、newapi 0.3.2、sub2api 0.3.2 等 5 个未启用插件）
+## 现状（2026-12-24 起）：ec2pool（32.191.20.99）Caddy 反代至内网 `10.60.1.7:18080`，网关托管单节点，网关 0.1.141、核心 0.3.29；codex 0.8.10（`sub2api-codex-cli` 0.179.0）、modelcheck 0.3.7、moderation 0.16.3、openai 0.7.3、anthropic 0.6.4、gemini 0.6.2、grok_build 0.3.3（另预装 dynweight 0.9.3、newapi 0.3.2、sub2api 0.3.2 等 5 个未启用插件）
 
 > 2026-12-17 起 `32.191.20.99` 本机的 `sup2api-gw-a` / `sup2api-pg-1` 已停止，`/etc/caddy/sup2api-customer.caddy` 将 `https://sup2api.32.191.20.99.sslip.io`、`sub2api-customer.sakura-api.com` 反代到内网机器 `10.60.1.7:18080`（经 `ec2pool` 跳板访问 `10.60.1.7`）；签名私钥 `sup2api-ec2pool-2026` 与构建目录 `/opt/sup2api-gw/stage/` 仍在 `ec2pool` 上，运行栈（`sup2api-gw-a`、`sup2api-gw-releases`、`sup2api-market-1`、`sup2api-pg-1`、`sup2api-redis-1`）在 `10.60.1.7:/opt/sup2api-gw`。
 >
@@ -15,6 +15,13 @@ ec2pool（AWS us-west-2，x86_64）上的 sup2api 是一个独立集群，和 ov
   - `.env`（0600）：同机 `sup2api-pg-1`（PostgreSQL 16）、`sup2api-redis-1`（Valkey 9）、`SUB2API_MASTER_KEY` 与引导管理员。
 - 入口：`ec2pool`（`32.191.20.99`）宿主机 systemd Caddy 的 `/etc/caddy/sup2api-customer.caddy`（`sub2api-customer.sakura-api.com`、`sup2api.32.191.20.99.nip.io`、`https://sup2api.32.191.20.99.sslip.io`）反代到 `10.60.1.7:18080`。主 Caddyfile 是 `admin off`，`systemctl reload caddy` 会失败，改配置要 `restart`（会断开同一个 Caddy 上其他站点的连接）。
 - 内置插件签名密钥：核心自动读 `builtin/trust.pub`（sha256 `2214b9b910e6ff93bc550ea004c9d75c488146f8eef31f739f83ee7113ca03ad`），本机构建的内置包用 `ec2pool:/opt/sup2api-gw/keys/plugin-sign/sup2api-ec2pool-2026.key` 签名。
+
+## 2026-12-24 核心 0.3.29（无迁移，primary-first-v1，本机构建；账号准入通过后才写会话绑定、换号后被限流拒绝不再盖掉前面的错误及统一 HTTP 与原生 WebSocket 收尾）
+
+- 代码：`develop` `23662ca004`（PR #107 合并提交，合入 PR #105 `89a5676c58` 与 PR #106 `288f3fda56`，与 server 集群同一提交），worktree `ec2pool:/opt/sup2api-gw/src0329`、`stage/own-0.3.29/`；`bin/sub2api` `2a074d6768fbce17653f5d8bf27ac62efbe54357adcea1aea0bae72ecec9bb0b`、`bin/sub2api-plugin` `e95f1847b43f39fce885edda1740fbe96ade31757f06809d31548eb0dfbf6373`（均与 server 逐字节一致）；前端 `typecheck` + `build`、真实 PG 16 全量 `./internal/gateway/...`、`./internal/core`、`./internal/store/gormguard` `CGO_ENABLED=1 go test -race`（零 SKIP）、`released-check --strict`（`index-main`、`index-develop`）与 17 个第一方插件 `HOST-VALIDATE-17-OK` 全过。全部 12 个已签名内置 `.s2plugin` 自 `own-0.3.28` 逐字节复用（`COMPARE-REUSED-12-OK`，`sup2api-ec2pool-2026` 签名，`trust.pub` `2214b9b9…03ad`）。清单 **`e0cb4ae95a64ce68f36f544ef0f712487dd4ea8a7281d0627446a876faddea6b`**（release `core-v0.3.29`，bundle `b2eb9d124729b1efb906ff21aac1df6075f02d8cb86359f2ef76647e08048a19`），strategy rolling，schema `f94f2c7216fdfa85ac68fbd509ec39cf632e18d41e2a3f6fbb19d4e567d32c64`（迁移 138 条）不变。
+- 升级前备份（`10.60.1.7:/opt/sup2api-gw/`）：`backups/sup2api-pre-0.3.29-20261224T135749Z.dump`（234,878,499 字节，0600，`pg_restore --list` 819 行 / `TABLE DATA` 117 条，sha256 `0bd28d687fa73cffcc96f8ceef0fcad3453ad9ab11907bd6330d425366fc6c81`）。
+- 切换与核验（北京时间 22:07–22:08）：预检 `primary-first-v1` 零阻断（revision 80 → 82）；计划 `556d40bcea69e5edea8c856d2be48cf7` `22:07:33.9–22:07:49.4`，本机 `18080` 与公网 `https://sup2api.32.191.20.99.sslip.io` `/readyz` 停服窗口约 **7.6 秒**（`22:07:41.7–22:07:49.3` 本机 / `22:07:41.6–22:07:49.2` 公网）。切换后网关 0.1.141、核心 **0.3.29**，7 个启用插件全部 `active`、`restarts: 0`（anthropic 0.6.4、codex 0.8.10、gemini 0.6.2、grok_build 0.3.3、modelcheck 0.3.7、moderation 0.16.3、openai 0.7.3），5 个 install-only 插件保持 `installed`；存量 73 条非空额度窗口、账号状态分布与系统设置前后逐字节一致（`DB-INVARIANTS-IDENTICAL`），`AUTHURL-ORDER-OK`；分组 1 `gpt-6.3-astra` 临时密钥（`#112`，已删 `204`）双入口流式与非流式 `/v1/responses` 4/4 `200`、`billed`（`codex@0.8.10`，账本 `#1932557`–`#1932560` 与余额扣减 `0.00121600` 精确闭合），`5xx = 0`、`429 = 0`、`401 = 0`、`499 = 0`，新增事件死信 0 条、`audit_logs` 后台 `plugin.account_request` 刷屏 0 条，日志 `ERROR 0`、`panic 0`。记录 `10.60.1.7:/opt/sup2api-gw/rel0329/`、`ec2pool:/opt/sup2api-gw/stage/own-0.3.29/`。
+- 回退：无迁移、内置插件版本未变，可直接用 `0.3.28` 清单 `7a241ac9f93cbe045a94626ca5244f379811c4e30140ba82da56913910ef9472` 建 `primary-first-v1` 反向计划。
 
 ## 2026-12-24 核心 0.3.28（自 0.3.26 跨版本升级，无迁移，primary-first-v1，本机构建；粘性命中单账号快路径与 200ms 可用性缓存先复核、解绑前现查、大请求准入字节上界快路径、清单 `protocolSwitches` 计数开关、UI SDK 4.6.0，以及 anthropic 0.6.4、codex 0.8.10、dynweight 0.9.3、newapi 0.3.2、sub2api 0.3.2）
 
