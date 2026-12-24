@@ -57,6 +57,9 @@ type Plugin struct {
 	probeMu sync.Mutex
 	probes  map[int64]context.CancelFunc
 	probeWg sync.WaitGroup
+
+	gateMu sync.Mutex
+	gates  map[int64]*accountGate
 }
 
 // Option tunes New.
@@ -94,6 +97,7 @@ func New(opts ...Option) *Plugin {
 		verifiers:    verifier.NewRegistry(ikale.New()),
 		tasksOf:      func(h pluginsdk.Host) pluginsdk.Tasks { return h.Tasks() },
 		probes:       map[int64]context.CancelFunc{},
+		gates:        map[int64]*accountGate{},
 	}
 	for _, o := range opts {
 		o(p)

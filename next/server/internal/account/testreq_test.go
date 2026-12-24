@@ -83,8 +83,8 @@ func testUpstream(t *testing.T) *httptest.Server {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/long" {
-			// 12 KiB of multi-byte text: more than the host reads.
-			_, _ = w.Write([]byte(strings.Repeat("上游响应片段", 700)))
+			// 72 KiB of multi-byte text: more than the 64 KiB host read cap.
+			_, _ = w.Write([]byte(strings.Repeat("上游响应片段", 4000)))
 			return
 		}
 		_, _ = w.Write([]byte(testResponse))
@@ -171,6 +171,46 @@ func TestAccountTestResultDetails(t *testing.T) {
 	if !utf8.ValidString(body) || !strings.HasSuffix(body, "…") || len(body) > maxTestBodyOut+len("…") ||
 		len(body) < maxTestBodyOut-8 {
 		t.Fatalf("truncation: %d bytes, valid=%v", len(body), utf8.ValidString(body))
+	}
+}
+
+func TestAccountTestDrainsShortSSEStreamBeyond8KiB(t *testing.T) {
+	e := setup(t)
+	doneWritten := make(chan error, 1)
+	sseUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		chunk := "event: response.output_text.delta\ndata: " + strings.Repeat("x", 1024) + "\n\n"
+		for range 20 {
+			if _, err := w.Write([]byte(chunk)); err != nil {
+				doneWritten <- err
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		_, err := w.Write([]byte("data: [DONE]\n\n"))
+		if flusher != nil {
+			flusher.Flush()
+		}
+		doneWritten <- err
+	}))
+	t.Cleanup(sseUp.Close)
+
+	id := e.mkAccount("sk-good-key-123")
+	e.plat.testURL = sseUp.URL + "/v1/responses"
+	code, raw := e.doRaw(e.uid, "POST", fmt.Sprintf("/accounts/%d/test", id), map[string]any{"model": "gpt-6"})
+	if code != 200 || !gjson.GetBytes(raw, "data.ok").Bool() {
+		t.Fatalf("sse test: %d %s", code, raw)
+	}
+	select {
+	case err := <-doneWritten:
+		if err != nil {
+			t.Fatalf("upstream SSE stream cut before data: [DONE]: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream SSE handler did not finish writing data: [DONE]")
 	}
 }
 

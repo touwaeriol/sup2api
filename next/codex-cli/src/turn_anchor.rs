@@ -15,6 +15,7 @@ const INSTRUCTIONS_CLOSE_TAG: &str = "</INSTRUCTIONS>";
 
 const SYNTHETIC_DELIMITED_PAIRS: &[(&str, &str)] = &[
     ("<system-reminder>", "</system-reminder>"),
+    ("<context_note>", "</context_note>"),
     ("<local-command-caveat>", "</local-command-caveat>"),
     ("<environment_context>", "</environment_context>"),
     ("<time_reminder>", "</time_reminder>"),
@@ -264,4 +265,55 @@ pub(crate) fn is_codex_responses_endpoint(url: &Url) -> bool {
     url.path()
         .trim_end_matches('/')
         .ends_with("/backend-api/codex/responses")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_note_user_message_after_function_call_output_preserves_tool_continuation() {
+        assert!(is_synthetic_user_context_text(
+            "<context_note>CLAUDE.md reminders here</context_note>"
+        ));
+        assert!(!is_synthetic_user_context_text(
+            "<context_note>reminder</context_note>\nNow fix the failing test"
+        ));
+
+        let step1 = br#"{
+            "model":"gpt-6.3-astra",
+            "input":[
+                {"id":"msg_u1","type":"message","role":"user","content":[{"type":"input_text","text":"<context_note>workspace rules</context_note>\nInspect main.rs"}]}
+            ]
+        }"#;
+        let scan1 = scan_responses_turn(step1).unwrap();
+        assert_eq!(scan1.user_anchor, "1:0:msg_u1");
+        assert!(!scan1.is_tool_continuation);
+
+        let step2 = br#"{
+            "model":"gpt-6.3-astra",
+            "input":[
+                {"id":"msg_u1","type":"message","role":"user","content":[{"type":"input_text","text":"<context_note>workspace rules</context_note>\nInspect main.rs"}]},
+                {"type":"function_call","call_id":"call_1","name":"Read","arguments":"{}"},
+                {"type":"function_call_output","call_id":"call_1","output":"fn main() {}"},
+                {"id":"msg_note","type":"message","role":"user","content":[{"type":"input_text","text":"<context_note>Plan mode is active</context_note>"}]}
+            ]
+        }"#;
+        let scan2 = scan_responses_turn(step2).unwrap();
+        assert_eq!(scan2.user_anchor, scan1.user_anchor);
+        assert!(scan2.is_tool_continuation);
+
+        let turn2 = br#"{
+            "model":"gpt-6.3-astra",
+            "input":[
+                {"id":"msg_u1","type":"message","role":"user","content":[{"type":"input_text","text":"<context_note>workspace rules</context_note>\nInspect main.rs"}]},
+                {"type":"function_call","call_id":"call_1","name":"Read","arguments":"{}"},
+                {"type":"function_call_output","call_id":"call_1","output":"fn main() {}"},
+                {"id":"msg_u2","type":"message","role":"user","content":[{"type":"input_text","text":"<context_note>note</context_note>\nShip it"}]}
+            ]
+        }"#;
+        let scan3 = scan_responses_turn(turn2).unwrap();
+        assert_eq!(scan3.user_anchor, "2:3:msg_u2");
+        assert!(!scan3.is_tool_continuation);
+    }
 }

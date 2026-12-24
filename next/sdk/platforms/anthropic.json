@@ -242,7 +242,6 @@
       "ttlSeconds": 3600,
       "keyIncludes": [
         "group",
-        "model",
         "rule"
       ],
       "onFailure": "failover",
