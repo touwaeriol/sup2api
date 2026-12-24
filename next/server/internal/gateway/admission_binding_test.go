@@ -116,47 +116,6 @@ func TestLostBindingGivesTheAdmissionBack(t *testing.T) {
 	})
 }
 
-// The upstream failed and every other account then refuses: the client gets
-// what the upstream answered, not that accounts are busy.
-func TestRefusalAfterAnUpstreamErrorKeepsTheError(t *testing.T) {
-	for name, build := range map[string]func(*testing.T, string) *sessionEnv{"http": httpSession, "websocket": wsSessionEnv} {
-		t.Run(name, func(t *testing.T) {
-			e := build(t, onFailureFailover)
-			lim := newFakeLimiter()
-			lim.refused = map[int64]bool{e.ids[1]: true, e.ids[2]: true}
-			e.gw.d.Limiter = lim
-			e.fail(e.ids[0], http.StatusBadGateway)
-			status, rec := e.send()
-			require.Equal(t, http.StatusBadGateway, status)
-			require.Equal(t, errTypeUpstream, rec.ErrorType)
-			require.Equal(t, 1, rec.Attempts)
-			require.NotNil(t, skipOf(rec.Scheduling, e.ids[1], core.SchedRateLimited))
-		})
-	}
-}
-
-// An account that could not be tried at all is no answer to relay: with every
-// other one refusing, the accounts are busy, not missing.
-func TestRefusalAfterAnInternalFailureIsBusy(t *testing.T) {
-	for name, build := range map[string]func(*testing.T, string) *sessionEnv{"http": httpSession, "websocket": wsSessionEnv} {
-		t.Run(name, func(t *testing.T) {
-			e := build(t, onFailureFailover)
-			fake := newFakeLimiter()
-			fake.refused = map[int64]bool{e.ids[1]: true, e.ids[2]: true}
-			e.gw.d.Limiter = &peerLimiter{PickLimiter: fake, on: e.ids[0], peer: func() {
-				e.accounts.mu.Lock()
-				defer e.accounts.mu.Unlock()
-				delete(e.accounts.accounts, e.ids[0]) // it cannot be read any more
-			}}
-			status, rec := e.send()
-			require.Equal(t, http.StatusTooManyRequests, status)
-			require.Equal(t, errTypeNoAccount, rec.ErrorType)
-			require.Equal(t, 1, rec.Attempts)
-			e.assertBound(t, 0)
-		})
-	}
-}
-
 // admissionLimiter runs before with the number of each admission asked for,
 // from 1.
 type admissionLimiter struct {

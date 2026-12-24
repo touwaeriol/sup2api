@@ -21,7 +21,6 @@ import (
 type hookLimiter struct {
 	*fakeLimiter
 	hmu            sync.Mutex
-	onReserve      func()
 	onExhausted    func()
 	reservedFor    []int64
 	exhaustedCalls int
@@ -41,7 +40,6 @@ func (l *hookLimiter) Reserve(ctx context.Context, ref core.AccountRef, model, s
 	l.hmu.Lock()
 	l.reservedFor = append(l.reservedFor, ref.ID)
 	l.hmu.Unlock()
-	l.runOnce(&l.onReserve)
 	return l.fakeLimiter.Reserve(ctx, ref, model, session, tokens)
 }
 

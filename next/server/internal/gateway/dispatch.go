@@ -130,7 +130,7 @@ func (c *call) dispatch(ctx context.Context) {
 		id := lastAccount
 		c.rec.AccountID = &id
 	}
-	c.fail(c.finalError(last))
+	c.fail(finalError(last))
 	c.finishSticky(ctx, 0, false)
 }
 
@@ -141,11 +141,11 @@ func (c *call) endpointUnserved(ctx context.Context) bool {
 	return err == nil && !has
 }
 
-// noAccountErr is the answer when pick found no account and no attempt has
-// failed yet.
+// noAccountErr is the answer when pickAttempt found no account and no attempt
+// has failed yet; busy is what it returned.
 func (c *call) noAccountErr(busy bool) *gwError {
 	switch {
-	case busy || c.admissionRefused:
+	case busy:
 		return fromCore(core.ErrRateLimited.WithMessage("all accounts are busy or rate limited, please retry later"), errTypeNoAccount)
 	case c.pickRefusal != nil && c.poolAvail.unrefused == 0:
 		return c.pickRefusal
@@ -158,26 +158,21 @@ func (c *call) noAccountErr(busy bool) *gwError {
 	}
 }
 
-// finalError is the answer of a request that ran out of accounts or attempts,
-// last being why the last one did not serve it. Only what an upstream answered,
-// a request no upstream protocol can express and one a plugin's converter failed
-// on are worth relaying, and a client that left is recorded as such; plugin or
-// account problems surface as "no available account", or as busy when an account
-// refused to admit the request since. A native WebSocket has no conversion and
-// ends canceled attempts at once, so it never comes here with the converter's
-// error or a client that left.
-func (c *call) finalError(last *gwError) *gwError {
-	if last != nil {
-		switch last.RecordType {
-		case errTypeUpstream, errTypeInvalidRequest, errTypeModelAvailability, errTypeClientCanceled:
-			return last
-		}
-		if last.Status == http.StatusTooManyRequests || last.Code == codeConverterFailed {
-			return last
-		}
+// finalError is the answer of a request that ran out of accounts or attempts:
+// last, why its latest attempt failed (whatever left the accounts after it out,
+// be it their limits) or, with none, why there was no account (noAccountErr).
+// Only what an upstream answered, a request no upstream protocol can express and
+// one a plugin's converter failed on are worth relaying, and a client that left
+// is recorded as such; plugin or account problems surface as "no available
+// account". A native WebSocket has no conversion and ends canceled attempts at
+// once, so it never comes here with the converter's error or a client that left.
+func finalError(last *gwError) *gwError {
+	switch last.RecordType {
+	case errTypeUpstream, errTypeInvalidRequest, errTypeModelAvailability, errTypeClientCanceled:
+		return last
 	}
-	if c.admissionRefused {
-		return c.noAccountErr(true)
+	if last.Status == http.StatusTooManyRequests || last.Code == codeConverterFailed {
+		return last
 	}
 	return fromCore(core.ErrNoAvailableAccount, errTypeNoAccount)
 }
@@ -193,17 +188,15 @@ func (c *call) admissionFailed(err error) *gwError {
 }
 
 // notAdmitted moves the request off ref, picked but then refused by its limits.
-// A retry on ref keeps the answer ref gave before and leaves as its failure
-// policy says (leaveRetry). A refusal by the session's bound account is one
-// more way for it to have no room: under a stick rule the next pick ends the
-// request (stickySession.refused).
+// A retry on ref leaves as its failure policy says (leaveRetry). A refusal by
+// the session's bound account is one more way for it to have no room: under a
+// stick rule the next pick ends the request (stickySession.refused).
 func (c *call) notAdmitted(ref *core.AccountRef, excluded map[int64]bool) {
 	excluded[ref.ID] = true
 	c.skipAccount(ref.ID, core.SchedRateLimited, "")
 	if c.failureState.same != nil {
 		return
 	}
-	c.admissionRefused = true
 	if s := c.sticky; s != nil {
 		s.refused = s.hit == ref.ID && s.rule.OnFailure == onFailureStick
 		s.hit = 0

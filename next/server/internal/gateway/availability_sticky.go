@@ -164,9 +164,11 @@ func (c *call) confirmPick(ctx context.Context, ref *core.AccountRef, release fu
 // pickAttempt chooses the attempt's account and admits the request to it: a
 // slot, a live answer about its availability (confirmPick), its limits, and
 // only then the session's binding, so that one other requests can follow never
-// has to be taken back. An account that refuses is left for the next one. An
-// error concludes the failure-policy and sticky state.
+// has to be taken back. An account that refuses is left for the next one. It
+// returns busy when it found none though some could serve the request but for
+// their slots or limits. An error concludes the failure-policy and sticky state.
 func (c *call) pickAttempt(ctx context.Context, excluded map[int64]bool) (*core.AccountRef, func(), bool, *gwError) {
+	refused := false
 	for {
 		admitted := false
 		ref, release, busy, gwe := c.pick(ctx, excluded)
@@ -179,13 +181,13 @@ func (c *call) pickAttempt(ctx context.Context, excluded map[int64]bool) (*core.
 			c.finishSticky(ctx, 0, false)
 			return nil, nil, false, gwe
 		case ref == nil:
-			return nil, nil, busy, nil
+			return nil, nil, busy || refused, nil
 		case !admitted:
+			refused = true
 			c.notAdmitted(ref, excluded)
 		case c.lostSession(ctx, ref, excluded):
 			release()
 		default:
-			c.admissionRefused = false
 			return ref, release, false, nil
 		}
 	}

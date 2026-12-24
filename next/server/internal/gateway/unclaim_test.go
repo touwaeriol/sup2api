@@ -112,8 +112,10 @@ func httpSession(t *testing.T, rule string) *sessionEnv {
 	return e
 }
 
-func wsSessionEnv(t *testing.T, rule string) *sessionEnv {
-	ws := newWSEnv(t)
+func wsSessionEnv(t *testing.T, rule string) *sessionEnv { return sessionOver(newWSEnv(t), rule) }
+
+func sessionOver(ws *wsEnv, rule string) *sessionEnv {
+	t := ws.t
 	e := &sessionEnv{env: ws.env, rule: rule, ids: [3]int64{11, 12, 13}}
 	e.accounts.addTyped(testGroup, 13, 1, "oa-13", "openai", "apikey")
 	r := builtinPlatform(t, manifest.PlatformOpenAI).StickyRules[0]

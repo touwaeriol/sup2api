@@ -742,7 +742,7 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 		}
 	}
 	cl.finishSticky(ctx, 0, false)
-	return nil, cl.finalError(last)
+	return nil, finalError(last)
 }
 
 // dial asks the account type's plugin for the upstream handshake and opens
