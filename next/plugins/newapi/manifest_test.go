@@ -19,7 +19,7 @@ import (
 
 const (
 	key     = "newapi"
-	version = "0.3.1"
+	version = "0.3.2"
 )
 
 // TestManifest runs manifest.json through the checks the core runs before
@@ -36,7 +36,7 @@ func TestManifest(t *testing.T) {
 	if m.Key != key || m.Version != version || m.Publisher != "sub2api" || m.Runtime != manifest.RuntimeGRPC || m.Icon != "assets/newapi-color.svg" {
 		t.Fatalf("identity = %s %s %s %s %s", m.Key, m.Version, m.Publisher, m.Runtime, m.Icon)
 	}
-	if m.Entry.GRPC == nil || m.Entry.GRPC.Binaries == "" || m.HostCompat != ">=0.3.0 <0.4.0" {
+	if m.Entry.GRPC == nil || m.Entry.GRPC.Binaries == "" || m.HostCompat != ">=0.3.28 <0.4.0" {
 		t.Fatalf("entry/hostCompat = %+v %s", m.Entry, m.HostCompat)
 	}
 	// WebSocket: the openai preset's responses_ws route.
@@ -49,7 +49,7 @@ func TestManifest(t *testing.T) {
 	at := m.AccountTypes[0]
 	want := []manifest.AccountPlatform{
 		{Platform: "openai", Answer: manifest.AnswerPassthrough},
-		{Platform: "anthropic", Answer: manifest.AnswerPassthrough},
+		{Platform: "anthropic", Answer: manifest.AnswerPassthrough, ProtocolSwitches: map[string]string{"anthropic.count_tokens": "count_tokens"}},
 		{Platform: "gemini", Answer: manifest.AnswerPassthrough, Endpoints: []string{"generate_content", "stream_generate_content", "embed_content", "batch_embed_contents",
 			"generate_content_v1", "stream_generate_content_v1", "embed_content_v1", "batch_embed_contents_v1"}},
 		{Platform: "typesafe", Answer: manifest.AnswerPassthrough},
@@ -57,7 +57,7 @@ func TestManifest(t *testing.T) {
 	if at.ID != newapi.TypeAPIKey || !reflect.DeepEqual(at.Platforms, want) {
 		t.Fatalf("account type %s platforms = %+v, want %+v", at.ID, at.Platforms, want)
 	}
-	if !slices.Equal(at.SensitiveFields, []string{"api_key"}) || !slices.Equal(at.SettingsFields, []string{"base_url"}) {
+	if !slices.Equal(at.SensitiveFields, []string{"api_key"}) || !slices.Equal(at.SettingsFields, []string{"base_url", "count_tokens"}) {
 		t.Errorf("sensitive/settings fields = %v %v", at.SensitiveFields, at.SettingsFields)
 	}
 	// The address is the operator's (no guardedSettings): a custom

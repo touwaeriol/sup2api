@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
+import { SECRET_MASK } from '@sub2api/ui'
 import { cleanup, control, fakeHost, fillControls, keyAndUrlCases, messagesT, mountAccountForm } from '@sub2api/ui/testing'
 import { forms } from './forms'
 import messages from './messages'
@@ -24,10 +25,24 @@ describe('NewAPIKeyForm', () => {
   it('labels, help and placeholders', async () => {
     const { w } = mountAccountForm(NewAPIKeyForm, { accountType })
     await flushPromises()
-    expect(w.findAll('label').map((l) => l.text())).toEqual([`${messages.en.baseUrl.label}*`, 'API key*'])
+    expect(w.findAll('label').map((l) => l.text()).filter(Boolean)).toEqual([`${messages.en.baseUrl.label}*`, 'API key*', 'Support count_tokens'])
     expect(control(w, LABELS.api_key).attributes('placeholder')).toBe('sk-...')
     expect(control(w, LABELS.base_url).attributes('placeholder')).toBe('https://your-new-api.example.com')
     for (const help of [messages.en.apiKey.help, messages.en.baseUrl.help]) expect(w.text()).toContain(help)
+  })
+
+  it('count_tokens: on until turned off, for new and saved accounts, and saved only when toggled', async () => {
+    const stored = { api_key: SECRET_MASK, base_url: 'https://site.example.com' }
+    for (const options of [{ accountType }, { accountType, stored }]) {
+      const { w, saved } = mountAccountForm(NewAPIKeyForm, options)
+      await flushPromises()
+      const before = saved()
+      expect(before).not.toHaveProperty('count_tokens')
+      expect(w.get('[role="switch"]').attributes('aria-checked')).toBe('true')
+      await w.get('[role="switch"]').trigger('click')
+      expect(saved()).toEqual({ ...before, count_tokens: false })
+      expect(w.get('[role="switch"]').attributes('aria-checked')).toBe('false')
+    }
   })
 
   it('shows a server error at its field', async () => {

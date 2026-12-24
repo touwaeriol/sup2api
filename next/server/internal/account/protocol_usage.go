@@ -29,25 +29,17 @@ const sourceDeclared = "declared"
 
 // convertingRow is an account as its conversions are judged.
 type convertingRow struct {
-	ID             int64         `gorm:"column:id"`
-	Name           string        `gorm:"column:name"`
-	PluginKey      string        `gorm:"column:plugin_key"`
-	Type           string        `gorm:"column:type"`
-	Models         store.Strings `gorm:"column:models"`
-	Protocols      store.Strings `gorm:"column:protocols"`
-	ExtraProtocols store.Strings `gorm:"column:extra_protocols"`
-	ModelProtocols []byte        `gorm:"column:model_protocols"`
-}
-
-func (r convertingRow) binding() protocolBinding {
-	return protocolBinding{models: r.Models, protocols: r.Protocols, extra: r.ExtraProtocols, rules: parseModelProtocols(r.ModelProtocols)}
+	ID   int64  `gorm:"column:id"`
+	Name string `gorm:"column:name"`
+	BindingColumns
 }
 
 // convertingAccounts selects the accounts (as a) that may open a protocol
 // through a conversion: those with extra protocols or model rules, by id.
-func convertingAccounts(db *gorm.DB) *gorm.DB {
+// g is the generation their bindings are built under.
+func convertingAccounts(db *gorm.DB, g core.Generation) *gorm.DB {
 	return db.Table("accounts a").
-		Select("a.id, a.name, a.plugin_key, a.type, a.models, a.protocols, a.extra_protocols, a.model_protocols").
+		Select("a.id, a.name, a.plugin_key, a.type, a.models, a.protocols, a.extra_protocols, a.model_protocols, "+switchSettings+" AS settings", switchFields(g)).
 		Where("a.deleted_at IS NULL AND (a.extra_protocols <> '{}' OR a.model_protocols <> '[]'::jsonb)").
 		Order("a.id")
 }
@@ -80,19 +72,19 @@ func (c *typeCache) of(pluginKey, typ string) []typeProtocol {
 // converted lists the protocols account r opens through a conversion: the
 // converted protocols it serves, then its stale extra protocols.
 func (c *typeCache) converted(r convertingRow) []ServedProtocol {
-	served, b := c.of(r.PluginKey, r.Type), r.binding()
+	served, b := c.of(r.PluginKey, r.Type), r.binding(c.g)
 	out := slices.DeleteFunc(b.servedProtocols(served), func(sp ServedProtocol) bool { return !sp.cross() })
 	return append(out, b.staleProtocols(served)...)
 }
 
 // ProtocolAccounts implements core.ProtocolUsage.
 func (s *Service) ProtocolAccounts(ctx context.Context) (map[string]core.ProtocolAccounts, error) {
+	types := s.newTypeCache()
 	var rows []convertingRow
-	if err := convertingAccounts(store.G(ctx, s.d.DB.Gorm)).Find(&rows).Error; err != nil {
+	if err := convertingAccounts(store.G(ctx, s.d.DB.Gorm), types.g).Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	out := map[string]core.ProtocolAccounts{}
-	types := s.newTypeCache()
 	for _, r := range rows {
 		for _, sp := range types.converted(r) {
 			n := out[sp.Protocol]
@@ -125,7 +117,7 @@ func (s *Service) ConverterImpact(ctx context.Context, protocol string) (core.Co
 		}
 	}
 	var rows []convertingRow
-	if err := convertingAccounts(store.G(ctx, s.d.DB.Gorm)).Find(&rows).Error; err != nil {
+	if err := convertingAccounts(store.G(ctx, s.d.DB.Gorm), types.g).Find(&rows).Error; err != nil {
 		return out, err
 	}
 	at := map[core.AccountTypeKey]int{}
@@ -194,11 +186,11 @@ func (s *Service) protocolAccounts(c *gin.Context) {
 	types := s.newTypeCache()
 	var rows []convertingRow
 	db := store.G(ctx, s.d.DB.Gorm)
-	list := convertingAccounts
+	list := convertingAccounts(db, types.g)
 	if c.Query("side") == "outbound" {
-		list = func(db *gorm.DB) *gorm.DB { return declaringAccounts(db, types.g, protocol) }
+		list = declaringAccounts(db, types.g, protocol)
 	}
-	if err := list(db).Scopes(core.AccountRows().Scope(scope)).Find(&rows).Error; err != nil {
+	if err := list.Scopes(core.AccountRows().Scope(scope)).Find(&rows).Error; err != nil {
 		httpapi.Fail(c, err)
 		return
 	}

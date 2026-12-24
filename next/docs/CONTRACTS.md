@@ -1411,7 +1411,7 @@ type ProxyResolver interface {
 
 ### 23.1 加载方式与 import map
 
-- 控制台 `GET /ui/plugins` 后（`web/src/stores/plugins.ts`），对 `native_entry` 非空、`trust` 为 `official`/`verified`、且 `host_ui_compat` 匹配 `HOST_UI_VERSION`（当前 `4.4.0`，§90.7、§21；`satisfiesRange` 支持 `^1.0`、`~1.2`、`>=1.0.0 <2.0.0`、`1.x`、`*`、`||`）的插件执行 `import(asset_base + native_entry)`，调用模块导出的 `register(host)`；插件被禁用或 `native_entry` 的 URL 变化（版本升级）时调用 `unregister?()` 并丢弃已注册组件。不满足条件或 `register` 抛错的记在 `errors[key]`，页面显示原因；只是契约不匹配时（`uiMismatch(key)`）不显示技术原因、不给“重试”：插件声明的契约比控制台旧，提示升级插件；比控制台新（`@sub2api/host` 的 `belowRange(HOST_UI_VERSION, hostUICompat)`，例如插件 `^4.1`、控制台 4.0.0：核心安装时只看 `hostCompat`，作者漏抬它时就会装上），提示升级核心。列表一到就置 `listed`（只要列表的地方看 `listed`，不等模块；菜单来自 `GET /me/menus`，不等插件）；各插件模块并行加载，`pending[key]` 标记仍在加载的插件，插件页只等自己插件的模块；`refresh()` 在本次启动的模块都加载或失败后返回，重叠的 `refresh()` 不重复加载仍在 `pending` 的插件。所有原生入口在控制台启动时都会加载，所以插件**页面**组件应在 `register` 里以 `defineAsyncComponent(() => import('./Page.vue'))` 注册（`@sub2api/ui` 导出的 `lazyPage`（UI 3.4，manifest 声明 `hostUICompat: "^3.4"`）封装了这一步，带加载占位和两次重试（间隔 500ms、1000ms；每次挂载重新计数，所以插件页的"重试"按钮和再次进入页面都会重新走完两次重试）），入口只保留 slot 组件、文案和 `register` 需要的代码。核心按 `hostCompat` 安装插件，不看 `hostUICompat`；核心 0.1.228 是最后一个带 UI 3.3 的版本，UI 3.4 从核心 0.1.229 起。（dynweight 0.4.1、growth 0.1.6 因此声明 `hostCompat >=0.1.229`）。
+- 控制台 `GET /ui/plugins` 后（`web/src/stores/plugins.ts`），对 `native_entry` 非空、`trust` 为 `official`/`verified`、且 `host_ui_compat` 匹配 `HOST_UI_VERSION`（当前 `4.6.0`，§90.7、§21；`satisfiesRange` 支持 `^1.0`、`~1.2`、`>=1.0.0 <2.0.0`、`1.x`、`*`、`||`）的插件执行 `import(asset_base + native_entry)`，调用模块导出的 `register(host)`；插件被禁用或 `native_entry` 的 URL 变化（版本升级）时调用 `unregister?()` 并丢弃已注册组件。不满足条件或 `register` 抛错的记在 `errors[key]`，页面显示原因；只是契约不匹配时（`uiMismatch(key)`）不显示技术原因、不给“重试”：插件声明的契约比控制台旧，提示升级插件；比控制台新（`@sub2api/host` 的 `belowRange(HOST_UI_VERSION, hostUICompat)`，例如插件 `^4.1`、控制台 4.0.0：核心安装时只看 `hostCompat`，作者漏抬它时就会装上），提示升级核心。列表一到就置 `listed`（只要列表的地方看 `listed`，不等模块；菜单来自 `GET /me/menus`，不等插件）；各插件模块并行加载，`pending[key]` 标记仍在加载的插件，插件页只等自己插件的模块；`refresh()` 在本次启动的模块都加载或失败后返回，重叠的 `refresh()` 不重复加载仍在 `pending` 的插件。所有原生入口在控制台启动时都会加载，所以插件**页面**组件应在 `register` 里以 `defineAsyncComponent(() => import('./Page.vue'))` 注册（`@sub2api/ui` 导出的 `lazyPage`（UI 3.4，manifest 声明 `hostUICompat: "^3.4"`）封装了这一步，带加载占位和两次重试（间隔 500ms、1000ms；每次挂载重新计数，所以插件页的"重试"按钮和再次进入页面都会重新走完两次重试）），入口只保留 slot 组件、文案和 `register` 需要的代码。核心按 `hostCompat` 安装插件，不看 `hostUICompat`；核心 0.1.228 是最后一个带 UI 3.3 的版本，UI 3.4 从核心 0.1.229 起。（dynweight 0.4.1、growth 0.1.6 因此声明 `hostCompat >=0.1.229`）。
 - `entry.js` 的形状是 `NativePluginModule`：`register(host: PluginHost): void | Promise<void>`、`unregister?(): void | Promise<void>`。`register` 里用 `host.registerComponent(name, comp)` 注册 manifest `ui.pages[].component`、`ui.slots[].component` 引用的组件名，用 `host.addMessages({en, zh})` 注册文案；`unregister` 释放模块级状态（moderation 的 `entry.ts` 是最小样例）。组件和接口助手要读 `host` 时，插件的 `host.ts` 用 `@sub2api/host` 的 `definePluginHost(name)`（UI 4.0）建模块级的 host：`export const { setHost, useHost: useShopHost } = definePluginHost('shop')`，`register` 里 `setHost(host)`，`unregister` 里 `setHost(null)`；`register` 之前或 `unregister` 之后调 `useShopHost()` 抛 `shop UI used before register(host)`。
 - **import map**：控制台 `index.html` 注入 `<script type="importmap">`，把 `vue`、`vue-router`、`pinia`、`vue-i18n`、`@sub2api/ui`、`@sub2api/host` 映射到控制台自己构建出的 chunk（`web/vite.config.ts` 的 `SHARED`，`preserveEntrySignatures: 'strict'`，所有导出都保留；dev 下映射到源码，复用同样的预打包依赖）。插件用 `@sub2api/vite-preset` 构建时这些模块（`SHARED_MODULES`，前缀匹配 `vue/*` 之类的子路径）全部 external，**不得打进插件包**，否则页面里会出现第二份 Vue 运行时和第二套组件/状态：`toast`、`confirm`、i18n、路由、`theme` 都不再与控制台共享，组件的 `provide/inject` 也会失效。
 - 构建：`vite.config.ts` 写 `export default defineConfig(sub2apiPlugin({ entry: 'src/entry.ts' }))`；选项 `entry`（默认 `src/entry.ts`）、`outDir`（默认 `dist`）、`vue`（透传 `@vitejs/plugin-vue`）、`minify`（默认 true）。输出 `dist/entry.js`（ES module，target es2022）、`dist/entry.css`（有样式时；`entry.js` 头部自动按自身 URL 插一条 `<link rel="stylesheet">`，同源，CSP 不用改）、`dist/chunks/*`、`dist/assets/*`。打包成插件时放到 manifest `ui.native.entry` 指向的位置（moderation：`ui/native/entry.js`）。preset 也导出 `HOST_UI_VERSION`，manifest `hostUICompat` 按它声明（`sdk/manifest`：声明了 `ui.native` 时必填）。4.0.0 删掉了 schema 表单的导出（§23.3），所以 0.1.304 起全部带界面的官方插件（16 个，payment 没有界面）都声明 `^4.0`；此前按用到的最高小版本声明（guard 用 3.4 的 `lazyPage` 写 `^3.4`，dynweight 0.5.7、moderation 0.9.1 用 `host.components.EntityPicker` 写 `^3.11`（§96.6），moderation 0.9.2 写 `^3.12`（§96.7），用代理票据的写 `^3.20`（§117））。
@@ -1552,7 +1552,7 @@ type ProxyResolver interface {
 |---|---|
 | `useForm({model, update, rules?, defaults?, serverErrors?})` + `SForm` | 表单状态与即时校验。规则是 async-validator 风格（`required` `whitespace` `type` `min` `max` `len` `pattern` `enum` `validator` `message` `trigger` `when`），键是点分路径、`*` 表示数组每一项；值为 `SECRET_MASK` 时只算 `required` 通过、其余跳过；先惰性（失焦或 `validate()` 后）再积极。返回 `value` `get` `set` `bind` `bindNumber` `validate` `validateField` `clearValidate` `error` `errors` `unclaimed` `required`。`SField` / `SSettingRow` 的 `prop` 显示该路径的错误与必填星号。内置文案 `ui.form.v.*` |
 | `useCredentialForm(props, emit, {rules, defaults?})` + `SCredentialForm`、`nativeAccountFormProps` | 原生账号表单（§23.5）：`props.errors` 作为服务端错误，`defaults` 只在新建时填，顶部列出没有字段认领的错误 |
-| `createApiKeyForm(spec)` | API Key 加基础地址一类账号类型的整个表单组件。`api_key` 默认只要求非空（去掉首尾空白后不为空，与插件后端一致，§127），`spec.apiKey.min`/`max`/`pattern` 写了才检查；`spec.baseUrl`（`false` 为没有）默认规则与插件后端 `apikey.NormalizeBaseURL` 一致（去首尾空白后为空算没填；否则要有主机的 http(s) 地址，scheme 不分大小写，不含 userinfo、空白、`?`、`#`），没有 `account:settings:custom` 时按 `guarded_settings` 只给官方值；`spec.extra` 加其它字段（`text` `secret` `url` `select` `textarea` `date-time` `switch`，可分节） |
+| `createApiKeyForm(spec)` | API Key 加基础地址一类账号类型的整个表单组件。`api_key` 默认只要求非空（去掉首尾空白后不为空，与插件后端一致，§127），`spec.apiKey.min`/`max`/`pattern` 写了才检查；`spec.baseUrl`（`false` 为没有）默认规则与插件后端 `apikey.NormalizeBaseURL` 一致（去首尾空白后为空算没填；否则要有主机的 http(s) 地址，scheme 不分大小写，不含 userinfo、空白、`?`、`#`），没有 `account:settings:custom` 时按 `guarded_settings` 只给官方值；`spec.extra` 加其它字段（`text` `secret` `url` `select` `textarea` `date-time` `switch`，可分节；`switch` 的 `defaultOn`（UI 4.6）让缺省的键显示为开启）；`spec.countTokens: true`（UI 4.6）加上计数开关，文案在本包（§176.3） |
 | `usePluginSettings({pluginKey, api, rules, defaults?})` + `SSettingsPage` | 插件设置（`GET/PUT /plugins/:key/settings`）：读入时填默认值、整份 PUT、保存后重读，字段错误显示在对应行，`reenter` 时提示重新填写密钥；自带保存栏与离开确认（离开路由、同一路由换 `?tab=` 等查询参数、关闭页面时，有未保存的修改先询问） |
 | `SSecretInput`、`SUrlPresetInput`、`SFormSection`、`SDateTimeInput`、`SResourcePage` | 密钥输入（`******` 表示沿用，`clearable` 清除已存值，`plain` 用于敏感地址）、基础地址（预设或受限设置的允许值）、表单分节（可折叠，有值或有错误时展开）、RFC 3339 时间输入、插件列表页（列表、搜索、新建弹窗；UI 4.4 起可选 `url?: boolean \| ListUrlOptions` prop，透传给内部 `useList` 的 `url`，把搜索词、页码与页长同步到 URL，§23.8） |
 | `@sub2api/ui/testing` | 只能在 spec 里引用的测试辅助：`fakeHost`、`mountAccountForm`、`fillControls`、`keyAndUrlCases`、`fakeCore`、`mountSettings`、`checkMessages`、`cleanup` |
@@ -8005,7 +8005,7 @@ ALTER TABLE accounts ADD COLUMN IF NOT EXISTS extra_protocols text[] NOT NULL DE
 
 ### 110.3 判定规则与顺序
 
-三个字段在建分组调度快照和载入单个账号（`AccountDirectory.Load`）时编译成 `core.ProtocolRules`（`core/protocol_rules.go`，`NewProtocolRules(protocols, extra, rules)`），挂在 `core.AccountRef.ProtocolRules` 上；三个字段都是默认值的账号为 nil。判定只有一处定义：
+三个字段在建分组调度快照和载入单个账号（`AccountDirectory.Load`）时编译成 `core.ProtocolRules`（`core/protocol_rules.go`，`NewProtocolRules(protocols, extra, rules)`），挂在 `core.AccountRef.ProtocolRules` 上；账号设置按清单 `protocolSwitches` 关闭的计数协议（§176）经 `ProtocolRules.Close` 一起编译。三个字段都是默认值、又没有关闭计数协议的账号为 nil。判定只有一处定义：
 
 `(*ProtocolRules).Serves(model, protocol string, cross bool) (reason string, ok bool)`
 
@@ -8014,7 +8014,7 @@ ALTER TABLE accounts ADD COLUMN IF NOT EXISTS extra_protocols text[] NOT NULL DE
 `model` 是映射前的客户端模型，`protocol` 是入站协议，`cross` 是路由的 `cross`（110.1：请求要经转换才到这个账号）。按顺序：
 
 1. 没有配置（nil）：`cross` 时不提供（`conversion_not_enabled`），否则提供。
-2. 入站协议是 count_tokens 时，换成同族的生成协议再判断。
+2. 入站协议是账号设置关闭的计数协议（§176）→ `protocol_closed`；否则入站协议是 count_tokens 时，换成同族的生成协议再判断。
 3. 找模型的条目：先按模型名精确找，没有再用 `"*"` 条目。
 4. 模型有条目，而条目不含该协议 → `model_protocol_closed`。
 5. 模型没有条目，`cross`，且 `extra_protocols` 不含该协议 → `conversion_not_enabled`。
@@ -8037,7 +8037,7 @@ ALTER TABLE accounts ADD COLUMN IF NOT EXISTS extra_protocols text[] NOT NULL DE
 
 | `reason` | 常量 | 含义 | `detail` |
 |---|---|---|---|
-| `protocol_closed` | `core.SchedProtocolClosed` | 入站协议是账号类型的声明协议，但账号的 `protocols` 没有开放它 | 入站协议。count_tokens 请求填的是计数协议本身，实际被关的是它跟随的生成协议 |
+| `protocol_closed` | `core.SchedProtocolClosed` | 入站协议是账号类型的声明协议，但账号的 `protocols` 没有开放它 | 入站协议。count_tokens 请求填的是计数协议本身：被关的是它跟随的生成协议，或账号用设置关闭了计数协议（§176） |
 | `conversion_not_enabled` | `core.SchedConversionNotEnabled` | 请求要经转换才能到这个账号（类型没有声明入站协议），而账号的 `extra_protocols` 没有列它，也没有条目为该模型开启 | 模型名（主模型或引用模型） |
 | `model_protocol_closed` | `core.SchedModelProtocolClosed` | 模型在 `model_protocols` 里有条目，条目不含入站协议 | 模型名 |
 
@@ -8122,16 +8122,16 @@ ALTER TABLE accounts ADD COLUMN IF NOT EXISTS extra_protocols text[] NOT NULL DE
 - `grade`、`hops`：类型端点的等级与经过的协议（同 `GET /account-types` 的 `grade`、`via`）。
 - `models`：`null` 表示“没有被 `model_protocols` 的条目点名的所有模型”在该协议下提供（账号有模型白名单时即白名单内没被点名的那些）；被点名的模型里不在该协议下提供的不在其内，这个结构不表达排除。账号有模型白名单、且白名单里的模型全部被条目点了名时，没有“其余模型”，不用 `null`。否则是在该协议下提供的模型，已按账号的 `models` 白名单过滤、排序。一个模型都不提供的协议不列出（`stale` 的除外）。
 - 每个模型的判定都调用编译后的 `ProtocolRules`（被点名的模型用 `Serves`，其余模型用 `ServesOthers`），不另写一遍规则；`account/protocols_test.go` 的 `TestServedProtocolsMatchScheduling` 用随机配置逐模型对拍。
-- count_tokens 协议跟随生成协议列出：本地估算的一项 `via` 为 `converted`、`grade` 为 `local`。
+- count_tokens 协议跟随生成协议列出，账号设置关闭的（§176）不列出：本地估算的一项 `via` 为 `converted`、`grade` 为 `local`。
 - 账号类型未注册（插件未启用）时为 `[]`。
 
 **分组的 `served_protocols`**：`[{protocol, accounts}]`，组内账号开放的协议的并集，`accounts` 是对至少一个模型开放该协议的账号数，按端点声明的顺序。统计组内未删除的账号，不看状态和是否参与调度；类型未注册的账号不计。分组模块经 `core.GroupProtocols`（账号模块实现）取，不跨模块 import；在 `internal/app/phases_core.go` 里账号模块建好后赋给 `group.Service.Protocols`。`GroupServedProtocols(ctx, groupIDs)` 一次查询算出多个分组（返回按分组 id 的 map，每个问到的分组都有、列表不为 nil）：分组详情问一个，`GET /me/groups` 对整页问一次，不按行查询（2026-11-18 起；此前只接受一个分组）。
 
 ### 110.8 性能约束
 
-分组快照缓存在每个节点的内存里（30 秒后在后台刷新，账号变更经 `account:changed` 立即失效：只失效这个账号变更前后所在的分组，§167）；每个请求从快照取候选，对每个候选跑 `ineligibleReason`。本节不给这条路径加任何数据库或 Redis 访问：
+分组快照缓存在每个节点的内存里（30 秒后在后台刷新，账号变更经 `account:changed` 立即失效：只失效这个账号变更前后所在的分组，§167；插件代际切换时全部失效，§176.2）；每个请求从快照取候选，对每个候选跑 `ineligibleReason`。本节不给这条路径加任何数据库或 Redis 访问：
 
-1. **解析只在建快照时做一次**。`readGroupSnap` 多读三列，`extra_protocols` 为空、`model_protocols` 为 `[]` 时在 SQL 里取成 NULL（`NULLIF`），不传输、不解析。
+1. **解析只在建快照时做一次**。`readGroupSnap` 多读三列（另取协议开关的设置字段，没存就是 NULL，§176.2），`extra_protocols` 为空、`model_protocols` 为 `[]` 时在 SQL 里取成 NULL（`NULLIF`），不传输、不解析。
 2. **`AccountRef` 只多一个指针**。没有配置的账号为 nil；`ProtocolRules` 建好后不再改，快照内共享，请求按值拷贝 `AccountRef` 时只多 8 字节。
 3. **`Serves` 不分配内存，开销不随规则数增长**：nil 判断 → 一次 map 查找 → 在个位数的协议切片里比较。`core` 的 `TestProtocolRulesServesDoesNotAllocate` 和网关的 `TestIneligibleReasonBindingDoesNotAllocate` 断言为 0 次分配；后者同时断言有规则与无配置时 `ineligibleReason` 的分配数相等。
 4. **要转换的请求比以前便宜**：没开转换的账号在转换请求体、下载媒体之前就被过滤。
@@ -8873,8 +8873,8 @@ ALTER TABLE usage_logs
 ### 119.7 已知限制
 
 - 都没有对真实站点或真实 TypeSafe 账号验证过；站点接口形状来自官方文档与源码行为。
-- newapi：余额是站点的额度点数，不是钱，不同站点的点数不可比；令牌不限额且站点没开"允许查询用户额度"时显示不限，看不到用户真实余额；Gemini `countTokens` 不转发；Responses WebSocket 与 Anthropic `count_tokens` 以 touwaeriol/new-api 的 `codingplus` 分支为准（两条都有），上游原版 New API 没有（404 `Invalid URL`，不换号；`protocols` 可单独关闭 `openai.responses_ws`，而 `anthropic.count_tokens` 在协议绑定中跟随 `anthropic.messages` 不能单独关闭——单接 Anthropic 兼容中转且无计数接口时可用 `anthropic` 账号并关闭 `count_tokens` 开关，见 §176）；New API 对"分组里没有这个模型"回的状态码未核实，回 403 时会误停用账号（先用协议绑定或故障策略 §58 处理）。
-- sub2api：上游 Key 能用哪些协议取决于它在站点上的分组，插件看不出来，要运营方按分组收窄协议；旧版只配了速率限制、没配总额度的 Key 在 `/v1/usage` 里没有金额字段，余额显示为暂时失败；`rate_limits` 不读。
+- newapi：余额是站点的额度点数，不是钱，不同站点的点数不可比；令牌不限额且站点没开"允许查询用户额度"时显示不限，看不到用户真实余额；Gemini `countTokens` 不转发；Responses WebSocket 与 Anthropic `count_tokens` 以 touwaeriol/new-api 的 `codingplus` 分支为准（两条都有），上游原版 New API 没有（404 `Invalid URL`，不换号；`protocols` 可单独关闭 `openai.responses_ws`，`anthropic.count_tokens` 跟随 `anthropic.messages`，不能用协议绑定单独关闭，在账号上关掉“支持 count_tokens”开关，§176）；New API 对"分组里没有这个模型"回的状态码未核实，回 403 时会误停用账号（先用协议绑定或故障策略 §58 处理）。
+- sub2api：上游 Key 能用哪些协议取决于它在站点上的分组，插件看不出来，要运营方按分组收窄协议；站点没有 Anthropic 计数接口时在账号上关掉“支持 count_tokens”开关（§176，不影响 Gemini `countTokens`）；旧版只配了速率限制、没配总额度的 Key 在 `/v1/usage` 里没有金额字段，余额显示为暂时失败；`rate_limits` 不读。
 - 生图只收 JSON 请求体（§118.1）。typesafe 的转发要本平台启用 typesafe 插件；经 newapi 转发还要上游站点装了 TypeSafe 扩展。
 
 ## 120. 附加用量（2026-11-18 整理；同日加入的“对象形式、模型取自应答”已删除，见 120.2；无迁移；Host API 仍是 10；插件协议仍是 2）
@@ -11886,16 +11886,68 @@ var ErrKVCASUnsupported = errors.New("pluginsdk: KV compare-and-swap is not supp
 - 凭证没变时不写 `credentials_enc`；凭证、设置、代理都没变时不清余额快照（§52.3）。`refreshSaved`（§48.3 第 5 条）照旧：已到期的凭证保存后立即续期。
 - 插件规范化改了已存的凭证（如 codex 给旧账号补 `installation_id`、把字符串 `expires_at` 改成数字）也算变化：写入的明文确实不同。每个账号最多一次，之后已是规范形式。
 
-## 176. Anthropic 账号的 `count_tokens` 转发开关（2026-12-24；无迁移；插件协议 4、Host API 11、界面包 4.3.0 不变；`anthropic` 0.6.3）
+## 176. 账号设置关闭计数协议：清单 `protocolSwitches` 与 `count_tokens` 开关（2026-12-24；无迁移，可滚动；插件协议 4、Host API 11 不变；核心 0.3.28、界面包 4.6.0；`anthropic` 0.6.4、`relay` 0.6.3、`newapi` 0.3.2、`sub2api` 0.3.2）
 
-### 176.1 插件清单、校验与表单（`plugins/anthropic` 0.6.3）
+很多 Anthropic 兼容站点没有实现 `/v1/messages/count_tokens`。计数协议跟随同族生成协议（§110.2），不能用协议绑定单独关掉，所以由账号类型在清单里声明“哪个设置字段关闭哪个计数协议”，核心按声明执行，不认识具体插件和字段名。（核心 0.3.27 与 `anthropic` 0.6.3 是第一版：核心写死了 `anthropic` 插件的 `count_tokens`；0.3.28 改为声明驱动，写死的判断已删除。）
 
-- `accountTypes[0]`（`apikey`）的 `settingsFields` 为 `["base_url", "count_tokens"]`（`hostCompat` 保持 `>=0.3.0 <0.4.0`）。
-- `ValidateCredentials`（`apikey.Spec.Fields`）：`count_tokens` 为可选布尔值（`fieldcheck.Bool()`），非布尔类型报字段错误 `count_tokens`（`type`）；缺省与 `true` 均表示开启，存量账号无需迁移。
-- 原生表单 `AnthropicKeyForm`：在 `base_url` 下方常驻渲染 `SSwitch`（`count_tokens`）。新建账号及未存该键的存量老账号均默认显示为开启（`true`），未触碰开关时不向已保存对象注入多余键；切换为关闭时保存 `count_tokens: false`，再打开时保存 `count_tokens: true`。
+### 176.1 清单声明 `accountTypes[].platforms[].protocolSwitches`
 
-### 176.2 核心调度与协议视图（`core`、`account`、`gateway`）
+```json
+"settingsFields": ["base_url", "count_tokens"],
+"platforms": [
+  { "platform": "anthropic", "answer": "passthrough",
+    "protocolSwitches": { "anthropic.count_tokens": "count_tokens" } }
+]
+```
 
-- **协议规则编译**：`core.ProtocolRules` 增加 `Close(protocols ...string)` 与 `Closed(protocol string) bool`（不传关闭项时原样返回，无绑定且未关闭时仍为 `nil`，`Serves` 保持 0 次内存分配）。账号属于 `anthropic` 插件且 `accounts.settings` 中 `count_tokens` 显式为 JSON 布尔 `false` 时，在单账号加载/`served_protocols`（`row.protocolBinding`）、分组调度快照（`readGroupSnap` 读取 `a.settings->'count_tokens'`）与分组开放协议统计（`GroupServedProtocols`）三处统一编译关闭 `"anthropic.count_tokens"`；修改保存后随 `account:changed` 广播立即失效各节点快照。
-- **网关调度**：`anthropic.count_tokens`（`POST /v1/messages/count_tokens`）不参与粘性会话，按普通请求经 `ineligibleReason` 选号。`count_tokens: false` 的账号在 `ProtocolRules.Serves` 中先于同族跟随规则返回 `SchedProtocolClosed`（`protocol_closed: anthropic.count_tokens`），直接跳过该账号并按正常的 `Priority → Grade → Weight` 调度给同分组其他支持 `count_tokens` 的账号（含更低优先级的账号），不会转发至该账号上游，也不会将 `anthropic.count_tokens` 请求转为该账号的本地估算；分组内所有账号都不服务该端点时按 §110.5 返回 404 `no account in this group serves this model on this endpoint`。若该账号另外开放了 `gemini.generate`，收到 `gemini.count_tokens` 的跨协议转换计数请求时因 `ProtocolRules.Closed("anthropic.count_tokens")` 为真直接走 `countFallback` 本地估算，不向其上游发送 `/v1/messages/count_tokens`。
-- **协议视图**：`count_tokens: false` 的账号在 `GET /accounts/:id`（及创建、更新返回）的 `served_protocols` 中不列出 `anthropic.count_tokens`，`GET /groups/:id` 与 `GET /me/groups` 的 `served_protocols` 中 `anthropic.count_tokens` 的账号计数亦不计入该账号。
+- 键是协议 id，值是本类型 `settingsFields` 里的字段名（`manifest.AccountPlatform.ProtocolSwitches`）。账号设置里这个字段是 JSON 布尔 `false` 时，账号不服务该协议；字段缺省、`true` 或其他值都是开启。多个协议可以共用一个字段。
+- 按协议而不是按端点写（同条目的 `usage`、`streamOnly` 也按协议）：调度判断的单位是协议，一个协议可以有几个端点（`gemini.count_tokens` 有 v1beta、v1 两个），按端点写会出现“只关其中一个”这种执行不了的声明。
+- 校验（`sdk/manifest/check/protocol_switches.go`，宿主与 `sub2api-plugin` 共用）：
+
+| 错误码 | 条件 |
+|---|---|
+| `unknown_protocol` | 协议不是本类型在该平台上声明的端点（`endpoints` 子集之内）所说的协议 |
+| `not_switchable` | 不是计数协议（`<平台>.count_tokens`） |
+| `unknown_field` | 字段不在 `settingsFields` 里 |
+| `unknown_platform` | 安装时平台不存在（离线打包时只查协议的平台前缀） |
+
+- **只允许计数协议**：其他协议已经由账号的 `protocols`、`extra_protocols`、`model_protocols` 开关（§110）。同一个协议有两处开关时，控制台的协议卡会显示“开放”而请求被跳过，`servesNothing` 等校验也要跟着改。计数协议恰好是协议绑定管不到的那一类。
+- 用到它的插件把 `hostCompat` 下限写成 `>=0.3.28`：更早的核心不认识这个字段，装上后开关能保存但不生效。
+
+### 176.2 核心：关闭的协议怎么算、什么时候失效
+
+- **一处计算**：`core.AccountTypeBinding.SwitchedOff(settings)` 按声明列出关闭的协议，`account.BindingColumns.binding(gen)` 是从账号构造协议绑定的唯一入口，分组快照（`readGroupSnap`）、单账号加载（`readAccount`）、`served_protocols`、账号测试的协议集、分组统计（`GroupServedProtocols`）、协议页的账号统计（`protocol_usage.go`）都走它，再由 `ProtocolRules.Close` 编译。`Serves` 仍是 0 次分配。`core/plugin_key_guard_test.go` 检查核心代码不按插件名比较、SQL 不写死设置键名。
+- **只读需要的设置**：批量读取用 `switchSettings` 在 SQL 里只取当前插件代际声明过的字段（`core.ProtocolSwitchFields`），没存这些字段的账号取到 NULL，不传输、不解析。
+- **失效**：账号修改照旧经 `account:changed`。分组快照和账号快照里的规则是按建快照时的插件代际算的，所以插件启用、停用、升级使代际切换时，`pluginsChanged` 立即丢掉本节点全部目录快照，下一次读取按新代际重建；切换前已经开始的读取不会被保留。
+- **网关调度**：计数请求不参与粘性，按普通请求经 `ineligibleReason` 选号。关闭的账号在跟随生成协议的规则之前就返回 `protocol_closed`（`detail` 是计数协议），直接跳过，按正常的优先级、等级、权重选同分组其他账号；不会转发到它的上游，也不由它本地估算。**组内没有别的账号能服务时按 §110.5 返回 404**（用户 2026-12-24 决定保持）。`/v1/messages` 不受影响。
+- **其他计数协议**：只关声明里写的那个。账号收到 `gemini.count_tokens`、而路由要转换到已关闭的 `anthropic.count_tokens` 时，不发上游，由该账号本地估算（newapi；anthropic、relay 在开放 `gemini.generate` 之后）；sub2api 原生转发 Gemini 计数，不受影响。
+- **协议视图**：关闭后 `GET /accounts/:id`（及创建、更新的返回）的 `served_protocols` 不列该协议，分组的 `served_protocols` 不计该账号。控制台账号详情的端点列表只认这个列表（`AccountTypeEndpoints.vue`），不再由生成协议推断计数端点是否开放。
+
+### 176.3 四个插件的 `count_tokens`
+
+| 插件 | 版本 | 账号类型 |
+|---|---|---|
+| `anthropic` | 0.6.4 | `apikey` |
+| `relay` | 0.6.3 | `relay_key` |
+| `newapi` | 0.3.2 | `apikey` |
+| `sub2api` | 0.3.2 | `apikey`（只关 Anthropic 计数，Gemini `countTokens` 照常） |
+
+- 四个清单的声明相同（176.1 的例子），`hostCompat` `>=0.3.28 <0.4.0`、`hostUICompat` `^4.6`。
+- `ValidateCredentials`：可选布尔（`apikey.Spec.Fields` 里的 `fieldcheck.Bool()`），非布尔报字段 `count_tokens`、错误码 `type`。插件运行时不读它。
+- 表单：`createApiKeyForm({ countTokens: true })`（UI 4.6），开关和文案都在 `@sub2api/ui`。新建账号和没存过这个键的账号都显示为开启，没动过开关就不写这个键；关闭写 `false`，再打开写 `true`。已保存的账号不需要迁移。
+
+### 176.4 升级与回退
+
+- **升级**：四个插件都要核心 0.3.28；内置插件在全部节点换成新核心之后才升级（§37），不会被下限挡住。核心换成 0.3.28 而 `anthropic` 还是 0.6.3 的这段时间（通常几十秒，插件升级失败时更长），0.6.3 没有声明，已关闭计数的账号会暂时收到计数请求，上游回 404；`anthropic` 升到 0.6.4 时立即恢复。
+- **核心退回 0.3.27 或更早**：先把四个插件退到旧版本，否则它们的 `hostCompat` 不满足。`anthropic` 退到 0.6.3（保留设置，开关在核心 0.3.27 上照旧生效）。
+- **`anthropic` 退到 0.6.2 及更早、`relay` 退到 0.6.2、`newapi` 或 `sub2api` 退到 0.3.1 及更早**：这些版本不认识 `count_tokens`，存有这个键的账号再保存凭证或设置时会被拒（`count_tokens: unknown`），表单里也没有控件可以去掉它。请求转发不受影响，只是计数不再关闭。**退之前先清掉这个键**：
+  1. 列出账号：`SELECT id, name, plugin_key FROM accounts WHERE deleted_at IS NULL AND plugin_key IN ('anthropic','relay','newapi','sub2api') AND jsonb_exists(settings, 'count_tokens');`
+  2. 逐个 `PATCH /api/v1/accounts/:id`，`credentials` 带全部要保留的字段、不带 `count_tokens`，例如 `{"credentials": {"api_key": "******", "base_url": "https://relay.example.com"}}`（掩码表示沿用已存的 Key；`credentials` 是整体替换，漏写 `base_url` 会清掉它）。在控制台把开关重新打开不行：它存 `true`，键还在。
+  3. 再查一次确认没有剩余，然后降级插件。
+
+### 176.5 测试
+
+- `sdk/manifest/check/protocol_switches_test.go`：校验各分支。`core/protocol_switches_test.go`：取值与共用字段。
+- `account/protocols_test.go`：`TestAccountProtocolSwitch`（两个插件、两个字段名，快照、单账号、视图、统计一致）、`TestProtocolSwitchFollowsGeneration`（插件代际切换后快照立即按新声明判断）。
+- `gateway/protocol_switch_test.go`：读四个插件的真实清单，断言计数跳过、全关时 404、Messages 不变、Gemini 计数的去向。
+- 四个插件的 `credentials_test.go`（`apikeytest.Form.Switches`）、`conformance_test.go`（账号带 `count_tokens: false`）、`forms.spec.ts`。

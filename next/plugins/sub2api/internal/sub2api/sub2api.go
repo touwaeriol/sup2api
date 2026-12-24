@@ -11,6 +11,7 @@ import (
 
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk/apikey"
+	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk/fieldcheck"
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk/providers/anthropic"
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk/providers/gemini"
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk/providers/openai"
@@ -29,10 +30,11 @@ func New() *standard.Platform { return standard.New(APIKey()) }
 // APIKey is the three presets on the site's own address (required, saved
 // as written, a request appending each protocol's whole path to it less
 // the one /v1beta or /v1 it may end in; any non-empty key; no other
-// credentials), with the balance of the key from GET
+// credentials, count_tokens the one other setting), with the balance of the key from GET
 // /v1/usage.
 func APIKey() standard.Type {
 	t := standard.Merge(TypeAPIKey, apikey.SiteSpec(BaseURLRequired), openai.APIKey(""), anthropic.APIKey(""), gemini.APIKey(""))
+	t.Spec.Fields = fieldcheck.Fields{"count_tokens": fieldcheck.Bool()}
 	t.Balance = &standard.Balance{Requests: []standard.BalanceRequest{{Path: "/v1/usage"}}, Read: readBalance}
 	return t
 }

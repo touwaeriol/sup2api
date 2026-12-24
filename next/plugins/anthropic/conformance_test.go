@@ -31,7 +31,7 @@ func conformanceCase(protocol string, stream bool, body string) conformance.Case
 		Account: &pluginv1.Account{
 			Id: 1, Name: "conformance", Platform: "anthropic", Type: "apikey",
 			CredentialsJson: `{"api_key":"sk-ant-conformance-0123456789"}`,
-			SettingsJson:    `{"base_url":"https://anthropic.example.com"}`,
+			SettingsJson:    `{"base_url":"https://anthropic.example.com","count_tokens":false}`,
 		},
 		Meta: &pluginv1.RequestMeta{Protocol: protocol, Model: "claude-sonnet-4-6", Stream: stream},
 		Body: []byte(body),

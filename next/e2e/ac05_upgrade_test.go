@@ -16,7 +16,7 @@ import (
 // testdata/upgrade overlay): anthropic's changes the version only,
 // dynweight's adds a migration.
 const (
-	anthropicUpgradeFixture   = "0.6.4-test"
+	anthropicUpgradeFixture   = "0.6.5-test"
 	dynweightUpgradeFixture   = "0.9.4-test"
 	dynweightFixtureMigration = "0004_config_rule_count.sql"
 )

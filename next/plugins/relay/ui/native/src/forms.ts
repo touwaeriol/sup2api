@@ -11,7 +11,8 @@ export function forms(t: (key: string) => string): Record<string, Component> {
   return {
     RelayKeyForm: createApiKeyForm({
       baseUrl: { required: true, first: true, placeholder: () => 'https://relay.example.com', help: () => t('baseUrl.help') },
-      apiKey: { placeholder: () => 'sk-...', help: () => t('apiKey.help') }
+      apiKey: { placeholder: () => 'sk-...', help: () => t('apiKey.help') },
+      countTokens: true
     })
   }
 }
