@@ -214,9 +214,9 @@ func (s *Service) RegisterRoutes(r *httpapi.Router) {
 // Run subscribes to account:changed, flushes last_used_at every 10 s, writes
 // passive quota samples and keeps the quota mirror loaded until ctx is done.
 func (s *Service) Run(ctx context.Context) {
+	defer s.watchChanges(ctx)()
 	go s.quota.run(ctx)
 	go s.runQuotaMirror(ctx)
-	defer s.watchChanges(ctx)()
 	tk := time.NewTicker(flushInterval)
 	defer tk.Stop()
 	for {
@@ -241,6 +241,9 @@ func (s *Service) Run(ctx context.Context) {
 // lost) and plugin generation switches. The returned func unsubscribes.
 func (s *Service) watchChanges(ctx context.Context) (cancel func()) {
 	var cancels []func()
+	if s.d.Registry != nil {
+		cancels = append(cancels, s.d.Registry.OnChange(func(core.Generation) { s.pluginsChanged(ctx) }))
+	}
 	if s.d.Bus != nil {
 		cancels = append(cancels, s.d.Bus.Subscribe(core.ChannelAccountChanged, s.onAccountChanged))
 		if r, ok := s.d.Bus.(core.BusReconnects); ok {
@@ -249,9 +252,6 @@ func (s *Service) watchChanges(ctx context.Context) (cancel func()) {
 				s.invalidateQuota(0)
 			}))
 		}
-	}
-	if s.d.Registry != nil {
-		cancels = append(cancels, s.d.Registry.OnChange(func(core.Generation) { s.pluginsChanged(ctx) }))
 	}
 	return func() {
 		for _, c := range cancels {

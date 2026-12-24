@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"maps"
 	"slices"
 
 	"github.com/Sub2API-Devs/sup2api/next/sdk/manifest"
@@ -21,8 +22,8 @@ func (b AccountTypeBinding) SwitchedOff(settings []byte) []string {
 	}
 	var off []string
 	for _, ap := range b.Type.Platforms {
-		for protocol, field := range ap.ProtocolSwitches {
-			if string(fields[field]) == "false" {
+		for _, protocol := range slices.Sorted(maps.Keys(ap.ProtocolSwitches)) {
+			if string(fields[ap.ProtocolSwitches[protocol]]) == "false" && !slices.Contains(off, protocol) {
 				off = append(off, protocol)
 			}
 		}
@@ -39,8 +40,8 @@ func ProtocolSwitchFields(g Generation) []string {
 	var out []string
 	for _, b := range g.AccountTypes() {
 		for _, ap := range b.Type.Platforms {
-			for _, field := range ap.ProtocolSwitches {
-				if !slices.Contains(out, field) {
+			for _, protocol := range slices.Sorted(maps.Keys(ap.ProtocolSwitches)) {
+				if field := ap.ProtocolSwitches[protocol]; !slices.Contains(out, field) {
 					out = append(out, field)
 				}
 			}

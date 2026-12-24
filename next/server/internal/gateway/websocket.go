@@ -713,12 +713,7 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 			}
 			cl.endFailurePolicy("no_eligible_account")
 			if last == nil {
-				last = fromCore(core.ErrNoAvailableAccount, errTypeNoAccount)
-				if busy {
-					last = fromCore(core.ErrRateLimited.WithMessage("all accounts are busy or rate limited, please retry later"), errTypeNoAccount)
-				} else if cl.pickRefusal != nil {
-					last = cl.pickRefusal
-				}
+				last = cl.noAccountErr(busy)
 			}
 			break
 		}

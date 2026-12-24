@@ -88,17 +88,7 @@ func (c *call) dispatch(ctx context.Context) {
 				// The client left, say while queueing for an account.
 				last = canceledErr()
 			} else if last == nil {
-				if busy {
-					last = fromCore(core.ErrRateLimited.WithMessage("all accounts are busy or rate limited, please retry later"), errTypeNoAccount)
-				} else if c.pickRefusal != nil {
-					last = c.pickRefusal
-				} else if e := c.unsupportedConversion(); e != nil {
-					// Every candidate was of a type the request does not
-					// convert to, or refused by its loss policy (§88).
-					last = e
-				} else {
-					last = fromCore(core.ErrNoAvailableAccount, errTypeNoAccount)
-				}
+				last = c.noAccountErr(busy)
 			}
 			break
 		}
@@ -188,6 +178,23 @@ func (c *call) dispatch(ctx context.Context) {
 func (c *call) endpointUnserved(ctx context.Context) bool {
 	has, err := c.g.d.Accounts.GroupHasType(ctx, c.principal.Group.ID, c.routeKeys)
 	return err == nil && !has
+}
+
+// noAccountErr is the answer when pick found no account and no attempt has
+// failed yet.
+func (c *call) noAccountErr(busy bool) *gwError {
+	switch {
+	case busy:
+		return fromCore(core.ErrRateLimited.WithMessage("all accounts are busy or rate limited, please retry later"), errTypeNoAccount)
+	case c.pickRefusal != nil && c.sched.eligible == 0:
+		return c.pickRefusal
+	case c.unsupportedConversion() != nil:
+		// Every candidate was of a type the request does not convert to,
+		// or refused by its loss policy (§88).
+		return c.unsupportedConversion()
+	default:
+		return fromCore(core.ErrNoAvailableAccount, errTypeNoAccount)
+	}
 }
 
 // admissionFailed ends a request whose admission to ref could not be decided
@@ -316,7 +323,12 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 		delete(exhausted, boundCleared)
 	}
 	if ref, release := c.preferredAccount(ctx, cands, excluded, exhausted); ref != nil {
-		return c.finishPick(ctx, ref, release, cands, excluded)
+		if c.confirmPick(ctx, ref, release, excluded) {
+			return c.finishPick(ctx, ref, release, cands, excluded)
+		}
+		if ctx.Err() != nil {
+			return nil, nil, false, nil
+		}
 	}
 	// Plugins may rewrite the priority/weight of the candidates for this
 	// request (CONTRACTS §24); everything below still gates them. A plugin's
@@ -354,20 +366,24 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 	}
 	queued := c.queuedAccounts(ctx)
 	pool = c.orderPick(pool, queued)
-	ref, release := c.take(ctx, pool)
-	if ref == nil && len(limited) > 0 {
+	ref, release := c.take(ctx, pool, excluded)
+	if ref == nil && len(limited) > 0 && ctx.Err() == nil {
 		// One of them may be under its limits again: only what is at them now
 		// is busy.
 		again := c.orderPick(c.underLimits(ctx, limited), queued)
-		ref, release = c.take(ctx, again)
+		ref, release = c.take(ctx, again, excluded)
 		pool = append(pool, again...)
 	}
 	if ref != nil {
 		return c.finishPick(ctx, ref, release, cands, excluded)
 	}
+	if ctx.Err() != nil {
+		return nil, nil, false, nil
+	}
 	// Busy only when an account that could serve the request is full, queued
-	// for or rate limited, not when every one was refused for its conversion.
-	usable := func(r core.AccountRef) bool { return c.usable(ctx, &r) }
+	// for or rate limited, not when every one was refused for its conversion
+	// or live availability.
+	usable := func(r core.AccountRef) bool { return !excluded[r.ID] && c.usable(ctx, &r) }
 	pool = slices.DeleteFunc(pool, func(r core.AccountRef) bool { return !usable(r) })
 	if len(pool) == 0 {
 		return nil, nil, slices.ContainsFunc(limited, usable), nil
@@ -401,13 +417,13 @@ func (c *call) orderPick(pool []core.AccountRef, queued map[int64]int) []core.Ac
 	return pool
 }
 
-// take takes the first account of pool, in order, that has room; nil when
-// none has.
-func (c *call) take(ctx context.Context, pool []core.AccountRef) (*core.AccountRef, func()) {
-	ref, release, skipped := c.tryAccounts(ctx, pool, pool, c.g.d.Slots.InUseMany)
-	if ref == nil && len(skipped) > 0 {
+// take takes the first account of pool, in order, that has room and passes any
+// live availability confirmation; nil when none has.
+func (c *call) take(ctx context.Context, pool []core.AccountRef, excluded map[int64]bool) (*core.AccountRef, func()) {
+	ref, release, skipped := c.tryAccounts(ctx, pool, pool, excluded, c.g.d.Slots.InUseMany)
+	if ref == nil && len(skipped) > 0 && ctx.Err() == nil {
 		// One of them may have just got room: only what is full now is busy.
-		ref, release, _ = c.tryAccounts(ctx, skipped, pool, c.g.d.Slots.InUseNow)
+		ref, release, _ = c.tryAccounts(ctx, skipped, pool, excluded, c.g.d.Slots.InUseNow)
 	}
 	return ref, release
 }
@@ -415,12 +431,12 @@ func (c *call) take(ctx context.Context, pool []core.AccountRef) (*core.AccountR
 // slotCounts reads the slots of kind in use of each of ids.
 type slotCounts func(ctx context.Context, kind string, ids []int64) (map[int64]int, error)
 
-// tryAccounts takes the first account of tries, in order, that has room. Once
-// one was refused it passes over those inUse finds full and returns them;
-// when that cannot be read it tries every account. It asks for all of pool,
-// not only what is left to try, so that requests picking from the same
-// accounts ask the same question.
-func (c *call) tryAccounts(ctx context.Context, tries, pool []core.AccountRef, inUse slotCounts) (*core.AccountRef, func(), []core.AccountRef) {
+// tryAccounts takes the first account of tries, in order, that has room and
+// passes confirmPick. Once one was refused for concurrency it passes over those
+// inUse finds full and returns them; when that cannot be read it tries every
+// account. It asks for all of pool, not only what is left to try, so that
+// requests picking from the same accounts ask the same question.
+func (c *call) tryAccounts(ctx context.Context, tries, pool []core.AccountRef, excluded map[int64]bool, inUse slotCounts) (*core.AccountRef, func(), []core.AccountRef) {
 	var skipped []core.AccountRef
 	var full map[int64]bool
 	asked := false
@@ -438,6 +454,12 @@ func (c *call) tryAccounts(ctx context.Context, tries, pool []core.AccountRef, i
 		release, v := c.acquireAccount(ctx, ref)
 		if v == core.AdmissionGranted {
 			picked := *ref // not to keep the pool while the request runs
+			if !c.confirmPick(ctx, &picked, release, excluded) {
+				if ctx.Err() != nil {
+					return nil, nil, nil
+				}
+				continue
+			}
 			return &picked, release, skipped
 		}
 		c.skipAccount(ref.ID, skipReason(v), "")

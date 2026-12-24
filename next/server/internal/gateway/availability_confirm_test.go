@@ -13,16 +13,18 @@ import (
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
 	"github.com/Sub2API-Devs/sup2api/next/sdk/manifest"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
+	"github.com/Sub2API-Devs/sup2api/next/server/internal/gateway/convert"
 )
 
 // hookLimiter runs a function once at a point of a request's scheduling and
 // keeps the accounts asked to admit it.
 type hookLimiter struct {
 	*fakeLimiter
-	hmu         sync.Mutex
-	onReserve   func()
-	onExhausted func()
-	reservedFor []int64
+	hmu            sync.Mutex
+	onReserve      func()
+	onExhausted    func()
+	reservedFor    []int64
+	exhaustedCalls int
 }
 
 func (l *hookLimiter) runOnce(hook *func()) {
@@ -44,6 +46,9 @@ func (l *hookLimiter) Reserve(ctx context.Context, ref core.AccountRef, model, s
 }
 
 func (l *hookLimiter) Exhausted(ctx context.Context, refs []core.AccountRef, model, session string) (map[int64]bool, error) {
+	l.hmu.Lock()
+	l.exhaustedCalls++
+	l.hmu.Unlock()
 	out, err := l.fakeLimiter.Exhausted(ctx, refs, model, session)
 	l.runOnce(&l.onExhausted)
 	return out, err
@@ -95,9 +100,9 @@ type confirmEnv struct {
 	key    string
 }
 
-func newConfirmEnv(t *testing.T, onFailure string) *confirmEnv {
+func newConfirmEnv(t *testing.T, onFailure string, opts ...envOpt) *confirmEnv {
 	t.Helper()
-	e := &confirmEnv{env: newEnv(t)}
+	e := &confirmEnv{env: newEnv(t, opts...)}
 	e.enableSticky(onFailure)
 	e.setSettings(noQueueSettings(), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
 	now := time.Unix(900_000, 0)
@@ -133,6 +138,7 @@ func (e *confirmEnv) fillCache() {
 	e.up.calls = nil
 	e.up.mu.Unlock()
 	e.lim.reservedFor = nil
+	e.lim.exhaustedCalls = 0
 }
 
 // noSlotHeld waits for the request to give back its slots, which it may do
@@ -240,23 +246,119 @@ func TestCachedAdmissionConfirmedBeforeTheAttempt(t *testing.T) {
 }
 
 // Every cached account refused live ends the request as an unavailable pool
-// does, after one question per account.
+// does, after one question per account and one pool pass, with Retry-After
+// when every blocked account reports when it comes back.
 func TestCachedAdmissionsAllRefusedLive(t *testing.T) {
-	e := newConfirmEnv(t, onFailureFailover)
-	e.fillCache()
-	e.p.denyLive(1, 2, 3)
+	t.Run("without retry hint", func(t *testing.T) {
+		e := newConfirmEnv(t, onFailureFailover)
+		e.fillCache()
+		e.p.denyLive(1, 2, 3)
 
-	r := e.messages(e.sessionBody())
-	require.Equal(t, http.StatusTooManyRequests, r.status)
-	require.Contains(t, string(r.body), "the requested model is unavailable")
-	rec := e.record()
-	require.Equal(t, errTypeModelAvailability, rec.ErrorType)
-	require.Zero(t, rec.Attempts)
-	require.Nil(t, rec.AccountID)
-	require.Empty(t, e.up.keys())
-	require.Empty(t, e.binding())
-	require.Equal(t, [][]int64{{1}, {2}, {3}}, e.p.asked())
-	e.noSlotHeld()
+		r := e.messages(e.sessionBody())
+		require.Equal(t, http.StatusTooManyRequests, r.status)
+		require.Empty(t, r.header.Get("Retry-After"))
+		require.Contains(t, string(r.body), "the requested model is unavailable")
+		rec := e.record()
+		require.Equal(t, errTypeModelAvailability, rec.ErrorType)
+		require.Zero(t, rec.Attempts)
+		require.Nil(t, rec.AccountID)
+		require.Empty(t, e.up.keys())
+		require.Empty(t, e.binding())
+		require.Equal(t, [][]int64{{1}, {2}, {3}}, e.p.asked())
+		require.Equal(t, 1, e.lim.exhaustedCalls, "confirmPick walks the ordered pool in one pass without recursing pick")
+		e.noSlotHeld()
+	})
+	t.Run("earliest Retry-After across refused accounts", func(t *testing.T) {
+		e := newConfirmEnv(t, onFailureFailover)
+		e.fillCache()
+		now := e.gw.now().Unix()
+		retries := map[int64]int64{1: now + 90, 2: now + 45, 3: now + 120}
+		e.p.mu.Lock()
+		e.p.fn = func(ctx context.Context, in *pluginv1.CheckModelAvailabilityRequest) (*pluginv1.CheckModelAvailabilityResponse, error) {
+			out, err := (&availabilityPlugin{}).CheckModelAvailability(ctx, in)
+			for _, r := range out.GetResults() {
+				r.State = pluginv1.ModelAvailability_UNAVAILABLE
+				r.RetryAtUnix = retries[r.AccountId]
+			}
+			return out, err
+		}
+		e.p.mu.Unlock()
+
+		r := e.messages(e.sessionBody())
+		require.Equal(t, http.StatusTooManyRequests, r.status)
+		require.Equal(t, "45", r.header.Get("Retry-After"))
+		e.record()
+		e.noSlotHeld()
+	})
+}
+
+// An initially bound account that preparePool just asked live and found
+// unavailable loses the binding and is not asked a second time in pick.
+func TestInitiallyBoundUnavailableAccountCheckedOnce(t *testing.T) {
+	for _, rule := range []string{onFailureFailover, onFailureStick} {
+		t.Run(rule, func(t *testing.T) {
+			e := newConfirmEnv(t, rule)
+			_ = e.mr.Set(e.key, "1")
+			e.source.deny(1)
+
+			r := e.messages(e.sessionBody())
+			require.Equal(t, http.StatusOK, r.status, string(r.body))
+			rec := e.record()
+			require.False(t, rec.StickyHit)
+			require.Equal(t, [][]int64{{1}, {2, 3}}, e.p.asked())
+			require.NotEqual(t, int64(1), *rec.AccountID)
+			require.Equal(t, fmt.Sprint(*rec.AccountID), e.binding())
+			e.noSlotHeld()
+		})
+	}
+}
+
+// A cached account refused live does not mask why the remaining eligible
+// accounts did not serve (a zeroed rank weight, a refused conversion).
+func TestCachedAdmissionRefusedDoesNotMaskRemainingRefusal(t *testing.T) {
+	t.Run("rank excluded answers 529 with scheduling trace", func(t *testing.T) {
+		e := newConfirmEnv(t, onFailureFailover)
+		e.fillCache()
+		e.p.denyLive(1)
+		e.addRanker("dynweight", manifest.SchedulerRank{}, &fakeRanker{
+			fn: func(_ context.Context, _ *pluginv1.RankAccountsRequest) ([]*pluginv1.RankedAccount, error) {
+				return []*pluginv1.RankedAccount{rank(2, 99, 0), rank(3, 98, 0)}, nil
+			},
+		})
+
+		r := e.messages(e.sessionBody())
+		require.Equal(t, 529, r.status, string(r.body))
+		rec := e.record()
+		require.Equal(t, errTypeNoAccount, rec.ErrorType)
+		require.NotNil(t, rec.Scheduling)
+		require.Equal(t, 2, rec.Scheduling.Eligible)
+		require.NotNil(t, skipOf(rec.Scheduling, 1, core.SchedAvailabilityBlocked))
+		require.NotNil(t, skipOf(rec.Scheduling, 2, core.SchedRankExcluded))
+		e.noSlotHeld()
+	})
+	t.Run("conversion loss policy answers 400", func(t *testing.T) {
+		e := newConfirmEnv(t, onFailureFailover, func(e *env) { e.conv = convert.Default() })
+		e.addAccountType("openai", "apikey", apiPlatform(newAPIUpstream(t)), manifest.AccountPlatform{Platform: "openai", Answer: manifest.AnswerPassthrough})
+		e.accounts.addTyped(testGroup, 11, 50, "oa-11", "openai", "apikey")
+		e.accounts.set(11, func(a *core.Account) {
+			a.Models = nil
+			a.ConversionLossPolicy = core.LossPolicyStrict
+			a.ProtocolRules = core.NewProtocolRules(nil, []string{messagesProtocol}, nil)
+		})
+		e.accounts.groups[testGroup] = []int64{1, 2, 11}
+		require.Equal(t, http.StatusOK, e.messages(body(testModel, false)).status)
+		e.record()
+		_ = e.p.asked()
+		e.p.denyLive(1, 2)
+
+		req := body(testModel, false)
+		req["top_k"] = 5
+		r := e.messages(req)
+		require.Equal(t, http.StatusBadRequest, r.status, string(r.body))
+		rec := e.record()
+		require.Equal(t, errTypeInvalidRequest, rec.ErrorType)
+		e.noSlotHeld()
+	})
 }
 
 // A busy account outweighs a refused one, and the record tells both.

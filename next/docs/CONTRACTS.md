@@ -11939,7 +11939,7 @@ var ErrKVCASUnsupported = errors.New("pluginsdk: KV compare-and-swap is not supp
 ### 176.4 升级与回退
 
 - **升级**：四个插件都要核心 0.3.28；内置插件在全部节点换成新核心之后才升级（§37），不会被下限挡住。核心换成 0.3.28 而 `anthropic` 还是 0.6.3 的这段时间（通常几十秒，插件升级失败时更长），0.6.3 没有声明，已关闭计数的账号会暂时收到计数请求，上游回 404；`anthropic` 升到 0.6.4 时立即恢复。
-- **核心退回 0.3.27 或更早**：先把四个插件退到旧版本，否则它们的 `hostCompat` 不满足。`anthropic` 退到 0.6.3（保留设置，开关在核心 0.3.27 上照旧生效）。
+- **核心退回 0.3.27 或更早**：先把四个插件退到旧版本，否则它们的 `hostCompat` 不满足。`anthropic` 退到 0.6.3（保留设置，开关在核心 0.3.27 上照旧生效）。注意：单机模式（`deploy/single/`）下 `0.3.28` 核心每 5 秒会自动把内置插件重升回镜像自带版本，网关托管模式下 `0.3.28` 节点重启时也会执行一次内置插件升级——因此网关托管集群降级插件后应紧接着创建 `rolling-v1` 核心回退计划，期间不要重启 `0.3.28` 节点；单机模式在降级插件后立即切换回 `0.3.27` 镜像重启。
 - **`anthropic` 退到 0.6.2 及更早、`relay` 退到 0.6.2、`newapi` 或 `sub2api` 退到 0.3.1 及更早**：这些版本不认识 `count_tokens`，存有这个键的账号再保存凭证或设置时会被拒（`count_tokens: unknown`），表单里也没有控件可以去掉它。请求转发不受影响，只是计数不再关闭。**退之前先清掉这个键**：
   1. 列出账号：`SELECT id, name, plugin_key FROM accounts WHERE deleted_at IS NULL AND plugin_key IN ('anthropic','relay','newapi','sub2api') AND jsonb_exists(settings, 'count_tokens');`
   2. 逐个 `PATCH /api/v1/accounts/:id`，`credentials` 带全部要保留的字段、不带 `count_tokens`，例如 `{"credentials": {"api_key": "******", "base_url": "https://relay.example.com"}}`（掩码表示沿用已存的 Key；`credentials` 是整体替换，漏写 `base_url` 会清掉它）。在控制台把开关重新打开不行：它存 `true`，键还在。

@@ -39,7 +39,12 @@ func (c *call) preparePool(ctx, stickyCtx context.Context, eligible []core.Accou
 	bound := eligible[i : i+1]
 	verdicts := c.judgeAvailability(ctx, bound)
 	if verdicts[bound[0].ID].blocked {
-		return c.checkPool(ctx, eligible, verdicts)
+		gwe := c.checkPool(ctx, eligible, verdicts)
+		if gwe == nil && ctx.Err() == nil {
+			c.sticky.tried = true
+			c.dropBinding(ctx, c.sticky)
+		}
+		return gwe
 	}
 	cands, gwe := c.admitJudged(ctx, bound, verdicts)
 	if gwe != nil {
@@ -50,8 +55,8 @@ func (c *call) preparePool(ctx, stickyCtx context.Context, eligible []core.Accou
 	return nil
 }
 
-// checkPool runs the availability precheck over eligible, but for the accounts
-// of known, whose verdicts it already has.
+// checkPool runs the availability precheck over eligible, except for the
+// accounts of known, whose verdicts it already has.
 func (c *call) checkPool(ctx context.Context, eligible []core.AccountRef, known map[int64]availabilityVerdict) *gwError {
 	rest := eligible
 	if len(known) > 0 {

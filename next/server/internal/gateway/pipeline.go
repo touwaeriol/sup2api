@@ -80,8 +80,10 @@ type call struct {
 	poolAvail    poolAvailability
 	availability map[int64]availabilityAdmission
 	// pickRefusal is why confirmPick last left a picked account, the answer
-	// when no other account serves the request.
-	pickRefusal *gwError
+	// when every eligible account was refused by model availability.
+	pickRefusal  *gwError
+	retryAt      int64
+	retryUnknown bool
 	// availabilityOpen marks the plugins whose availability check already
 	// failed open in this request: the guard does not ask them again.
 	availabilityOpen map[string]bool

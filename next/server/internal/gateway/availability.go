@@ -309,8 +309,7 @@ func (c *call) admitJudged(ctx context.Context, refs []core.AccountRef, verdicts
 	out := make([]core.AccountRef, 0, len(refs))
 	var entries []availabilityEntry
 	blocked := 0
-	var retryAt int64
-	retryKnown := true
+	c.retryAt, c.retryUnknown = 0, false
 	for _, ref := range refs {
 		v, checked := verdicts[ref.ID]
 		if checked && v.code != "" {
@@ -318,15 +317,13 @@ func (c *call) admitJudged(ctx context.Context, refs []core.AccountRef, verdicts
 		}
 		if v.blocked {
 			blocked++
-			retryKnown = retryKnown && v.retryAt > 0
-			if retryAt == 0 || v.retryAt < retryAt {
-				retryAt = v.retryAt
-			}
+			c.noteBlockedRetry(v.retryAt)
 			continue
 		}
 		out = append(out, ref)
 	}
-	if !retryKnown {
+	retryAt := c.retryAt
+	if c.retryUnknown {
 		retryAt = 0
 	}
 	c.availabilityChecked, c.availabilityAdmitted = len(verdicts), len(verdicts)-blocked
@@ -336,11 +333,25 @@ func (c *call) admitJudged(ctx context.Context, refs []core.AccountRef, verdicts
 	if len(out) > 0 {
 		return out, nil
 	}
-	failure := availabilityFailure(true)
-	if now := c.g.now().Unix(); retryAt > now {
-		failure.Headers = http.Header{"Retry-After": {itoa(min(retryAt-now, 3600))}}
+	return out, c.availabilityExhausted()
+}
+
+func (c *call) noteBlockedRetry(retryAt int64) {
+	if retryAt <= 0 {
+		c.retryUnknown = true
+		return
 	}
-	return out, failure
+	if c.retryAt == 0 || retryAt < c.retryAt {
+		c.retryAt = retryAt
+	}
+}
+
+func (c *call) availabilityExhausted() *gwError {
+	failure := availabilityFailure(true)
+	if now := c.g.now().Unix(); !c.retryUnknown && c.retryAt > now {
+		failure.Headers = http.Header{"Retry-After": {itoa(min(c.retryAt-now, 3600))}}
+	}
+	return failure
 }
 
 // checkAvailability asks the plugin of refs (all of one plugin) about them
@@ -404,6 +415,7 @@ func (c *call) checkAvailability(ctx, pctx context.Context, refs []core.AccountR
 	for _, ref := range refs {
 		v, models := judgeAccountCandidates(candidates[ref.ID], seen, failure, in.NowUnix, read.missing[ref.ID], read.whole, read.err)
 		if v.blocked {
+			delete(c.availability, ref.ID)
 			out[ref.ID] = v
 			continue
 		}
@@ -590,7 +602,8 @@ func (c *call) guardAvailability(ctx context.Context, ref *core.AccountRef) *gwE
 		return nil
 	}
 	if v.blocked {
-		return c.guardBlocked(ctx, ref, availReasonUnavailable, v.detail, v.model, v.retryAt, availabilityFailure(true))
+		c.noteBlockedRetry(v.retryAt)
+		return c.guardBlocked(ctx, ref, availReasonUnavailable, v.detail, v.model, v.retryAt, c.availabilityExhausted())
 	}
 	// A failure the precheck already recorded for this account (or plugin)
 	// is not recorded again.

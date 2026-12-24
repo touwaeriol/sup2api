@@ -204,16 +204,49 @@ func TestOwnerTakeoverRunsOutstandingColdBoot(t *testing.T) {
 		}
 	})
 
-	t.Run("residency expires after the takeover", func(t *testing.T) {
+	t.Run("residency expires on the same node and after a takeover", func(t *testing.T) {
 		ch := newClusterHarness(t)
-		b, _ := startTakeoverNode(t, ch, tok, nil)
-		editClientState(t, b, func(st *ClientState) { st.ProcessResidentUntilMs = ch.clock().UnixMilli() })
-		sendOwnerWakeTurn(t, b, tok)
-		if st := loadClientState(t, b); !st.BootCompleted {
-			t.Error("expired residency was not booted again")
+		ctx := context.Background()
+		a := New(Config{Host: ch.baseHost, Clock: ch.clock, NodeID: "node-a"})
+		t.Cleanup(func() { _ = a.Shutdown(ctx) })
+		sendOwnerWakeTurn(t, a, tok)
+		a.TriggerOwnerTick(ctx)
+		if n := countRequests(ch, "/wham/accounts/check"); n != 1 {
+			t.Fatalf("initial cold boot sent accounts/check %d times, want 1", n)
+		}
+
+		// Expiring residency on the same owner node that already ran cold boot
+		// once must dispatch cold boot again even when a request advances
+		// ProcessResidentUntilMs first.
+		editClientState(t, a, func(st *ClientState) { st.ProcessResidentUntilMs = ch.clock().UnixMilli() })
+		sendOwnerWakeTurn(t, a, tok)
+		if st := loadClientState(t, a); !st.BootCompleted {
+			t.Error("expired residency on the original owner node was not booted again")
 		}
 		if n := countRequests(ch, "/wham/accounts/check"); n != 2 {
-			t.Errorf("accounts/check sent %d times, want 2", n)
+			t.Errorf("accounts/check after same-node residency expiry sent %d times, want 2", n)
+		}
+
+		// AccountsCheckDueMs backoff becoming due on the same owner node must also run.
+		editClientState(t, a, func(st *ClientState) { st.AccountsCheckDueMs = ch.clock().UnixMilli() })
+		sendOwnerWakeTurn(t, a, tok)
+		if n := countRequests(ch, "/wham/accounts/check"); n != 3 {
+			t.Errorf("accounts/check after due timer on same node sent %d times, want 3", n)
+		}
+	})
+
+	t.Run("residency expires twice after the takeover", func(t *testing.T) {
+		ch := newClusterHarness(t)
+		b, _ := startTakeoverNode(t, ch, tok, nil)
+		for want := 2; want <= 3; want++ {
+			editClientState(t, b, func(st *ClientState) { st.ProcessResidentUntilMs = ch.clock().UnixMilli() })
+			sendOwnerWakeTurn(t, b, tok)
+			if st := loadClientState(t, b); !st.BootCompleted {
+				t.Errorf("round %d: expired residency was not booted again", want)
+			}
+			if n := countRequests(ch, "/wham/accounts/check"); n != want {
+				t.Errorf("round %d: accounts/check sent %d times, want %d", want, n, want)
+			}
 		}
 	})
 }

@@ -107,6 +107,14 @@ describe('host UI 4 contract', () => {
     expect(readme).toContain('hostUICompat: "^4.5"')
     expect(readme).toContain('`component`')
   })
+  it('documents the countTokens switch and defaultOn switch fields on account forms (UI 4.6)', () => {
+    expect(readme).toContain('（UI SDK 4.6）')
+    expect(readme).toContain('hostUICompat: "^4.6"')
+    expect(readme).toContain('`ExtraField.defaultOn`')
+    expect(readme).toContain('`createApiKeyForm({ countTokens: true })`')
+    expectTypeOf<ui.ApiKeyFormSpec['countTokens']>().toEqualTypeOf<boolean | undefined>()
+    expectTypeOf<ui.ExtraField['defaultOn']>().toEqualTypeOf<boolean | undefined>()
+  })
   it('exports the horizontal clip probe the permission matrix uses (UI 3.16)', () => {
     expect(ui.useScrollClip).toBeDefined()
   })

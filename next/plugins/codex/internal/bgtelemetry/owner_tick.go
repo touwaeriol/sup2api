@@ -104,8 +104,12 @@ func (o *OwnerSupervisor) maybeDispatchOwnerColdBoot(w *accountWorker, st Client
 		return
 	}
 	stCopy, acctID := st, w.accountID
-	o.sender.EnqueueHTTP(acctID, func() { bootAuth.zero() }, func(sctx context.Context) {
+	o.sender.EnqueueHTTP(acctID, func() {
+		bootAuth.zero()
+		o.resetBootDispatched(acctID)
+	}, func(sctx context.Context) {
 		defer bootAuth.zero()
+		defer o.resetBootDispatched(acctID)
 		o.runColdBootHandshakes(sctx, acctID, bootAuth, stCopy)
 	})
 }
