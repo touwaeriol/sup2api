@@ -93,20 +93,6 @@ func (c *call) dispatch(ctx context.Context) {
 			break
 		}
 		defer release()
-		if c.g.d.Limiter != nil {
-			admitted, err := c.admitRate(ref)
-			if err != nil {
-				release()
-				c.fail(c.admissionFailed(ctx, ref, err))
-				c.finishSticky(ctx, 0, false)
-				return
-			}
-			if !admitted {
-				release()
-				last = c.notAdmitted(ctx, ref, last, excluded)
-				continue
-			}
-		}
 		c.accountPicked(ref.ID)
 		// The account is chosen: plugins that decide per account (e.g. one
 		// exempt from a check another is not) see it before anything is sent
@@ -163,7 +149,7 @@ func (c *call) dispatch(ctx context.Context) {
 		// express, or a plugin's converter failed on) are worth relaying, and
 		// a client that left is recorded as such; plugin or account problems
 		// surface as "no available account".
-		last = fromCore(core.ErrNoAvailableAccount, errTypeNoAccount)
+		last = c.unservedErr()
 	}
 	if lastAccount != 0 && c.rec.AccountID == nil {
 		id := lastAccount
@@ -184,7 +170,7 @@ func (c *call) endpointUnserved(ctx context.Context) bool {
 // failed yet.
 func (c *call) noAccountErr(busy bool) *gwError {
 	switch {
-	case busy:
+	case busy || c.admissionRefused:
 		return fromCore(core.ErrRateLimited.WithMessage("all accounts are busy or rate limited, please retry later"), errTypeNoAccount)
 	case c.pickRefusal != nil && c.sched.eligible == 0:
 		return c.pickRefusal
@@ -197,11 +183,18 @@ func (c *call) noAccountErr(busy bool) *gwError {
 	}
 }
 
-// admissionFailed ends a request whose admission to ref could not be decided
-// (HTTP and a WebSocket handshake alike): that is no refusal, and another
-// account would ask the same store.
-func (c *call) admissionFailed(ctx context.Context, ref *core.AccountRef, err error) *gwError {
-	c.unclaimBinding(ctx, ref.ID)
+// unservedErr is noAccountErr for a request whose attempts failed with nothing
+// worth relaying: busy when an account refused to admit it since the last one.
+func (c *call) unservedErr() *gwError {
+	if c.admissionRefused {
+		return c.noAccountErr(true)
+	}
+	return fromCore(core.ErrNoAvailableAccount, errTypeNoAccount)
+}
+
+// admissionFailed ends a request whose admission to an account could not be
+// decided: that is no refusal, and another account would ask the same store.
+func (c *call) admissionFailed(err error) *gwError {
 	c.endFailurePolicy("no_eligible_account")
 	if c.sticky != nil && c.failureState.same == nil {
 		c.sticky.hit = 0
@@ -209,24 +202,22 @@ func (c *call) admissionFailed(ctx context.Context, ref *core.AccountRef, err er
 	return fromCore(core.ErrUnavailable.WithMessage("account limits unavailable").WithCause(err), errTypeInternal)
 }
 
-// notAdmitted moves the request off ref, picked but then refused by its
-// limits (HTTP and a WebSocket handshake alike), and is what the request
-// answers when no other account serves it. A retry on ref keeps the answer
-// ref gave before, last, and leaves as its failure policy says (leaveRetry). A
-// refusal by the session's bound account is one more way for it to have no
-// room: under a stick rule the next pick ends the request (stickySession.refused).
-func (c *call) notAdmitted(ctx context.Context, ref *core.AccountRef, last *gwError, excluded map[int64]bool) *gwError {
+// notAdmitted moves the request off ref, picked but then refused by its limits.
+// A retry on ref keeps the answer ref gave before and leaves as its failure
+// policy says (leaveRetry). A refusal by the session's bound account is one
+// more way for it to have no room: under a stick rule the next pick ends the
+// request (stickySession.refused).
+func (c *call) notAdmitted(ref *core.AccountRef, excluded map[int64]bool) {
 	excluded[ref.ID] = true
 	c.skipAccount(ref.ID, core.SchedRateLimited, "")
 	if c.failureState.same != nil {
-		return last
+		return
 	}
-	c.unclaimBinding(ctx, ref.ID)
+	c.admissionRefused = true
 	if s := c.sticky; s != nil {
 		s.refused = s.hit == ref.ID && s.rule.OnFailure == onFailureStick
 		s.hit = 0
 	}
-	return fromCore(core.ErrRateLimited.WithMessage("all accounts are busy or rate limited, please retry later"), errTypeNoAccount)
 }
 
 // failOver moves the request off ref after a failed attempt (HTTP and a
@@ -522,19 +513,10 @@ func (c *call) orderPool(pool []core.AccountRef) {
 }
 
 // finishPick settles an account picked outside the binding: one the plugin no
-// longer serves the model on is left for the next one, a session without
-// one is bound to it now, and when a concurrent request of the session got
-// there first this one follows that request instead.
+// longer serves the model on is left for the next one.
 func (c *call) finishPick(ctx context.Context, ref *core.AccountRef, release func(), cands []core.AccountRef, excluded map[int64]bool) (*core.AccountRef, func(), bool, *gwError) {
 	if !c.confirmPick(ctx, ref, release, excluded) {
 		return c.pick(ctx, cands, excluded)
-	}
-	if s := c.sticky; s != nil {
-		if winner := c.claimBinding(ctx, ref.ID); winner != 0 && winner != ref.ID {
-			release()
-			s.bound, s.tried = winner, false
-			return c.pick(ctx, cands, excluded)
-		}
 	}
 	return ref, release, false, nil
 }
@@ -817,7 +799,7 @@ func skipReason(v core.AdmissionVerdict) string {
 // session on ref, reserving its estimated tokens where a TPM cap applies, and
 // keeps the hold its tokens settle against.
 func (c *call) admitRate(ref *core.AccountRef) (bool, error) {
-	if c.tokenCounting() {
+	if c.g.d.Limiter == nil || c.tokenCounting() {
 		return true, nil
 	}
 	c.releaseAccountHold(c.slotCtx)

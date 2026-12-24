@@ -149,20 +149,68 @@ func (c *call) confirmPick(ctx context.Context, ref *core.AccountRef, release fu
 	return false
 }
 
-// pickAttempt resolves the attempt's candidates and chooses the next account,
-// concluding failure-policy and sticky state on any selection/cancellation error.
+// pickAttempt chooses the attempt's account and admits the request to it: a
+// slot, a live answer about its availability (confirmPick), its limits, and
+// only then the session's binding, so that one other requests can follow never
+// has to be taken back. An account that refuses is left for the next one. An
+// error concludes the failure-policy and sticky state.
 func (c *call) pickAttempt(ctx context.Context, excluded map[int64]bool) (*core.AccountRef, func(), bool, *gwError) {
-	available, gwe := c.attemptCandidates(ctx, excluded)
-	if gwe == nil {
+	for {
 		var ref *core.AccountRef
 		var release func()
-		var busy bool
-		ref, release, busy, gwe = c.pick(ctx, available, excluded)
+		var busy, admitted bool
+		available, gwe := c.attemptCandidates(ctx, excluded)
 		if gwe == nil {
-			return ref, release, busy, nil
+			ref, release, busy, gwe = c.pick(ctx, available, excluded)
+		}
+		if ref != nil {
+			admitted, gwe = c.admitPicked(ref, release)
+		}
+		switch {
+		case gwe != nil:
+			c.endFailurePolicy("no_eligible_account")
+			c.finishSticky(ctx, 0, false)
+			return nil, nil, false, gwe
+		case ref == nil:
+			return nil, nil, busy, nil
+		case !admitted:
+			c.notAdmitted(ref, excluded)
+		case c.lostSession(ctx, ref, excluded):
+			release()
+		default:
+			c.admissionRefused = false
+			return ref, release, false, nil
 		}
 	}
-	c.endFailurePolicy("no_eligible_account")
-	c.finishSticky(ctx, 0, false)
-	return nil, nil, false, gwe
+}
+
+// admitPicked is admitRate for an account just picked, whose slots go back
+// unless it admits the request.
+func (c *call) admitPicked(ref *core.AccountRef, release func()) (admitted bool, gwe *gwError) {
+	defer func() {
+		if !admitted {
+			release()
+		}
+	}()
+	admitted, err := c.admitRate(ref)
+	if err != nil {
+		return false, c.admissionFailed(err)
+	}
+	return admitted, nil
+}
+
+// lostSession binds a session without an account to ref, which has admitted the
+// request, and reports whether a concurrent request bound it elsewhere first.
+// This one then follows: ref gets back the tokens and the session it counted
+// (not the RPM), and the next pick goes to the session's account. A request
+// that already left that account stays on ref instead.
+func (c *call) lostSession(ctx context.Context, ref *core.AccountRef, excluded map[int64]bool) bool {
+	winner := c.claimBinding(ctx, ref.ID)
+	if winner == 0 || winner == ref.ID || excluded[winner] {
+		return false
+	}
+	c.releaseAccountHold(ctx)
+	c.releaseSession(ctx, ref)
+	c.sticky.bound, c.sticky.tried = winner, false
+	return true
 }
