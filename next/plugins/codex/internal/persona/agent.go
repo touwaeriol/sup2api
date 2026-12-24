@@ -281,6 +281,9 @@ func ParseAndValidateSettings(rawJSON []byte) (*Settings, json.RawMessage, error
 			return nil, nil, fieldcheck.Check(nil).Add(k, "pattern", msg).Err()
 		}
 	}
+	if ua, ok := m["user_agent"].(string); ok && ua != "" && !codexprim.IsLinuxUserAgent(ua) {
+		return nil, nil, fieldcheck.Check(nil).Add("user_agent", "linux_only", LinuxOnlyUserAgentMessage).Err()
+	}
 	s := DefaultSettings()
 	if err := json.Unmarshal(raw, s); err != nil {
 		var te *json.UnmarshalTypeError

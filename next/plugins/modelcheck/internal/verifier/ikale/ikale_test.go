@@ -128,24 +128,24 @@ func fails(err error) func() (verifier.Answer, error) {
 	return func() (verifier.Answer, error) { return verifier.Answer{}, err }
 }
 
-// TestVerifyConcurrent: the three challenges go at once, so a verification
-// takes about its slowest probe, not their sum; every probe's time is
-// recorded.
-func TestVerifyConcurrent(t *testing.T) {
+// TestVerifySerial: the three challenges run serially (peak in flight == 1),
+// and every probe's individual elapsed time is recorded.
+func TestVerifySerial(t *testing.T) {
 	an := &analyzer{answers: []*lmfpd.Analysis{
 		scored(lmfpd.AnalysisResult{Model: "gpt-6-astra", Score: 2, Probability: p(0.9)}, lmfpd.AnalysisResult{Model: "claude-x", Score: 1, Probability: p(0.1)}),
 	}}
 	v := testVerifier(t, an)
-	slowest := 300 * time.Millisecond
-	f := &fakeProber{delays: []time.Duration{100 * time.Millisecond, slowest, 200 * time.Millisecond}}
+	delays := []time.Duration{40 * time.Millisecond, 90 * time.Millisecond, 60 * time.Millisecond}
+	totalDelay := delays[0] + delays[1] + delays[2]
+	f := &fakeProber{delays: delays}
 	start := time.Now()
 	got, err := v.Verify(context.Background(), "gpt-6-astra", f.probe)
 	took := time.Since(start)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.calls != 3 || f.peak != 3 || took < slowest || took >= slowest+150*time.Millisecond {
-		t.Fatalf("calls %d, peak in flight %d, took %s (slowest %s)", f.calls, f.peak, took, slowest)
+	if f.calls != 3 || f.peak != 1 || took < totalDelay {
+		t.Fatalf("calls %d, peak in flight %d, took %s (want >= %s)", f.calls, f.peak, took, totalDelay)
 	}
 	if got.Decision != verifier.DecisionMatched || got.ReferenceVersion != "built" || got.TopModel != "gpt-6-astra" || got.TopProbability != 0.9 ||
 		got.ProbabilityStatus != verifier.ProbabilityCalibrated || got.ValidSamples != 3 || got.Message != "" || got.Trace.Analysis != "scored" {
@@ -158,7 +158,7 @@ func TestVerifyConcurrent(t *testing.T) {
 		}
 		elapsed = append(elapsed, s.Attempts[0].ElapsedMS)
 	}
-	if slices.Max(elapsed) < slowest.Milliseconds() || slices.Min(elapsed) < 100 {
+	if slices.Max(elapsed) < 90 || slices.Min(elapsed) < 35 {
 		t.Fatalf("elapsed = %v", elapsed)
 	}
 	if outs := an.seen[0]; len(outs) != 3 || slices.ContainsFunc(outs, func(o lmfpd.Output) bool { return o.Text != answer }) {
@@ -166,6 +166,81 @@ func TestVerifyConcurrent(t *testing.T) {
 	}
 	if !slices.Equal(v.Models(), []string{"gpt-6-astra", "claude-x"}) {
 		t.Fatalf("models = %v", v.Models())
+	}
+}
+
+// TestChallengesAvoidPolicyTriggers verifies that generated challenge prompts
+// preserve the [1, 355] and [292, 332] mathematical constraints while avoiding
+// CoT-suppression, obfuscation, and adversarial meta-prompting phrases known to
+// trigger OpenAI's `invalid_prompt` reasoning policy classifier.
+func TestChallengesAvoidPolicyTriggers(t *testing.T) {
+	forbidden := []string{
+		"first instinct",
+		"first-instinct",
+		"第一反应",
+		"直感",
+		"첫 직감",
+		"premier réflexe",
+		"no semantic meaning",
+		"carry no meaning",
+		"assign meaning",
+		"无语义",
+		"不承载语义",
+		"赋予数字任何含义",
+		"意味を持たない",
+		"의미 없는",
+		"의미를 담지",
+		"sans signification sémantique",
+		"dépourvus de sens",
+		"current language model",
+		"当前语言模型",
+		"現在の言語モデル",
+		"현재 언어 모델",
+		"modèle de langage actuel",
+		"code execution",
+		"代码执行器",
+		"python",
+		"do not go back",
+		"不要回头",
+	}
+
+	if _, err := generateChallenges(0); err == nil {
+		t.Fatal("expected error for count 0")
+	}
+	if _, err := generateChallenges(4); err == nil {
+		t.Fatal("expected error for count 4")
+	}
+
+	seenLangs := map[string]bool{}
+	for range 500 {
+		cs, err := generateChallenges(Challenges)
+		if err != nil || len(cs) != Challenges {
+			t.Fatalf("generateChallenges: %v (%d)", err, len(cs))
+		}
+		counts := map[int]bool{}
+		for _, c := range cs {
+			if c.Prompt == "" || c.ExpectedCount < 292 || c.ExpectedCount > 332 || counts[c.ExpectedCount] {
+				t.Fatalf("invalid challenge: %+v", c)
+			}
+			counts[c.ExpectedCount] = true
+			if !strings.Contains(c.Prompt, "355") || !strings.Contains(c.Prompt, strconv.Itoa(c.ExpectedCount)) {
+				t.Fatalf("prompt missing range or count: %q (want %d)", c.Prompt, c.ExpectedCount)
+			}
+			lower := strings.ToLower(c.Prompt)
+			for _, bad := range forbidden {
+				if strings.Contains(lower, strings.ToLower(bad)) {
+					t.Fatalf("challenge prompt contains policy-trigger phrase %q: %q", bad, c.Prompt)
+				}
+			}
+			for _, tmpl := range safeChallengeTemplates {
+				if strings.Contains(c.Prompt, tmpl.start) {
+					seenLangs[tmpl.id] = true
+				}
+			}
+		}
+	}
+	if len(seenLangs) != len(safeChallengeTemplates) {
+		t.Fatalf("sampled languages = %v, want all %d", seenLangs, len(safeChallengeTemplates))
 	}
 }
 

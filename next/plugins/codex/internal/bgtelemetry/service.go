@@ -269,7 +269,7 @@ func (s *Service) PrepareRequest(ctx context.Context, in PrepareInput) (PrepareO
 // RecordDispatchedTurn records per-turn telemetry context and wakes the background owner
 // worker asynchronously with ZERO synchronous lock RPCs ([P1] F-06).
 func (s *Service) RecordDispatchedTurn(ctx context.Context, in PrepareInput, out *PrepareOutput) {
-	if out == nil || in.IsProbe || in.Ephemeral || strings.EqualFold(strings.TrimSpace(in.RequestKind), "probe") || strings.EqualFold(strings.TrimSpace(in.RequestKind), "test") {
+	if out == nil || in.AccountID <= 0 || in.Ephemeral || isTestRequestKind(in.RequestKind) {
 		return
 	}
 	now := s.store.Now()

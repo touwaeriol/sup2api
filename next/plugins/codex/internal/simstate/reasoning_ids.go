@@ -79,18 +79,54 @@ func (c *ThreadReasoningCache) upsertIDBinding(encHash, itemID string) bool {
 	return true
 }
 
-// IDMap returns the verified enc_hash -> genuine OpenAI rs_* item ID table.
+// IDMap returns the verified enc_hash -> genuine OpenAI rs_* item ID table
+// for all reasoning items observed on this account's thread (value is "" when
+// the item was cached in Entries without an outer 50-hex Flake rs_* ID).
 func (c ThreadReasoningCache) IDMap() map[string]string {
-	if len(c.IDBindings) == 0 {
+	if len(c.Entries) == 0 && len(c.IDBindings) == 0 {
 		return nil
 	}
-	out := make(map[string]string, len(c.IDBindings))
+	out := make(map[string]string, len(c.IDBindings)+len(c.Entries))
+	for _, e := range c.Entries {
+		for _, it := range e.PreMsg {
+			if it.EncHash != "" {
+				out[it.EncHash] = ""
+			}
+		}
+		for _, batch := range e.Occurrences {
+			for _, it := range batch {
+				if it.EncHash != "" {
+					out[it.EncHash] = ""
+				}
+			}
+		}
+	}
 	for _, b := range c.IDBindings {
 		if b.EncHash != "" && codexprim.IsValidOpenAIReasoningID(b.ItemID) {
 			out[b.EncHash] = b.ItemID
 		}
 	}
+	if len(out) == 0 {
+		return nil
+	}
 	return out
+}
+
+// ReasoningIDMapL1 returns the current L1 verified enc_hash -> rs_* ID map for (accountID, logicalThreadID).
+func (m *Manager) ReasoningIDMapL1(accountID int64, logicalThreadID string) map[string]string {
+	thr := strings.TrimSpace(logicalThreadID)
+	if accountID <= 0 || thr == "" {
+		return nil
+	}
+	raw, ok := m.store.PeekL1(KeyReasoningCache(accountID, thr))
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	var cache ThreadReasoningCache
+	if json.Unmarshal(raw, &cache) != nil {
+		return nil
+	}
+	return cache.IDMap()
 }
 
 func (m *Manager) resolveTurnReasoningIDs(
@@ -99,13 +135,10 @@ func (m *Manager) resolveTurnReasoningIDs(
 	kReasoning string,
 	prefetchedRaw []byte,
 	presentEncHashes []string,
-	crossAccountFailover bool,
+	_ bool,
 ) (map[string]string, bool) {
 	if kReasoning == "" || accountID <= 0 {
 		return nil, false
-	}
-	if crossAccountFailover {
-		return nil, true
 	}
 	var cache ThreadReasoningCache
 	if len(prefetchedRaw) > 0 {
@@ -126,7 +159,10 @@ func (m *Manager) resolveTurnReasoningIDs(
 
 func missingAnyReasoningID(idMap map[string]string, hashes []string) bool {
 	for _, h := range hashes {
-		if h != "" && idMap[h] == "" {
+		if h == "" {
+			continue
+		}
+		if _, ok := idMap[h]; !ok {
 			return true
 		}
 	}

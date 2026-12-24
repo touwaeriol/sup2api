@@ -8,6 +8,24 @@
 
 开发完成、尚未上线的改动。发布时改成发布日期的一节，补上提交、实际版本号和发布过程。
 
+### 核心 0.3.30（未发布；无迁移，可滚动；内置插件 codex 0.8.11、modelcheck 0.3.8，界面包 4.6.0、插件协议 4、Host API 11 不变）
+
+#### 内置粘性规则与账号测试应答排空
+
+- **内置粘性规则去模型维度与多源回退**（CONTRACTS §15.5、§169）：`claude-code-session` 与 `openai-prompt-cache-key` 的 `keyIncludes` 均去掉 `"model"`（改为 `["group", "rule"]`），使同一会话内主模型与轻量辅助模型（如标题生成、话题分类）保持落到同一上游账号不断粘性；`openai-prompt-cache-key` 的 `keySources` 在 `body:prompt_cache_key` 后依次增加 `body:metadata.user_id`、`body:user`、`header:session_id`、`header:conversation_id` 回退键源（未自定义修改过的内置规则在核心启动时自动同步）。
+- **核心账号测试 `maxTestBody` 提升至 64 KiB**（CONTRACTS §122.4）：`account/testreq.go` 的测试应答读取上限由 `8 KiB` 提升至 `64 KiB`，确保短文本 SSE 测试流能够完整读至 `data: [DONE]` 正常排空并归还连接，避免提前关闭连接产生中途断流痕迹。
+
+#### codex 0.8.11
+
+- **`codex` 0.8.10 → 0.8.11**（含 `sub2api-codex-cli` 0.179.0，无迁移，`hostCompat` 仍为 `>=0.3.21 <0.4.0`；`PLUGIN-CODEX.md` 第 60 节）：单客户端特征全链路收敛与请求体共享特征清洗——
+  - **身份层与 Linux 指纹对齐**：`CodexAuthForm`、`CodexSettings`、`ValidateCredentials`、`ValidateSettings` 与授权路由统一强制 `linux_only` User-Agent 校验（与随包 Linux 静态 OpenSSL TLS 1.3 指纹严格一致，前端预设仅保留 `Linux · CLI` 30 组组合）；存量空 UA 老账号保持原解析行为不发生纵向跳变，新设备码 / OAuth 换码登录在未显式指定 UA 时按 `installation_id` 确定性绑定 30 组官方 Linux `codex-tui` 发行版 × 终端预设之一。
+  - **Rust 传输桥（`sub2api-codex-cli`）**：`POST /backend-api/codex/responses`（非 `ephemeral` 且带非空 `turn_id`）按 `(PoolKey, turn_id)` 启用有界 60 秒空闲连接池实现同 Turn 多步工具续接 TCP/TLS 连接复用、跨 Turn 严格隔离；公网（`!allow_private`）`socks5://` 代理连接自动升级为 `socks5h://` 远端域名解析（`ATYP=0x03`，保持 Cookie 罐作用域不变）；续接锚点新增识别 `<context_note>…</context_note>`。
+  - **请求体 7 项共享/异构特征清洗与替换**：① 常规根轮次 `x-codex-turn-metadata` 按账号生效 `Originator` 强制对齐 `thread_source`、`turn_trigger`、`workspace_kind`、`sandbox`/`sandbox_mode` 与布尔开关并剔除 `history_ingest_requested`；② 无条件丢弃下游 `tool_namespaces_info`，`Responses Lite` 下仅在请求体 `client_metadata` 中由最终 `additional_tools` 实时合成（租户私有 `mcp__*` 统一归入 `{"kind":"harness"}` 不泄露服务名，请求头省略，无可见函数时整键省略）；③ 无条件剥离顶层地理位置与内测染色字段 `request_country`、`access_programs`；④ 剥离 `user` `<environment_context>` 中的 `<shell_version>`、`<timezone>`、`<current_date>`、`<current_date_utc>`；⑤ 顶层 `instructions` 仅官方 `"You are Codex…"` 基座模板标 `model.base_instructions`+`harness`、其余自定义指令标 `generic.developer_instructions`+`developer_instructions`，常规 `user` 消息合成 ID 前缀统一为 `msg_<uuidv7>`（不再误用语音 `msg_input_`），跨号加盐重算历史 `content_item_kinds`/`content_item_metadata`；⑥ 结合同账号 `thr:rs` 缓存过滤跨号或未知孤儿 `reasoning.encrypted_content` 密文（同账号已观测/自动回填的 `reasoning` 原样保留）；⑦ 剥离 `developer`/`system` 中的 `x-anthropic-billing-header:` 计费头行，将 `<system-reminder>` 与 `<local-command-caveat>` 成对替换为中性 `<context_note>` 并中性化第三方 CLI 品牌首句（完整保留 `CLAUDE.md`、`.claude` 等真实文件名与用户指令）。
+  - **会话池、遥测与探针无痕化**：`simstate` 移除非子代理溢出伪造 `collab_spawn` 逻辑，严守 4 个根会话槽复用（换绑已用槽位递增 `window_number` 且 `history_initialization` 默认 `"new"`）；`bgtelemetry` 折叠纯外源动态/私有 MCP 工具中间步的 `sampling_request_count` 与 `tool_blocking_ms`（保留全量 Token 与耗时累加），按账号 5 分钟窗口上报 `codex.transport.fallback_to_http`，统一 `/wham/config/bundle` 官方 `BackendClient` UA，将 `/wham/accounts/check` 改为 30–60 分钟抖动周期复查，并为 `PreferBorrow` 辅助请求补齐单轮 `codex_turn_event` 闭环；废除静态 `DeterministicProbeIDs`，`IsProbe` 与 `BuildTestRequest` 改为单调实时 UUIDv7 + 只读借用活跃槽位 + `analytics_enabled` 跟随 `EffectiveTelemetryEnabled()` + 前置注入最小官方 Linux `<environment_context>`（未入库 `AccountID <= 0` 测试不拉起后台值班协程）。
+
+#### modelcheck 0.3.8
+
+- **`modelcheck` 0.3.7 → 0.3.8**（无迁移，`hostCompat` 仍为 `>=0.3.24 <0.4.0`）：新增带引用计数自动回收的按 `account_id` 容量 1 信号量 `accountGate`（排队拿锁后若批次已进入 `runEnding` 截止收尾窗口则立即早退留待下轮，不发起注定超时的探测）并改为槽内顺序探测，确保同一 `account_id` 任意时刻在途探测严格 `<= 1`（消除单账号多模型/多轮补发并发风暴，不同账号之间保持完整并发）；净化 5 语 Ikale 指纹挑战模板中易触发推理模型安全分类器 `400 invalid_prompt` 拒绝的敏感措辞，保持挑战字符长度与 `[1, 355]` 数学指纹分布不变。
 ### 商店插件补丁版本：用 x/net v0.64.0 重新打包（GO-2026-7051）与 guard 0.5.2 热路径优化（未发布；不随核心内置，核心版本不变）
 
 - **插件**：不在内置清单（`build-go.sh` 的 `BUILTIN_PLUGINS`、`BUILTIN_PLUGINS_INSTALL_ONLY`）里的 5 个插件，已发布的商店包（GitHub Release `plugin-<key>-v<版本>`）仍是 `golang.org/x/net` v0.60.0 构建；它们的 `go.mod`/`go.sum` 已是 v0.64.0，升补丁版本以便重新打包、登记：azure_openai 0.3.1 → **0.3.2**、bedrock 0.3.1 → **0.3.2**、guard 0.5.0 → **0.5.2**、relay 0.6.1 → **0.6.2**、vertex 0.3.1 → **0.3.2**（商店 `index-main`、`index-develop` 里最新分别是 azure_openai 0.3.1、bedrock 0.3.1、relay 0.6.1、vertex 0.3.1；guard 不在索引里，只发过 Release，最新 0.5.0）。其余 4 个插件自身代码、迁移、界面与 `hostCompat`（`>=0.3.0 <0.4.0`）都不变；guardtest 构建随之改为 `0.5.2-test`（e2e `guard.go`）。

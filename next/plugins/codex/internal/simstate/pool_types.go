@@ -1,11 +1,8 @@
 package simstate
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
 	"encoding/json"
 	"maps"
-	"strconv"
 	"strings"
 	"time"
 
@@ -19,7 +16,6 @@ const (
 	minPoolUUIDv7Ms            = 946_684_800_000 // 2000-01-01T00:00:00Z floor for client UUIDv7 plausibility
 	maxFutureUUIDv7Skew        = codexprim.MaxFutureUUIDv7SkewMs
 	maxTurnPassthroughJitterMs = 250
-	defaultProbeWindowMs       = 10 * 60 * 1000
 )
 
 // PoolConfig holds normalized session-pool and root-turn-pool dimensions.
@@ -72,37 +68,6 @@ func NormalizePoolConfig(sessionSize, sessionTTLMins, turnSize, turnTTLMins int)
 		TurnPoolSize:    tSize,
 		TurnTTL:         time.Duration(tMins) * time.Minute,
 	}
-}
-
-// DeterministicProbeIDs derives one deterministic (probeThreadID, probeTurnID) UUIDv7
-// pair per (accountID, 10m window) via HMAC-SHA256 with zero KV allocation or CAS.
-func DeterministicProbeIDs(accountID, nowMs, windowMs int64) (probeThreadID, probeTurnID string) {
-	if windowMs <= 0 {
-		windowMs = defaultProbeWindowMs
-	}
-	if nowMs < minPoolUUIDv7Ms {
-		nowMs = codexprim.FallbackEpoch2026Ms
-	}
-	bucket := nowMs / windowMs
-	baseTs := max(bucket*windowMs, minPoolUUIDv7Ms)
-
-	mac := hmac.New(sha256.New, []byte("codex-probe-slot-v1"))
-	_, _ = mac.Write([]byte(strconv.FormatInt(accountID, 10) + ":" + strconv.FormatInt(bucket, 10)))
-	sum := mac.Sum(nil)
-
-	var thrBytes, turnBytes [16]byte
-	copy(thrBytes[:], sum[:16])
-	copy(turnBytes[:], sum[16:32])
-
-	codexprim.PutUUIDv7UnixMs(&thrBytes, baseTs)
-	thrBytes[6] = (thrBytes[6] & 0x0f) | 0x70
-	thrBytes[8] = (thrBytes[8] & 0x3f) | 0x80
-
-	codexprim.PutUUIDv7UnixMs(&turnBytes, baseTs+1)
-	turnBytes[6] = (turnBytes[6] & 0x0f) | 0x70
-	turnBytes[8] = (turnBytes[8] & 0x3f) | 0x80
-
-	return codexprim.FormatUUID(thrBytes), codexprim.FormatUUID(turnBytes)
 }
 
 // PoolDecision contains the resolved session, thread, and turn lineage produced by pool resolution.

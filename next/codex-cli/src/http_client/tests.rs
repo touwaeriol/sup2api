@@ -845,8 +845,11 @@ async fn bridge_pool_uses_fresh_auth_conns_and_blocks_same_host_private_target()
     let pool = CodexHttpPool::new_bridge();
     assert_eq!(
         std::mem::size_of::<CodexHttpPool>(),
-        std::mem::size_of::<RwLock<HashMap<PoolKey, reqwest::Client>>>(),
-        "CodexHttpPool must be 100% pure stateless with zero standalone fields"
+        std::mem::size_of::<(
+            RwLock<HashMap<PoolKey, reqwest::Client>>,
+            Cache<(PoolKey, String), reqwest::Client>,
+        )>(),
+        "CodexHttpPool must hold only pure stateless transport client caches"
     );
 
     let same_host_localhost = HttpRequestSpec {
@@ -932,5 +935,285 @@ async fn bridge_pool_uses_fresh_auth_conns_and_blocks_same_host_private_target()
         pool.clients.read().unwrap().len(),
         1,
         "authenticated /wham/usage should remain cached per account scope"
+    );
+}
+
+#[tokio::test]
+async fn responses_post_reuses_turn_scoped_client_within_same_turn_and_isolates_across_turns() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_srv = accepted.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            accepted_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let head_end = loop {
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(p + 4);
+                        }
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break None,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    let Some(head_end) = head_end else {
+                        break;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]);
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < head_end + len {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    buf.drain(..head_end + len);
+                    if sock
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let pool = CodexHttpPool::new();
+    let mk_responses = |headers: Vec<(String, String)>, ephemeral: bool| HttpRequestSpec {
+        method: "POST".into(),
+        url: format!("http://{addr}/backend-api/codex/responses"),
+        headers,
+        allow_private: true,
+        cookie_scope: Some("acct:7".into()),
+        ephemeral,
+        from_bridge: true,
+        ..Default::default()
+    };
+
+    let ca = cached_custom_ca().unwrap();
+    let key = PoolKey {
+        scope: resolve_account_scope(Some("acct:7"), None, &[]),
+        proxy: None,
+        tls: CodexHttpPool::select_tls_backend(!ca.is_empty()),
+        custom_ca_hash: ca.hash,
+        follow_redirects: false,
+        allow_private: true,
+        allow_private_proxy: false,
+    };
+
+    // Multi-step tool calls within the same turn_id (via x-codex-turn-metadata) reuse one TCP keep-alive socket.
+    for _ in 0..3 {
+        let r = pool
+            .execute(
+                &mk_responses(
+                    vec![(
+                        "x-codex-turn-metadata".into(),
+                        r#"{"turn_id":"turn-alpha","request_kind":"turn"}"#.into(),
+                    )],
+                    false,
+                ),
+                Bytes::from_static(b"{}"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.bytes().await.unwrap().as_ref(), b"{}");
+    }
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "same turn_id must reuse the cached turn_clients reqwest::Client and TCP keep-alive socket"
+    );
+    assert_eq!(
+        pool.clients.read().unwrap().len(),
+        0,
+        "/codex/responses must never enter the global 90s pool"
+    );
+    assert!(pool
+        .turn_clients
+        .get(&(key.clone(), "turn-alpha".into()))
+        .is_some());
+
+    // A different turn_id gets a strictly isolated reqwest::Client and fresh TCP connection.
+    for _ in 0..2 {
+        let r = pool
+            .execute(
+                &mk_responses(vec![("turn_id".into(), "turn-beta".into())], false),
+                Bytes::from_static(b"{}"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.bytes().await.unwrap().as_ref(), b"{}");
+    }
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        2,
+        "different turn_id must be isolated on its own client while reusing within turn-beta"
+    );
+    assert!(pool
+        .turn_clients
+        .get(&(key.clone(), "turn-beta".into()))
+        .is_some());
+
+    // Missing/empty turn_id or ephemeral=true falls back to one-shot fresh connections.
+    for (headers, ephemeral) in [
+        (vec![], false),
+        (
+            vec![(
+                "x-codex-turn-metadata".into(),
+                r#"{"turn_id":"","request_kind":"prewarm"}"#.into(),
+            )],
+            false,
+        ),
+        (vec![("turn_id".into(), "turn-ephemeral".into())], true),
+    ] {
+        let before = accepted.load(Ordering::SeqCst);
+        let r = pool
+            .execute(&mk_responses(headers, ephemeral), Bytes::from_static(b"{}"))
+            .await
+            .unwrap();
+        assert_eq!(r.bytes().await.unwrap().as_ref(), b"{}");
+        assert_eq!(accepted.load(Ordering::SeqCst), before + 1);
+    }
+    assert!(pool
+        .turn_clients
+        .get(&(key, "turn-ephemeral".into()))
+        .is_none());
+}
+
+#[tokio::test]
+async fn public_socks5_proxy_auto_upgrades_to_socks5h_remote_dns_preserving_account_scope() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    assert_eq!(
+        effective_reqwest_proxy_url("socks5://user:pass@127.0.0.1:1080", false),
+        "socks5h://user:pass@127.0.0.1:1080"
+    );
+    assert_eq!(
+        effective_reqwest_proxy_url("SOCKS5://proxy.example.com:1080", false),
+        "socks5h://proxy.example.com:1080"
+    );
+    assert_eq!(
+        effective_reqwest_proxy_url("socks5h://127.0.0.1:1080", false),
+        "socks5h://127.0.0.1:1080"
+    );
+    assert_eq!(
+        effective_reqwest_proxy_url("http://127.0.0.1:8080", false),
+        "http://127.0.0.1:8080"
+    );
+    assert_eq!(
+        effective_reqwest_proxy_url("socks5://127.0.0.1:1080", true),
+        "socks5://127.0.0.1:1080"
+    );
+
+    // Account scope hashing must continue using the raw `socks5://` string so
+    // existing Redis cookie jar scopes stay 100% unchanged.
+    let auth_headers = vec![("authorization".to_string(), "Bearer tok-123".to_string())];
+    let raw_socks5 = normalize_proxy_url("SOCKS5://user:pass@127.0.0.1:1080", false, true).unwrap();
+    assert_eq!(raw_socks5, "socks5://user:pass@127.0.0.1:1080");
+    let scope_socks5 = resolve_account_scope(None, Some(&raw_socks5), &auth_headers);
+    let scope_socks5h = resolve_account_scope(
+        None,
+        Some("socks5h://user:pass@127.0.0.1:1080"),
+        &auth_headers,
+    );
+    assert_ne!(scope_socks5, scope_socks5h);
+
+    // Mock SOCKS5 proxy verifying that public outbound `socks5://` sends
+    // ATYP=DOMAIN (0x03) without attempting local DNS resolution on the unresolvable target host.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut greeting = [0u8; 2];
+        sock.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting[0], 0x05);
+        let mut methods = vec![0u8; greeting[1] as usize];
+        sock.read_exact(&mut methods).await.unwrap();
+        assert!(methods.contains(&0x00));
+        sock.write_all(&[0x05, 0x00]).await.unwrap();
+
+        let mut req_head = [0u8; 4];
+        sock.read_exact(&mut req_head).await.unwrap();
+        assert_eq!(
+            req_head,
+            [0x05, 0x01, 0x00, 0x03],
+            "expected SOCKS5 CONNECT with ATYP=DOMAIN (0x03)"
+        );
+        let mut domain_len = [0u8; 1];
+        sock.read_exact(&mut domain_len).await.unwrap();
+        let mut domain = vec![0u8; domain_len[0] as usize];
+        sock.read_exact(&mut domain).await.unwrap();
+        let mut port_bytes = [0u8; 2];
+        sock.read_exact(&mut port_bytes).await.unwrap();
+
+        sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x00])
+            .await
+            .unwrap();
+
+        let mut http_buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        while !http_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            http_buf.extend_from_slice(&tmp[..n]);
+        }
+        sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+            .await
+            .unwrap();
+
+        (
+            String::from_utf8(domain).unwrap(),
+            u16::from_be_bytes(port_bytes),
+        )
+    });
+
+    let pool = CodexHttpPool::new();
+    let spec = HttpRequestSpec {
+        method: "GET".into(),
+        url: "http://remote-dns-only.chatgpt.example/backend-api/wham/usage".into(),
+        headers: auth_headers.clone(),
+        proxy: Some(format!("socks5://{proxy_addr}")),
+        allow_private: false,
+        allow_private_proxy: true,
+        from_bridge: true,
+        ..Default::default()
+    };
+    let resp = pool.execute(&spec, Bytes::new()).await.unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"ok");
+
+    let (got_domain, got_port) = proxy_task.await.unwrap();
+    assert_eq!(got_domain, "remote-dns-only.chatgpt.example");
+    assert_eq!(got_port, 80);
+
+    let expected_mock_scope =
+        resolve_account_scope(None, Some(&format!("socks5://{proxy_addr}")), &auth_headers);
+    let keys: Vec<PoolKey> = pool.clients.read().unwrap().keys().cloned().collect();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].scope, expected_mock_scope);
+    assert_eq!(
+        keys[0].proxy.as_deref(),
+        Some(format!("socks5://{proxy_addr}")).as_deref()
     );
 }

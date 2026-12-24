@@ -95,8 +95,8 @@ func TestStickyKeyFormatAndTTL(t *testing.T) {
 			binding = k
 		}
 	}
-	want := stickyKey(&stickyRule{Name: "claude-code-session", KeyIncludes: []string{"group", "model", "rule"}}, testGroup, testModel, "s-1")
-	if binding != want || !strings.HasPrefix(binding, "sticky:claude-code-session:3:"+testModel+":") {
+	want := stickyKey(&stickyRule{Name: "claude-code-session", KeyIncludes: []string{"group", "rule"}}, testGroup, testModel, "s-1")
+	if binding != want || !strings.HasPrefix(binding, "sticky:claude-code-session:3:_:") {
 		t.Fatalf("binding key %q, want %q (keys %v)", binding, want, keys)
 	}
 	if ttl := e.mr.TTL(binding); ttl <= 0 || ttl > 3600e9 {
@@ -105,7 +105,11 @@ func TestStickyKeyFormatAndTTL(t *testing.T) {
 	if v, _ := e.mr.Get(binding); v != "1" {
 		t.Fatalf("bound to %q", v)
 	}
-	// keyIncludes without model/group collapses those dimensions.
+	// keyIncludes with model keeps the model segment; without model/group collapses those dimensions.
+	km := stickyKey(&stickyRule{Name: "r", KeyIncludes: []string{"group", "model", "rule"}}, testGroup, testModel, "v")
+	if !strings.HasPrefix(km, "sticky:r:3:"+testModel+":") {
+		t.Fatalf("model key %s", km)
+	}
 	k := stickyKey(&stickyRule{Name: "r", KeyIncludes: []string{"rule"}}, 9, "m", "v")
 	if !strings.HasPrefix(k, "sticky:r:_:_:") {
 		t.Fatalf("key %s", k)

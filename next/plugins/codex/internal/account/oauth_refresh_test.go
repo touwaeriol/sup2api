@@ -240,11 +240,22 @@ func TestF5AuthHeaderParityAndOAuthFlows(t *testing.T) {
 
 	h := startAccountHarness(t, Endpoints{Auth: srv.URL, ChatGPT: srv.URL}, nil)
 
-	// 1. Device Start + F-5 header check.
-	startReq := map[string]string{
+	// 0. Non-Linux user_agent on login routes is strictly rejected with 400 linux_only.
+	rNonLinux := h.Do("POST", "/auth/device/start", nil, map[string]string{
 		"proxy_ticket": testTicket,
 		"user_agent":   "Codex Desktop/0.179.0 (Mac OS 15.3.0; arm64) Electron",
 		"originator":   "Codex Desktop",
+	})
+	if rNonLinux.GetStatus() != 400 || !strings.Contains(string(rNonLinux.GetBody()), `"linux_only"`) {
+		t.Fatalf("expected 400 linux_only for macOS user_agent, got %d %s", rNonLinux.GetStatus(), rNonLinux.GetBody())
+	}
+
+	// 1. Device Start + F-5 header check with explicit Linux user_agent.
+	const explicitLinuxUA = "codex-tui/0.179.0 (Debian 13.0.0; x86_64) tmux-256color (codex-tui; 0.179.0)"
+	startReq := map[string]string{
+		"proxy_ticket": testTicket,
+		"user_agent":   explicitLinuxUA,
+		"originator":   "codex-tui",
 	}
 	rStart := h.Do("POST", "/auth/device/start", nil, startReq)
 	if rStart.GetStatus() != 200 {
@@ -260,8 +271,8 @@ func TestF5AuthHeaderParityAndOAuthFlows(t *testing.T) {
 		rp := h.Do("POST", "/auth/device/poll", nil, map[string]string{
 			"proxy_ticket": ds.SessionID[:0] + testTicket,
 			"session_id":   ds.SessionID,
-			"user_agent":   "Codex Desktop/0.179.0 (Mac OS 15.3.0; arm64) Electron",
-			"originator":   "Codex Desktop",
+			"user_agent":   explicitLinuxUA,
+			"originator":   "codex-tui",
 		})
 		if rp.GetStatus() != 200 {
 			t.Fatalf("device poll status=%d body=%s", rp.GetStatus(), rp.GetBody())
@@ -286,13 +297,15 @@ func TestF5AuthHeaderParityAndOAuthFlows(t *testing.T) {
 	h.advance(11 * time.Second)
 	p3 := doPoll()
 	if p3.Status != "done" || p3.Credentials == nil || p3.Credentials.AccessToken != "at-exchanged" ||
-		p3.Credentials.Originator != "Codex Desktop" || p3.Credentials.Email != "dev@example.com" {
+		p3.Credentials.UserAgent != explicitLinuxUA || p3.Credentials.Originator != "codex-tui" || p3.Credentials.Email != "dev@example.com" {
 		t.Fatalf("poll 3 done = %+v", p3)
 	}
 	assertRawAuthHeaders(t, "device/oauth-token", h.lastFetchHeaders("/oauth/token"), "application/x-www-form-urlencoded")
 
-	// 3. PKCE Sign in with Codex + .onboarding_entrypoint=life_sciences suffix + ordered form keys + F-5 headers.
-	rCS := h.Do("POST", "/auth/codex/start", nil, startReq)
+	// 3. PKCE Sign in with Codex without explicit user_agent -> deterministically populates Linux codex-tui UA from installation_id!
+	rCS := h.Do("POST", "/auth/codex/start", nil, map[string]string{
+		"proxy_ticket": testTicket,
+	})
 	if rCS.GetStatus() != 200 {
 		t.Fatalf("codex start = %d %s", rCS.GetStatus(), rCS.GetBody())
 	}
@@ -302,8 +315,8 @@ func TestF5AuthHeaderParityAndOAuthFlows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse authorize_url: %v", err)
 	}
-	if parsedAuthURL.Query().Get("originator") != "Codex Desktop" {
-		t.Fatalf("authorize_url originator = %q, want Codex Desktop", parsedAuthURL.Query().Get("originator"))
+	if parsedAuthURL.Query().Get("originator") != "codex-tui" {
+		t.Fatalf("authorize_url originator = %q, want codex-tui", parsedAuthURL.Query().Get("originator"))
 	}
 	stateWithLifeSciences := parsedAuthURL.Query().Get("state") + LifeSciencesOAuthStateSuffix
 	cbURL := "http://127.0.0.1:1455/auth/callback?code=pkce_code_77&state=" + url.QueryEscape(stateWithLifeSciences)
@@ -312,7 +325,6 @@ func TestF5AuthHeaderParityAndOAuthFlows(t *testing.T) {
 		"proxy_ticket": testTicket,
 		"session_id":   cs.SessionID,
 		"callback_url": cbURL,
-		"originator":   "Codex Desktop",
 	})
 	if rEx.GetStatus() != 200 {
 		t.Fatalf("codex exchange = %d %s", rEx.GetStatus(), rEx.GetBody())
@@ -321,6 +333,11 @@ func TestF5AuthHeaderParityAndOAuthFlows(t *testing.T) {
 	mustData(t, rEx.GetBody(), &ex)
 	if ex.Credentials.AccessToken != "at-exchanged" || !codexprim.IsUUIDv4(ex.Credentials.InstallationID) {
 		t.Fatalf("codex exchange creds = %+v", ex.Credentials)
+	}
+	wantAutoUA := persona.DeterministicLinuxUserAgent(ex.Credentials.InstallationID)
+	if ex.Credentials.UserAgent != wantAutoUA || !codexprim.IsLinuxUserAgent(ex.Credentials.UserAgent) || ex.Credentials.Originator != "codex-tui" {
+		t.Fatalf("expected deterministic Linux codex-tui persona on new OAuth login, got UA=%q Orig=%q wantUA=%q",
+			ex.Credentials.UserAgent, ex.Credentials.Originator, wantAutoUA)
 	}
 	assertRawAuthHeaders(t, "pkce/oauth-token", h.lastFetchHeaders("/oauth/token"), "application/x-www-form-urlencoded")
 
@@ -398,6 +415,9 @@ func TestF5RefreshHeadersAndDecoupledOutcome(t *testing.T) {
 		outOK.Sync.NewAccessToken != "at-new" || outOK.Sync.NewPlanType != "pro" ||
 		outOK.Sync.NewChatGPTAccountID != "acct-new" || outOK.Sync.InstallationID != codexprim.AccountInstallationID(7) {
 		t.Fatalf("unexpected SyncInfo on refresh success: %+v", outOK.Sync)
+	}
+	if strings.Contains(outOK.Result.GetCredentialsPatchJson(), `"user_agent"`) {
+		t.Fatalf("token refresh must never alter an existing empty-UA account's user_agent: %s", outOK.Result.GetCredentialsPatchJson())
 	}
 
 	// Permanent rejection outcome + SyncInfo + secret redaction.

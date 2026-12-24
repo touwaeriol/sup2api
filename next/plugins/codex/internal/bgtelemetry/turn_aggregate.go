@@ -11,16 +11,26 @@ import (
 
 func mergeStepIntoAggregate(agg *simstate.PendingTurnAggregate, obs BridgeWireObservation, nowMs int64) {
 	effNowMs := max(nowMs, agg.StartedAtMs)
-	agg.SamplingRequestCount++
+	isCompactionStep := strings.EqualFold(obs.RequestKind, "compaction") || strings.EqualFold(obs.RequestKind, "compact") || obs.CompactionCompleted
+	curStepReportable := isCompactionStep || reportableObsToolTotal(obs) > 0 ||
+		len(obs.WebSearchCalls) > 0 || len(obs.ImageGenCalls) > 0 ||
+		len(obs.WebSearchIDs) > 0 || len(obs.ImageGenerationIDs) > 0
+
 	var stepDur uint64
 	if obs.DurationMs != nil && *obs.DurationMs > 0 {
 		stepDur = uint64(*obs.DurationMs)
 	}
 	stepStartMs := effNowMs - int64(stepDur)
-	if agg.LastStepCompletedMs > 0 && stepStartMs > agg.LastStepCompletedMs {
-		agg.ToolBlockingMs += uint64(stepStartMs - agg.LastStepCompletedMs)
+	if agg.SamplingRequestCount == 0 {
+		agg.SamplingRequestCount = 1
+	} else if isCompactionStep || agg.LastStepHadReportableWork {
+		agg.SamplingRequestCount++
+		if agg.LastStepCompletedMs > 0 && stepStartMs > agg.LastStepCompletedMs {
+			agg.ToolBlockingMs += uint64(stepStartMs - agg.LastStepCompletedMs)
+		}
 	}
 	agg.LastStepCompletedMs = max(effNowMs, agg.LastStepCompletedMs)
+	agg.LastStepHadReportableWork = curStepReportable
 
 	if agg.FirstTTFTMs == nil {
 		if obs.WSTiming != nil && obs.WSTiming.EngineServiceTTFTMs != nil && *obs.WSTiming.EngineServiceTTFTMs >= 0 {

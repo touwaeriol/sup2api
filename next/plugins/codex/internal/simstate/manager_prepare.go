@@ -188,12 +188,10 @@ func (m *Manager) finalizePreparedTurnOutput(
 
 func (m *Manager) prepareProbeFastPath(ctx context.Context, in PrepareInput, proxyFP, targetURL string, now time.Time, nowMs int64) PrepareOutput {
 	pCfg := NormalizePoolConfig(in.SessionPoolSize, in.SessionTTLMinutes, in.TurnPoolSize, in.TurnTTLMinutes)
-	probeThr, probeTurn := DeterministicProbeIDs(in.AccountID, nowMs, pCfg.TurnTTL.Milliseconds())
+	dec := m.resolveReadOnlyProbeLineage(ctx, in.AccountID, nowMs, pCfg)
+	probeThr, probeTurn := dec.ThreadID, dec.TurnID
 	out := PrepareOutput{
-		PoolDecision: PoolDecision{
-			SessionPooled: pCfg.SessionPoolSize > 0, TurnPooled: pCfg.TurnPoolSize > 0,
-			ThreadID: probeThr, SessionID: probeThr, TurnID: probeTurn, RootTurnID: probeTurn,
-		},
+		PoolDecision: dec,
 		Meta: PreparedMeta{
 			FinalThreadID: probeThr, FinalSessionID: probeThr, FinalTurnID: probeTurn,
 			LogicalThreadID: probeThr, EffectiveRequestKind: "probe", AuxHelper: true,

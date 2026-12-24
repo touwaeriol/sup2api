@@ -184,6 +184,7 @@ func mergeClientMetadata(
 	inboundHeaders map[string]string,
 	ids TurnIdentity,
 	model, reasoningEffort string,
+	synthesizedTNI map[string]toolNamespaceEntry,
 	inferredLite bool,
 	nowMs int64,
 	ws, prewarm bool,
@@ -208,7 +209,7 @@ func mergeClientMetadata(
 
 	headerTurnMeta, bodyTurnMeta, effReqKind := mergeTurnMetadataMap(
 		tmMap, ids, ids.SaltedParentThread, ids.SaltedParentTurn, effRootTurn,
-		subagent, model, reasoningEffort, responsesLite, nowMs, prewarm, isGuardian,
+		subagent, model, reasoningEffort, synthesizedTNI, responsesLite, nowMs, prewarm, isGuardian,
 	)
 	memgenRequest := effReqKind != "memory" && (strings.EqualFold(subagent, "memory_consolidation") ||
 		(ids.ExplicitPrefixedSession && ids.SessionPrefix == "memory_consolidation") ||
@@ -218,7 +219,7 @@ func mergeClientMetadata(
 	if ws && !prewarm {
 		if hm := prewarmHandshakeTurnMetadata(inboundHeaders); hm != nil {
 			headerTurnMeta, _, _ = mergeTurnMetadataMap(hm, ids, ids.SaltedParentThread, ids.SaltedParentTurn, "",
-				subagent, model, reasoningEffort, responsesLite, nowMs, true, isGuardian)
+				subagent, model, reasoningEffort, nil, responsesLite, nowMs, true, isGuardian)
 		}
 	}
 

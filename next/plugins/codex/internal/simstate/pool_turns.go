@@ -20,9 +20,8 @@ type turnResolution struct {
 
 func (s *AccountPoolState) assignTurnTarget(
 	p PoolResolveParams,
-	thrLogical, pooledParent string,
+	pooledParent string,
 	allowPassthrough bool,
-	newlyAllocSlotIdx int,
 	decision *PoolDecision,
 	dirty *bool,
 ) {
@@ -30,73 +29,12 @@ func (s *AccountPoolState) assignTurnTarget(
 	ownerSession := cmp.Or(pooledParent, decision.ThreadID)
 	floorTs := max(plausibleUUIDv7TsAt(ownerSession, p.NowMs), plausibleUUIDv7TsAt(decision.ThreadID, p.NowMs))
 	parentThreadTs := plausibleUUIDv7TsAt(pooledParent, p.NowMs)
-	inFlightOverflow := !p.IsSubagent && decision.BorrowedSubagent == "collab_spawn"
 
-	tRes, tChanged := s.resolveRootTurn(p, allowPassthrough && !p.SynthesizedTurnUUID, inFlightOverflow, ownerSession, floorTs, parentThreadTs)
+	tRes, tChanged := s.resolveRootTurn(p, allowPassthrough && !p.SynthesizedTurnUUID, ownerSession, floorTs, parentThreadTs)
 	*dirty = *dirty || tChanged
 	decision.TurnID, decision.RootTurnID = tRes.turnID, tRes.rootTurnID
 	decision.ParentTurnID, decision.BorrowedSubagent = tRes.parentTurnID, cmp.Or(tRes.borrowedSubagent, decision.BorrowedSubagent)
 	decision.TurnSlotNew, decision.TurnBorrowed = tRes.slotNew, tRes.borrowed
-
-	if tRes.parentThreadID == "" {
-		return
-	}
-	s.applyCrossThreadBorrow(p, thrLogical, newlyAllocSlotIdx, tRes, decision, dirty)
-}
-
-func (s *AccountPoolState) applyCrossThreadBorrow(
-	p PoolResolveParams,
-	thrLogical string,
-	newlyAllocSlotIdx int,
-	tRes turnResolution,
-	decision *PoolDecision,
-	dirty *bool,
-) {
-	if newlyAllocSlotIdx >= 0 && newlyAllocSlotIdx < len(s.SessionSlots) {
-		if sl := s.SessionSlots[newlyAllocSlotIdx]; sl != nil && sl.ID == decision.ThreadID {
-			s.SessionSlots[newlyAllocSlotIdx], *dirty = nil, true
-		}
-	}
-	if thrLogical != "" {
-		if r, ok := s.SessionRoutes[thrLogical]; ok && r.SlotIdx != -1 {
-			delete(s.SessionRoutes, thrLogical)
-			*dirty = true
-		}
-	}
-	prevParent := decision.ParentThreadID
-	alreadySubChild := decision.BorrowedSubagent == "collab_spawn" && prevParent != "" &&
-		strings.EqualFold(prevParent, tRes.parentThreadID) &&
-		decision.ThreadID != "" && !strings.EqualFold(decision.ThreadID, tRes.parentThreadID)
-	decision.ParentThreadID = tRes.parentThreadID
-	childDepth := s.threadSubagentDepth(decision.ParentThreadID) + 1
-	decision.SubagentDepth = childDepth
-	if !alreadySubChild {
-		subKey := "sub_thr:" + cmp.Or(thrLogical, p.TurnID, "sub")
-		cID, cNew, cReused, cChanged := s.resolveNonSlotThreadWithDepth(
-			subKey, "", false, decision.ParentThreadID, 0, childDepth, p.Cfg.SessionTTL.Milliseconds(), p.NowMs,
-		)
-		decision.ThreadID, decision.SessionSlotNew, decision.SessionReused = cID, cNew, cReused
-		decision.SessionID = formatNonSlotSessionID(p.LogicalSessionID, thrLogical, decision.ThreadID)
-		*dirty = *dirty || cChanged
-	}
-
-	cWin, cHist, cwch := s.syncWindowAndHistory(decision.ThreadID, p.WindowNumber, p.HistoryInit)
-	decision.MinWindowNumber, decision.LockedHistoryInit = cWin, cHist
-	*dirty = *dirty || cwch
-
-	childThrTs := UUIDv7TimestampMs(decision.ThreadID)
-	if UUIDv7TimestampMs(decision.TurnID) < childThrTs {
-		oldTurnID := decision.TurnID
-		minTurnTs := max(p.NowMs, childThrTs+1, UUIDv7TimestampMs(decision.RootTurnID)+1, UUIDv7TimestampMs(decision.ParentTurnID)+1, s.TurnLastTs+1)
-		newTurnID := MintDistinctUUIDv7(decision.RootTurnID, minTurnTs)
-		for decision.ParentTurnID != "" && strings.EqualFold(newTurnID, decision.ParentTurnID) {
-			newTurnID = MintDistinctUUIDv7(decision.RootTurnID, minTurnTs+1)
-		}
-		decision.TurnID = newTurnID
-		s.TurnLastTs = max(s.TurnLastTs, UUIDv7TimestampMs(newTurnID))
-		s.rebindTurnAfterRemint(p, tRes.slotIdx, oldTurnID, newTurnID, decision.RootTurnID, tRes.contExp, p.NowMs)
-		*dirty = true
-	}
 }
 
 func (s *AccountPoolState) ensureTurnSlotsSize(poolSize int) {
@@ -114,7 +52,7 @@ func turnRouteContinuationExpiry(turnTTLMs, sessionTTLMs, nowMs int64) int64 {
 }
 
 func (s *AccountPoolState) resolveRootTurn(
-	p PoolResolveParams, allowPassthrough, inFlightOverflow bool, ownerSession string, minTsMs, parentThreadTsMs int64,
+	p PoolResolveParams, allowPassthrough bool, ownerSession string, minTsMs, parentThreadTsMs int64,
 ) (turnResolution, bool) {
 	ttlMs, nowMs := p.Cfg.TurnTTL.Milliseconds(), p.NowMs
 	s.ensureTurnSlotsSize(p.Cfg.TurnPoolSize)
@@ -145,7 +83,7 @@ func (s *AccountPoolState) resolveRootTurn(
 		return s.resolveAuxHelperTurn(p, allowPassthrough, ownerSession, minTsMs, curSeq, ttlMs, contExp, changed)
 	}
 	if !p.IsSubagent {
-		return s.resolveUserRootTurn(p, allowPassthrough, inFlightOverflow, ownerSession, minTsMs, curSeq, ttlMs, contExp, changed)
+		return s.resolveUserRootTurn(p, allowPassthrough, ownerSession, minTsMs, curSeq, ttlMs, contExp, changed)
 	}
 	return s.resolveSubagentTurn(p, allowPassthrough, ownerSession, minTsMs, parentThreadTsMs, curSeq, ttlMs, contExp, changed)
 }
@@ -192,13 +130,9 @@ func (s *AccountPoolState) resolveAuxHelperTurn(
 	bTurn := mintDistinctFromBoth(bRoot, pTurn, bFloor)
 	s.TurnLastTs = max(s.TurnLastTs, UUIDv7TimestampMs(bTurn))
 	sl.LastTurnID = bTurn
-	var pThr, bSub string
-	if sl.OwnerSession != "" && !strings.EqualFold(sl.OwnerSession, ownerSession) {
-		pThr, bSub = sl.OwnerSession, "collab_spawn"
-	}
 	return turnResolution{
 		slotIdx: bIdx, contExp: contExp, rootTurnID: bRoot, parentTurnID: pTurn,
-		parentThreadID: pThr, borrowedSubagent: bSub, turnID: bTurn, borrowed: true,
+		turnID: bTurn, borrowed: true,
 	}, true
 }
 
@@ -225,7 +159,7 @@ func (s *AccountPoolState) reuseOrBorrowHelperTurn(minTsMs, nowMs int64, curSeq 
 }
 
 func (s *AccountPoolState) resolveUserRootTurn(
-	p PoolResolveParams, allowPassthrough, inFlightOverflow bool, ownerSession string, minTsMs int64, curSeq uint64, ttlMs, contExp int64, changed bool,
+	p PoolResolveParams, allowPassthrough bool, ownerSession string, minTsMs int64, curSeq uint64, ttlMs, contExp int64, changed bool,
 ) (turnResolution, bool) {
 	nowMs := p.NowMs
 	thr := cmp.Or(p.LogicalThreadID, p.RawClientThreadUUID)
@@ -238,35 +172,22 @@ func (s *AccountPoolState) resolveUserRootTurn(
 		changed = true
 	}
 
-	hasLiveTurnSlot := false
-	for _, sl := range s.TurnSlots {
-		if sl != nil {
-			hasLiveTurnSlot = true
-			break
+	for idx := range p.Cfg.TurnPoolSize {
+		if s.TurnSlots[idx] != nil {
+			continue
 		}
-	}
-	if !inFlightOverflow || !hasLiveTurnSlot {
-		for idx := range p.Cfg.TurnPoolSize {
-			if s.TurnSlots[idx] != nil {
-				continue
-			}
-			rootID := s.mintUserRootTurnID(p, allowPassthrough && !inFlightOverflow, minTsMs, nowMs)
-			s.TurnSlots[idx] = &RootTurnSlot{
-				ID: rootID, OwnerSession: ownerSession, LastTurnID: rootID,
-				CreatedAtMs: nowMs, ExpiresAtMs: nowMs + ttlMs, LastUsedSeq: curSeq,
-			}
-			if inFlightOverflow {
-				hasLiveTurnSlot = true
-				break
-			}
-			// Dual-index TurnRoutes under BOTH p.TurnID and finalTurnID ([P0] F-01).
-			s.storeTurnRouteKeys(p, logicalRoot, rootID, RootTurnRoute{
-				SlotIdx: idx, RootTurnID: rootID, TurnID: rootID, ExpiresAtMs: contExp, SeenAtMs: nowMs,
-			})
-			s.storeLineageKeys(idx, rootID, contExp, nowMs, logicalRoot, p.TurnID, p.RawClientTurnID, rootID, thr)
-			s.recordTurnIDRewrite(p, p.TurnID, rootID, rootID, contExp, nowMs)
-			return turnResolution{slotIdx: idx, contExp: contExp, rootTurnID: rootID, turnID: rootID, slotNew: true}, true
+		rootID := s.mintUserRootTurnID(p, allowPassthrough, minTsMs, nowMs)
+		s.TurnSlots[idx] = &RootTurnSlot{
+			ID: rootID, OwnerSession: ownerSession, LastTurnID: rootID,
+			CreatedAtMs: nowMs, ExpiresAtMs: nowMs + ttlMs, LastUsedSeq: curSeq,
 		}
+		// Dual-index TurnRoutes under BOTH p.TurnID and finalTurnID ([P0] F-01).
+		s.storeTurnRouteKeys(p, logicalRoot, rootID, RootTurnRoute{
+			SlotIdx: idx, RootTurnID: rootID, TurnID: rootID, ExpiresAtMs: contExp, SeenAtMs: nowMs,
+		})
+		s.storeLineageKeys(idx, rootID, contExp, nowMs, logicalRoot, p.TurnID, p.RawClientTurnID, rootID, thr)
+		s.recordTurnIDRewrite(p, p.TurnID, rootID, rootID, contExp, nowMs)
+		return turnResolution{slotIdx: idx, contExp: contExp, rootTurnID: rootID, turnID: rootID, slotNew: true}, true
 	}
 
 	targetIdx := pickBorrowUserTurnSlot(s.TurnSlots, ownerSession)
@@ -279,22 +200,15 @@ func (s *AccountPoolState) resolveUserRootTurn(
 	s.TurnLastTs = clampTurnLastTs(s.TurnLastTs, UUIDv7TimestampMs(childTurnID), tFloor)
 	sl.LastTurnID = childTurnID
 
-	var parentThr, bSub string
-	if inFlightOverflow {
-		parentThr, bSub = cmp.Or(sl.OwnerSession, ownerSession), "collab_spawn"
-	} else if sl.OwnerSession != "" && !strings.EqualFold(sl.OwnerSession, ownerSession) {
-		parentThr, bSub = sl.OwnerSession, "collab_spawn"
-	}
 	s.storeTurnRouteKeys(p, logicalRoot, childTurnID, RootTurnRoute{
 		SlotIdx: targetIdx, RootTurnID: borrowedRoot, TurnID: childTurnID,
-		ParentTurnID: parentTurn, ParentThreadID: parentThr, BorrowedSubagent: bSub,
-		ExpiresAtMs: contExp, SeenAtMs: nowMs,
+		ParentTurnID: parentTurn, ExpiresAtMs: contExp, SeenAtMs: nowMs,
 	})
 	s.storeLineageKeys(targetIdx, borrowedRoot, contExp, nowMs, logicalRoot, p.TurnID, p.RawClientTurnID, childTurnID, thr)
 	s.recordTurnIDRewrite(p, p.TurnID, childTurnID, borrowedRoot, contExp, nowMs)
 	return turnResolution{
 		slotIdx: targetIdx, contExp: contExp, rootTurnID: borrowedRoot, parentTurnID: parentTurn,
-		parentThreadID: parentThr, borrowedSubagent: bSub, turnID: childTurnID, borrowed: true,
+		turnID: childTurnID, borrowed: true,
 	}, true
 }
 

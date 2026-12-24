@@ -158,25 +158,7 @@ func normalizeServiceTier(d *jsonedit.Doc, st gjson.Result, profile ModelProfile
 	return norm
 }
 
-func normalizeRequestCountry(d *jsonedit.Doc, rc gjson.Result) {
-	if !rc.Exists() || rc.Type == gjson.Null {
-		return
-	}
-	if rc.Type == gjson.String {
-		trimmed := strings.TrimSpace(rc.Str)
-		isAlpha := func(c byte) bool { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
-		if len(trimmed) == 2 && isAlpha(trimmed[0]) && isAlpha(trimmed[1]) {
-			upper := strings.ToUpper(trimmed)
-			if upper == "XX" {
-				d.Replace(rc, []byte("null"))
-				return
-			}
-			if rc.Str != upper {
-				d.Replace(rc, []byte(strconv.Quote(upper)))
-			}
-			return
-		}
-	}
+func normalizeRequestCountry(d *jsonedit.Doc, _ gjson.Result) {
 	d.Delete("request_country")
 }
 
@@ -194,17 +176,7 @@ func sanitizePromptCacheOptions(d *jsonedit.Doc, pco gjson.Result) {
 	d.Delete("prompt_cache_options")
 }
 
-func sanitizeAccessPrograms(d *jsonedit.Doc, ap gjson.Result) {
-	if !ap.Exists() {
-		return
-	}
-	if ap.IsObject() {
-		switch cyber := strings.TrimSpace(ap.Get("cyber").Str); cyber {
-		case "standard", "daybreak_blue", "daybreak_red":
-			d.Replace(ap, []byte(`{"cyber":`+strconv.Quote(cyber)+`}`))
-			return
-		}
-	}
+func sanitizeAccessPrograms(d *jsonedit.Doc, _ gjson.Result) {
 	d.Delete("access_programs")
 }
 

@@ -55,9 +55,10 @@ func (o *OwnerSupervisor) fetchAccountsCheckBackground(ctx context.Context, acco
 	if status >= 200 && status < 300 {
 		discovered := ParseAccountsCheckPlanType(resp.GetBody(), freshAuth.ChatGPTAccountID)
 		routingOv := ParseAccountsCheckRoutingOverride(resp.GetBody(), freshAuth.ChatGPTAccountID)
+		nextDueMs := o.store.NowMs() + randomJitterMs(30*time.Minute, 60*time.Minute)
 		updated, ok := o.auth.MutateClientState(ctx, accountID, simstate.BroadcastEventClientStateSync, func(cur *ClientState, _ bool) bool {
-			changed := cur.AccountsCheckDueMs != AccountsCheckCompletedSentinelMs
-			cur.AccountsCheckDueMs = AccountsCheckCompletedSentinelMs
+			changed := cur.AccountsCheckDueMs != nextDueMs
+			cur.AccountsCheckDueMs = nextDueMs
 			if discovered != "" && cur.PlanType != discovered {
 				cur.PlanType, changed = discovered, true
 			}
@@ -70,7 +71,7 @@ func (o *OwnerSupervisor) fetchAccountsCheckBackground(ctx context.Context, acco
 			if ok {
 				*st = updated
 			} else {
-				st.AccountsCheckDueMs = AccountsCheckCompletedSentinelMs
+				st.AccountsCheckDueMs = nextDueMs
 				st.PlanType = cmp.Or(discovered, st.PlanType)
 				st.AccountRoutingOverride = routingOv
 			}
@@ -250,7 +251,7 @@ func (o *OwnerSupervisor) fetchUserSettingsBackground(ctx context.Context, accou
 	return false, false
 }
 
-func (o *OwnerSupervisor) fetchConfigBundleWithTrigger(ctx context.Context, accountID int64, auth accountAuthSnapshot, st *ClientState, trigger string, useWhamUA bool) (abortBoot, stopOwner bool) {
+func (o *OwnerSupervisor) fetchConfigBundleWithTrigger(ctx context.Context, accountID int64, auth accountAuthSnapshot, st *ClientState, trigger string) (abortBoot, stopOwner bool) {
 	if !persona.IsManagedConfigPlan(st.PlanType) {
 		return false, false
 	}
@@ -259,7 +260,7 @@ func (o *OwnerSupervisor) fetchConfigBundleWithTrigger(ctx context.Context, acco
 		return true, false
 	}
 	targetURL := o.sender.ChatGPTURL("/backend-api/wham/config/bundle")
-	h := o.sender.BuildWhamHeaders(ctx, accountID, freshAuth, targetURL, "config_bundle", false, useWhamUA)
+	h := o.sender.BuildWhamHeaders(ctx, accountID, freshAuth, targetURL, "config_bundle", false, false)
 	start := o.store.Now()
 	resp, err := o.sender.SendAccountRequest(ctx, &pluginv1.SendAccountRequestRequest{
 		AccountId: accountID, Method: http.MethodGet, Url: targetURL, Headers: h, Background: true,

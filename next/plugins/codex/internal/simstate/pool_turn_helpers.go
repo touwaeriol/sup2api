@@ -1,7 +1,6 @@
 package simstate
 
 import (
-	"cmp"
 	"strings"
 )
 
@@ -132,56 +131,6 @@ func (s *AccountPoolState) storeLineageKeys(slotIdx int, rootTurnID string, cont
 			s.RootLineage[k] = RootLineageEntry{SlotIdx: slotIdx, RootTurnID: rootTurnID, ExpiresAtMs: contExp, SeenAtMs: nowMs}
 		}
 	}
-}
-
-// rebindTurnAfterRemint updates TurnRoutes (including dual-indexed final turn keys per [P0] F-01),
-// TurnSlots[slotIdx].LastTurnID, RootLineage, and TurnIDMap when TurnID is reminted for monotonicity.
-func (s *AccountPoolState) rebindTurnAfterRemint(
-	p PoolResolveParams, slotIdx int, oldTurnID, newTurnID, rootTurnID string, contExp, nowMs int64,
-) {
-	if newTurnID == "" {
-		return
-	}
-	if contExp <= nowMs {
-		contExp = turnRouteContinuationExpiry(p.Cfg.TurnTTL.Milliseconds(), p.Cfg.SessionTTL.Milliseconds(), nowMs)
-	}
-	thr := cmp.Or(p.LogicalThreadID, p.RawClientThreadUUID)
-	logicalRoot := strings.ToLower(strings.TrimSpace(cmp.Or(p.RootTurnID, p.ParentTurnID, p.ParentThreadID, p.TurnID, thr)))
-
-	var baseRoute RootTurnRoute
-	hasRoute := false
-	if turnKey := p.effectiveTurnRouteKey(); turnKey != "" {
-		if r, ok := s.TurnRoutes[turnKey]; ok {
-			r.TurnID, r.SeenAtMs = newTurnID, nowMs
-			s.TurnRoutes[turnKey] = r
-			baseRoute, hasRoute = r, true
-		}
-	}
-	oldLower := strings.ToLower(strings.TrimSpace(oldTurnID))
-	effRootLower := strings.ToLower(strings.TrimSpace(rootTurnID))
-	isClientOrig := strings.EqualFold(oldLower, strings.TrimSpace(p.TurnID)) || strings.EqualFold(oldLower, strings.TrimSpace(p.RawClientTurnID))
-	if oldLower != "" && !isClientOrig {
-		delete(s.TurnRoutes, "turn:"+oldLower)
-		if p.IsSubagent && logicalRoot != "" {
-			delete(s.TurnRoutes, "sub:"+logicalRoot+":"+oldLower)
-		}
-		if p.IsSubagent && effRootLower != "" && effRootLower != logicalRoot {
-			delete(s.TurnRoutes, "sub:"+effRootLower+":"+oldLower)
-		}
-		if !strings.EqualFold(oldLower, rootTurnID) {
-			delete(s.RootLineage, oldLower)
-		}
-	}
-	if hasRoute {
-		s.storeTurnRouteKeys(p, logicalRoot, newTurnID, baseRoute)
-	}
-	if slotIdx >= 0 && slotIdx < len(s.TurnSlots) {
-		if sl := s.TurnSlots[slotIdx]; sl != nil && (oldTurnID == "" || strings.EqualFold(sl.LastTurnID, oldTurnID)) {
-			sl.LastTurnID = newTurnID
-		}
-	}
-	s.storeLineageKeys(slotIdx, rootTurnID, contExp, nowMs, newTurnID, rootTurnID, logicalRoot)
-	s.recordTurnIDRewrite(p, p.TurnID, newTurnID, rootTurnID, contExp, nowMs)
 }
 
 func (s *AccountPoolState) recordTurnIDRewrite(p PoolResolveParams, origTurn, finalTurn, rootTurn string, contExp, nowMs int64) {

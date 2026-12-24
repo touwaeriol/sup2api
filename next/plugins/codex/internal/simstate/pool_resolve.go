@@ -192,14 +192,6 @@ func (s *AccountPoolState) canSatisfySessionRouteL1(p PoolResolveParams, thrKey 
 	}
 	resolvedID := s.lookupLiveRouteThreadID(thrKey, "", p.Cfg.SessionPoolSize, p.NowMs)
 	if resolvedID == "" {
-		if parentThr := s.activeCrossThreadBorrowParent(p); parentThr != "" {
-			subKey := "sub_thr:" + cmp.Or(thrKey, p.TurnID, "sub")
-			if s.hasLiveSessionRoute(subKey, parentThr, 0, p.NowMs) {
-				resolvedID = s.SessionRoutes[subKey].ID
-			}
-		}
-	}
-	if resolvedID == "" {
 		return false
 	}
 	return (!p.ClaimFirstTurn || s.isThreadFirstTurnClaimed(resolvedID)) &&
@@ -217,7 +209,7 @@ func (s *AccountPoolState) Resolve(p PoolResolveParams) (decision PoolDecision, 
 	thrLogical := cmp.Or(p.LogicalThreadID, p.RawClientThreadUUID)
 	candThreadUUID := cmp.Or(p.RawClientThreadUUID, p.LogicalThreadID)
 
-	pooledParent, newlyAllocSlotIdx := s.assignSessionTarget(p, thrLogical, candThreadUUID, allowThreadUUID, &decision, &dirty)
+	pooledParent := s.assignSessionTarget(p, thrLogical, candThreadUUID, allowThreadUUID, &decision, &dirty)
 	if decision.ParentThreadID != "" && (decision.ThreadID == "" || strings.EqualFold(decision.ThreadID, decision.ParentThreadID)) {
 		childDepth := max(decision.SubagentDepth, s.threadSubagentDepth(decision.ParentThreadID)+1)
 		decision.SubagentDepth = childDepth
@@ -245,7 +237,7 @@ func (s *AccountPoolState) Resolve(p PoolResolveParams) (decision PoolDecision, 
 		return decision, dirty || ch
 	}
 
-	s.assignTurnTarget(p, thrLogical, pooledParent, allowPassthrough, newlyAllocSlotIdx, &decision, &dirty)
+	s.assignTurnTarget(p, pooledParent, allowPassthrough, &decision, &dirty)
 	claimed, ch := s.touchDispatchedThread(decision.ThreadID, p.NowMs, !p.isAuxHelper(), p.ClaimFirstTurn)
 	decision.ClaimedFirstTurn = claimed
 	decision.TurnIDMap = s.snapshotTurnIDMap(p.NowMs)

@@ -98,17 +98,17 @@ func (v *Verifier) Name() manifest.LocalizedText {
 // Models are the models of the built-in reference bank.
 func (v *Verifier) Models() []string { return slices.Clone(v.models) }
 
-// Verify sends Challenges challenges at once, replenishes missing slots with
-// fresh challenges concurrently up to MaxRetries times, and judges the
-// answers (verifier.Judge). Three valid answers judge with calibrated
-// confidence; fewer than three after retries judge by the top-ranked model
-// as a partial match and say why the others failed; none valid is an error.
+// Verify sends Challenges challenges serially, replenishes missing slots with
+// fresh challenges up to MaxRetries times, and judges the answers
+// (verifier.Judge). Three valid answers judge with calibrated confidence; fewer
+// than three after retries judge by the top-ranked model as a partial match and
+// say why the others failed; none valid is an error.
 func (v *Verifier) Verify(ctx context.Context, claimedModel string, probe verifier.ProbeFunc) (verifier.Verdict, error) {
 	data, err := v.data()
 	if err != nil {
 		return verifier.Verdict{}, err
 	}
-	generated, err := lmfpd.GenerateChallenges(Challenges)
+	generated, err := generateChallenges(Challenges)
 	if err != nil {
 		return verifier.Verdict{ReferenceVersion: data.BuiltAt}, err
 	}
@@ -152,16 +152,18 @@ func (s *slot) probeOne(ctx context.Context, analyzer Analyzer, ch lmfpd.Challen
 	s.sample.Attempts = append(s.sample.Attempts, att)
 }
 
-// send probes every challenge at once, then replenishes slots that did not
-// yet produce a valid answer (and did not fail permanently) with fresh
-// challenges concurrently, up to MaxRetries waves.
+// send probes every challenge serially so a single account never experiences
+// concurrent probe bursts, then replenishes slots that did not yet produce a
+// valid answer (and did not fail permanently) with fresh challenges up to
+// MaxRetries waves.
 func (v *Verifier) send(ctx context.Context, analyzer Analyzer, generated []lmfpd.Challenge, probe verifier.ProbeFunc) (verifier.Trace, []lmfpd.Output) {
 	slots := make([]slot, len(generated))
-	var wg sync.WaitGroup
 	for i, ch := range generated {
-		wg.Go(func() { slots[i].probeOne(ctx, analyzer, ch, probe) })
+		slots[i].probeOne(ctx, analyzer, ch, probe)
+		if ctx.Err() == context.Canceled {
+			break
+		}
 	}
-	wg.Wait()
 
 	for retry := 1; retry <= MaxRetries && canRetry(ctx); retry++ {
 		var pending []int
@@ -181,15 +183,16 @@ func (v *Verifier) send(ctx context.Context, analyzer Analyzer, generated []lmfp
 		if !canRetry(ctx) {
 			break
 		}
-		fresh, err := lmfpd.GenerateChallenges(len(pending))
+		fresh, err := generateChallenges(len(pending))
 		if err != nil {
 			break
 		}
 		for j, idx := range pending {
-			ch := fresh[j]
-			wg.Go(func() { slots[idx].probeOne(ctx, analyzer, ch, probe) })
+			if !canRetry(ctx) {
+				break
+			}
+			slots[idx].probeOne(ctx, analyzer, fresh[j], probe)
 		}
-		wg.Wait()
 	}
 
 	trace := verifier.Trace{Samples: make([]verifier.Sample, len(slots))}
