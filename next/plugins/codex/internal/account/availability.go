@@ -71,13 +71,22 @@ func (s *Service) evaluateCandidateAvailability(
 
 	policy := s.ResolvePolicy(id)
 	if full7d {
-		if _, ok := qualifiesForAutoReset(policy, w7d.Utilization, w7d.ResetsAtUnix, nowUnix); ok {
-			if !hasAR || !ar.blocksCycleClaim(w7d.ResetsAtUnix, nowUnix) {
-				if s.MaybeTriggerAutoReset(ctx, id, w7d.ResetsAtUnix) == autoResetStateInflight {
-					return availabilityAnswer(c, pluginv1.ModelAvailability_UNAVAILABLE, availReasonResetInflight, nowUnix+inflightMultiRetrySec)
-				}
+		_, qualified := qualifiesForAutoReset(policy, w7d.Utilization, w7d.ResetsAtUnix, nowUnix)
+		if qualified && (!hasAR || !ar.blocksCycleClaim(w7d.ResetsAtUnix, nowUnix)) {
+			rec, _ := s.triggerOrInspectAutoReset(ctx, id, w7d.ResetsAtUnix, s.now().Unix())
+			if rec.State == autoResetStateInflight {
+				return availabilityAnswer(c, pluginv1.ModelAvailability_UNAVAILABLE, availReasonResetInflight, nowUnix+inflightMultiRetrySec)
+			}
+			// The claim read a record this node had not seen (lost broadcast, negative cache): judge the
+			// windows by it. Without one (KV failure) the first verdict stands.
+			if rec.State != "" {
+				w5h, w7d = s.effectiveCandidateWindows(id, c.GetQuota(), rec, true, nowUnix)
+				full5h, full7d = isWindowFull(w5h, nowUnix), isWindowFull(w7d, nowUnix)
 			}
 		}
+	}
+	if !full5h && !full7d {
+		return availabilityAnswer(c, pluginv1.ModelAvailability_AVAILABLE, "", 0)
 	}
 
 	blockingResetUnix := int64(0)

@@ -239,6 +239,13 @@ func personaTelemetryHash(p persona.Persona) string {
 	return codexprim.ShortSHA256Hex(raw, 16)
 }
 
+// needsColdBoot reports whether any cold-boot step is outstanding. The owner tick dispatches on it and
+// WakeOrUpdate wakes on it, so an owner that took over a fully booted account is not woken per request.
+func (st *ClientState) needsColdBoot(nowMs int64) bool {
+	return st.PendingFlushPersona != nil || !st.BootCompleted || nowMs >= st.AccountsCheckDueMs ||
+		st.LastModelsMs == 0 || !st.SettingsFetched || (persona.IsManagedConfigPlan(st.PlanType) && st.LastBundleMs == 0)
+}
+
 func (st *ClientState) resetProcessResidency() {
 	st.BootCompleted, st.ProcessStartRecorded, st.SettingsFetched = false, false, false
 	st.SettingsFetchedGen, st.ProcessResidentUntilMs = 0, 0
