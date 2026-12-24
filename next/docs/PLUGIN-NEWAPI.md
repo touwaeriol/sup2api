@@ -18,6 +18,7 @@
 |---|---|---|
 | 站点地址（`base_url`） | 是 | 站点根地址，如 `https://your-new-api.example.com`；按填写的保存。地址已以 `/v1` 或 `/v1beta` 结尾时不再重复添加：请求时先去掉这一段（只去一段），再拼各协议和余额查询的完整路径，所以站点本身在 `/v1` 之下时填 `…/v1/v1`；`%2F` 等转义原样保存、原样发出 |
 | API Key（`api_key`） | 是 | 站点的令牌，任意非空字符串（保存时去掉首尾空白）；加密保存 |
+| 支持 count_tokens（`count_tokens`） | 否 | 默认开启。站点没有 `/v1/messages/count_tokens` 时关闭：计数请求改由组内其他账号服务，没有时返回 404；不影响 Messages，Gemini `countTokens` 改为本地估算（CONTRACTS §176） |
 
 - 地址由运营方填，插件不声明 `guardedSettings`、`externalServices`：转发和余额请求只能发往账号自己的 `base_url` 主机（§112.17 的主机规则）。这是"可自定义上游"的类型（`custom_upstream` 为真）：**只有 own 级权限的用户**新建或改地址时需要 `account:relay`（CONTRACTS §21.3.1，与 relay 插件相同）；全部级的账号管理员不受这条限制。
 - 默认模型：不写（站点没有固定的模型表，账号默认服务所有模型）。用"拉取模型"读站点的 `GET /v1/models`（Bearer，取 `data[].id`）。
@@ -29,10 +30,10 @@
 |---|---|---|
 | openai | 全部：`/v1/chat/completions`、`/v1/responses`（含 WebSocket）、`/v1/embeddings`、`/v1/images/generations`、`/v1/images/edits` | 生图两条都只收 JSON 请求体；multipart 形式的 edits 在网关就以 400 拒绝 |
 | anthropic | 全部：`/v1/messages`、`/v1/messages/count_tokens` | 站点的 count_tokens 不计费，转发照常 |
-| gemini | `generateContent`、`streamGenerateContent` | 不含 `countTokens`：New API 对它直接回 404；这个协议由核心本地估算（§88.2） |
+| gemini | `generateContent`、`streamGenerateContent` | 不含 `countTokens`：New API 对它直接回 404；核心把它转换成 Anthropic 计数发给站点，转换或上游失败、或账号关闭了 count_tokens 开关时本地估算（CONVERT-MATRIX §8） |
 | typesafe | `/v1/systemone` | 平台由 TypeSafe 插件声明（D15）。TypeSafe 插件没启用时这个协议不存在（注册表每次换代记一条警告，`/v1/systemone` 404）；启用后，上游站点自己也要装了 TypeSafe 扩展才有这个接口，否则请求得到站点的 404 原样返回 |
 
-参考实现是 touwaeriol/new-api 的 `codingplus` 分支（我们的站点所用）：它注册了 `GET /v1/responses`（Responses WebSocket）和 `POST /v1/messages/count_tokens`（按渠道设置转发上游或本地估算，不计费）。上游 New API 没有这两条，回 404 `Invalid URL`、不换号；接这类站点的账号用协议绑定关掉 `openai.responses_ws` 和 `anthropic.count_tokens`（§110.4）。
+参考实现是 touwaeriol/new-api 的 `codingplus` 分支（我们的站点所用）：它注册了 `GET /v1/responses`（Responses WebSocket）和 `POST /v1/messages/count_tokens`（按渠道设置转发上游或本地估算，不计费）。上游 New API 没有这两条，回 404 `Invalid URL`、不换号；接这类站点时，用协议绑定关掉 `openai.responses_ws`（§110.4），在账号上关掉“支持 count_tokens”开关（§176；计数协议跟随 Messages，协议绑定关不掉它）。
 
 - 新建账号的 `protocols` 为 `null`：上表的协议全部开放（以后新增的也自动开放）。上游令牌只开通了某些协议（例如它的分组里只有 Claude 渠道）时，在账号编辑器"协议与模型"的卡片一选"指定"、只勾真正能用的协议；被绑定排除的协议在调度时就不会选到这个账号，也不会发请求（§110.4）。需要某个模型只在某些协议下提供时用卡片二（`model_protocols`）。
 - 上游不支持某个协议时，后果按该协议预设的失败分类（D20）：400 / 404 原样返回客户端、账号不受影响；5xx 换号并短暂冷却；401 / 403 停用账号。New API 对"分组里没有这个模型的渠道"回什么状态码未核实。
@@ -66,8 +67,8 @@
 ## 6. 已知限制
 
 - 无限额令牌在站点没开"允许查询用户额度"时显示"不限"，看不到用户真实余额。
-- Gemini 的 `countTokens` 不转发，按本地估算。
-- 上游 New API（不是 `codingplus` 分支）没有 Responses WebSocket 和 Anthropic `count_tokens`，接这类站点要用协议绑定关掉这两个协议（第 3 节）。
+- Gemini 的 `countTokens` 不原样转发，经 Anthropic 计数转换或本地估算（第 3 节）。
+- 上游 New API（不是 `codingplus` 分支）没有 Responses WebSocket 和 Anthropic `count_tokens`，接这类站点要用协议绑定关掉前者，在账号上关掉“支持 count_tokens”开关（第 3 节）。
 - 生图只收 JSON 请求体。
 - TypeSafe 的转发取决于两件事：本平台装了并启用 TypeSafe 插件、上游站点装了 TypeSafe 扩展。
 - 上游令牌能用哪些协议插件看不出来，要运营方用协议绑定收窄；站点对"不支持"回 403 时会误停用账号，这种情况先用协议绑定关掉，或用故障策略（§58）改写分类。

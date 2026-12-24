@@ -90,9 +90,7 @@ func (o *OwnerSupervisor) loadOwnerTickState(ctx context.Context, accountID int6
 }
 
 func (o *OwnerSupervisor) maybeDispatchOwnerColdBoot(w *accountWorker, st ClientState, auth accountAuthSnapshot, nowMs int64) {
-	needColdBoot := st.PendingFlushPersona != nil || !st.BootCompleted || nowMs >= st.AccountsCheckDueMs ||
-		st.LastModelsMs == 0 || !st.SettingsFetched || (persona.IsManagedConfigPlan(st.PlanType) && st.LastBundleMs == 0)
-	if !needColdBoot || auth.AccessToken == "" {
+	if !st.needsColdBoot(nowMs) || auth.AccessToken == "" {
 		return
 	}
 	dispatchBoot := false
@@ -106,8 +104,12 @@ func (o *OwnerSupervisor) maybeDispatchOwnerColdBoot(w *accountWorker, st Client
 		return
 	}
 	stCopy, acctID := st, w.accountID
-	o.sender.EnqueueHTTP(acctID, func() { bootAuth.zero() }, func(sctx context.Context) {
+	o.sender.EnqueueHTTP(acctID, func() {
+		bootAuth.zero()
+		o.resetBootDispatched(acctID)
+	}, func(sctx context.Context) {
 		defer bootAuth.zero()
+		defer o.resetBootDispatched(acctID)
 		o.runColdBootHandshakes(sctx, acctID, bootAuth, stCopy)
 	})
 }

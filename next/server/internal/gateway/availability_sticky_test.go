@@ -430,8 +430,8 @@ func TestNodeLevelAvailabilityCache(t *testing.T) {
 
 // When a plugin transitions an account to UNAVAILABLE in memory/KV within the
 // same Unix second before account_quotas.Revision updates, a 200ms pool-cache
-// admission does NOT short-circuit guardAvailability: the chosen account is
-// verified live, evicted from the cache immediately on denial, and failed over.
+// admission is not trusted: the chosen account is verified live before it is
+// attempted, evicted from the cache immediately on denial, and passed over.
 func TestAvailabilityCacheGuardVerifiesLiveAndEvictsOnDenial(t *testing.T) {
 	e := newEnv(t)
 	now := time.Unix(700_000, 0)
@@ -471,18 +471,18 @@ func TestAvailabilityCacheGuardVerifiesLiveAndEvictsOnDenial(t *testing.T) {
 	}
 	p.mu.Unlock()
 
-	// Request 2 hits pool cache (0 pool RPCs), picks account 1, guardAvailability
-	// catches UNAVAILABLE via live RPC, evicts account 1, and fails over to account 2.
+	// Request 2 hits pool cache (0 pool RPCs), picks account 1, the live check
+	// catches UNAVAILABLE, evicts account 1, and account 2 takes the only attempt.
 	r = e.messages(body(testModel, false))
 	require.Equal(t, 200, r.status, string(r.body))
 	rec = e.record()
 	require.NotNil(t, rec.AccountID)
 	require.Equal(t, int64(2), *rec.AccountID)
-	require.Equal(t, 2, rec.Attempts)
+	require.Equal(t, 1, rec.Attempts)
 	require.Equal(t, []string{"acc-1", "acc-2"}, e.up.keys(), "exhausted acc-1 must not receive Request 2 upstream")
 
 	p.mu.Lock()
-	require.Len(t, p.calls, 2, "guard RPC on acc-1 (denied + evicted) then guard RPC on acc-2 (admitted)")
+	require.Len(t, p.calls, 2, "live RPC on acc-1 (denied + evicted) then live RPC on acc-2 (admitted)")
 	require.Len(t, p.calls[0].Candidates, 1)
 	require.Equal(t, int64(1), p.calls[0].Candidates[0].AccountId)
 	require.Len(t, p.calls[1].Candidates, 1)

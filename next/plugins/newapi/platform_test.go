@@ -217,7 +217,7 @@ func TestBalance(t *testing.T) {
 		"code false":           {`{"code":false,"message":"令牌无效","data":null}`, &pluginv1.BalanceResult{ErrorType: transient, ErrorMessage: "token usage refused: 令牌无效 / 站点拒绝查询令牌额度"}},
 	} {
 		var seen []*pluginv1.BalanceRequest
-		got, err := h.Balance(context.Background(), account(`{"base_url":"`+site+`/v1"}`), answers(map[string]string{tokenURL: c.token}, &seen))
+		got, err := h.Balance(context.Background(), account(`{"base_url":"`+site+`/v1","count_tokens":false}`), answers(map[string]string{tokenURL: c.token}, &seen))
 		if err != nil || got.String() != c.want.String() {
 			t.Errorf("%s: %v %v, want %v", name, got, err, c.want)
 		}

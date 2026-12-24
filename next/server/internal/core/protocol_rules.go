@@ -35,9 +35,8 @@ type ProtocolRules struct {
 	models map[string][]string
 	other  []string
 	listed bool
-	// closed are protocols explicitly closed by an account setting even when
-	// their family generation protocol is open (e.g. "anthropic.count_tokens"
-	// when settings.count_tokens is false).
+	// closed are protocols the account's settings turn off, even when their
+	// family generation protocol is open (AccountTypeBinding.SwitchedOff).
 	closed []string
 }
 

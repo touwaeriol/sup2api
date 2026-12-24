@@ -96,7 +96,8 @@ type Service struct {
 
 	// groups and accounts are the directory snapshots (snapshot.Map):
 	// read again in the background every snapshotTTL, dropped by
-	// account:changed (invalidateDirectory).
+	// account:changed (invalidateDirectory) and by a plugin generation
+	// switch (pluginsChanged).
 	groups   *snapshot.Map[int64, groupSnap]
 	accounts *snapshot.Map[int64, *core.Account] // nil: no live account
 
@@ -145,7 +146,7 @@ var _ core.AccountDirectory = (*Service)(nil)
 func New(d Deps) *Service {
 	s := &Service{d: d, touched: map[int64]time.Time{}}
 	s.groups = snapshot.NewMap("account groups", snapshotTTL, func(ctx context.Context, id int64) (groupSnap, error) {
-		return readGroupSnap(store.G(ctx, s.d.DB.Gorm), id)
+		return readGroupSnap(store.G(ctx, s.d.DB.Gorm), s.gen(), id)
 	})
 	s.accounts = snapshot.NewMap("accounts", snapshotTTL, s.readAccount)
 	s.cooldowns = snapshot.NewShared(snapshot.LiveAge, s.readCooldowns)
@@ -213,9 +214,9 @@ func (s *Service) RegisterRoutes(r *httpapi.Router) {
 // Run subscribes to account:changed, flushes last_used_at every 10 s, writes
 // passive quota samples and keeps the quota mirror loaded until ctx is done.
 func (s *Service) Run(ctx context.Context) {
+	defer s.watchChanges(ctx)()
 	go s.quota.run(ctx)
 	go s.runQuotaMirror(ctx)
-	defer s.watchChanges(ctx)()
 	tk := time.NewTicker(flushInterval)
 	defer tk.Stop()
 	for {
@@ -240,6 +241,9 @@ func (s *Service) Run(ctx context.Context) {
 // lost) and plugin generation switches. The returned func unsubscribes.
 func (s *Service) watchChanges(ctx context.Context) (cancel func()) {
 	var cancels []func()
+	if s.d.Registry != nil {
+		cancels = append(cancels, s.d.Registry.OnChange(func(core.Generation) { s.pluginsChanged(ctx) }))
+	}
 	if s.d.Bus != nil {
 		cancels = append(cancels, s.d.Bus.Subscribe(core.ChannelAccountChanged, s.onAccountChanged))
 		if r, ok := s.d.Bus.(core.BusReconnects); ok {
@@ -248,9 +252,6 @@ func (s *Service) watchChanges(ctx context.Context) (cancel func()) {
 				s.invalidateQuota(0)
 			}))
 		}
-	}
-	if s.d.Registry != nil {
-		cancels = append(cancels, s.d.Registry.OnChange(func(core.Generation) { s.pluginsChanged(ctx) }))
 	}
 	return func() {
 		for _, c := range cancels {
@@ -278,12 +279,16 @@ func (s *Service) onAccountChanged(payload []byte) {
 // whose trigger starts new quota generations is committed.
 var pluginsDelay = 2 * time.Second
 
-// pluginsChanged follows a plugin generation switch: the quota generations
-// of the accounts of a plugin whose status or version changed are replaced
+// pluginsChanged follows a plugin generation switch. The directory snapshots
+// go: their protocol rules follow what the account types declared
+// (protocolSwitches), and a load begun under the generation before is not
+// kept. So do the mirrored quota snapshots: the quota generations of the
+// accounts of a plugin whose status or version changed are replaced
 // by a trigger, without an account:changed message; and the account types
 // declaring modelAvailability may have changed (plugins start after Run, so
 // this is also what loads the mirror at boot).
 func (s *Service) pluginsChanged(ctx context.Context) {
+	s.invalidate()
 	m := s.quotas()
 	m.invalidate(0)
 	m.reloadSoon()

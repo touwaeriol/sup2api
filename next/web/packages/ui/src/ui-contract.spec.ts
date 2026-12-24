@@ -13,14 +13,15 @@ describe('host UI 4 contract', () => {
     expect('STabLayout' in ui).toBe(false)
     expect('TabBar' in ui).toBe(false)
   })
-  it('rejects plugins built for UI 3 or older and accepts ^4.0 to ^4.5', () => {
-    expect(HOST_UI_VERSION).toBe('4.5.0')
+  it('rejects plugins built for UI 3 or older and accepts ^4.0 to ^4.6', () => {
+    expect(HOST_UI_VERSION).toBe('4.6.0')
     expect(satisfiesRange(HOST_UI_VERSION, '^4.1')).toBe(true)
     expect(satisfiesRange(HOST_UI_VERSION, '^4.2')).toBe(true)
     expect(satisfiesRange(HOST_UI_VERSION, '^4.3')).toBe(true)
     expect(satisfiesRange(HOST_UI_VERSION, '^4.4')).toBe(true)
     expect(satisfiesRange(HOST_UI_VERSION, '^4.5')).toBe(true)
-    expect(satisfiesRange(HOST_UI_VERSION, '^4.6')).toBe(false)
+    expect(satisfiesRange(HOST_UI_VERSION, '^4.6')).toBe(true)
+    expect(satisfiesRange(HOST_UI_VERSION, '^4.7')).toBe(false)
     for (const range of ['^1.0', '^2.0', '^3.0', '^3.20']) expect(satisfiesRange(HOST_UI_VERSION, range), range).toBe(false)
     expect(satisfiesRange(HOST_UI_VERSION, '^4.0')).toBe(true)
     expect(satisfiesRange('3.20.0', '^4.0')).toBe(false)
@@ -105,6 +106,14 @@ describe('host UI 4 contract', () => {
     expect(readme).toContain('（UI SDK 4.5）')
     expect(readme).toContain('hostUICompat: "^4.5"')
     expect(readme).toContain('`component`')
+  })
+  it('documents the countTokens switch and defaultOn switch fields on account forms (UI 4.6)', () => {
+    expect(readme).toContain('（UI SDK 4.6）')
+    expect(readme).toContain('hostUICompat: "^4.6"')
+    expect(readme).toContain('`ExtraField.defaultOn`')
+    expect(readme).toContain('`createApiKeyForm({ countTokens: true })`')
+    expectTypeOf<ui.ApiKeyFormSpec['countTokens']>().toEqualTypeOf<boolean | undefined>()
+    expectTypeOf<ui.ExtraField['defaultOn']>().toEqualTypeOf<boolean | undefined>()
   })
   it('exports the horizontal clip probe the permission matrix uses (UI 3.16)', () => {
     expect(ui.useScrollClip).toBeDefined()

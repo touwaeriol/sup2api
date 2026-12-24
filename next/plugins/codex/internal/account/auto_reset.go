@@ -30,29 +30,32 @@ func (s *Service) MaybeTriggerAutoReset(ctx context.Context, id, reset7dUnix int
 	if s == nil {
 		return ""
 	}
-	st, _ := s.triggerOrInspectAutoReset(ctx, id, reset7dUnix, s.now().Unix())
-	return st
+	rec, _ := s.triggerOrInspectAutoReset(ctx, id, reset7dUnix, s.now().Unix())
+	return rec.State
 }
 
-func (s *Service) triggerOrInspectAutoReset(ctx context.Context, id, reset7dUnix, nowUnix int64) (state string, suppressDisable bool) {
+// triggerOrInspectAutoReset claims and starts a reset, or returns the record that blocked the claim as
+// just read from KV. The record is zero when nothing was claimed or read (unqualified, KV failure, shutdown).
+// The bool reports whether a concurrent usage-limit 429 must not disable the account.
+func (s *Service) triggerOrInspectAutoReset(ctx context.Context, id, reset7dUnix, nowUnix int64) (autoResetRecord, bool) {
 	if s == nil || id <= 0 || s.host() == nil || s.shuttingDown.Load() {
-		return "", false
+		return autoResetRecord{}, false
 	}
 	policy := s.ResolvePolicy(id)
 	remDays, ok := qualifiesForAutoReset(policy, 100, reset7dUnix, nowUnix)
 	if !ok {
-		return "", false
+		return autoResetRecord{}, false
 	}
 
 	if s.localResetFlight(id) != nil {
-		return autoResetStateInflight, true
+		return autoResetRecord{State: autoResetStateInflight}, true
 	}
 
 	rec, claimed := s.tryClaimAutoReset(ctx, id, reset7dUnix, nowUnix)
 	if !claimed {
 		suppress := rec.activeInflight(nowUnix) ||
 			(sameResetCycle(rec.CycleResetAt, reset7dUnix) && rec.inPostDoneGrace(nowUnix))
-		return rec.State, suppress
+		return rec, suppress
 	}
 	doneCh := s.registerLocalResetFlight(id)
 	if !s.goBackground(func(bctx context.Context) {
@@ -60,9 +63,9 @@ func (s *Service) triggerOrInspectAutoReset(ctx context.Context, id, reset7dUnix
 		s.runAutoResetWorker(bctx, id, rec, remDays)
 	}) {
 		s.finishLocalResetFlight(id, doneCh)
-		return "", false
+		return autoResetRecord{}, false
 	}
-	return autoResetStateInflight, true
+	return rec, true
 }
 
 func (s *Service) tryClaimAutoReset(ctx context.Context, id, reset7dUnix, nowUnix int64) (autoResetRecord, bool) {

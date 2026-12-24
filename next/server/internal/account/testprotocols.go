@@ -25,13 +25,14 @@ type testProtocolSet struct {
 // testProtocols is the set of account a; explicit when the request names
 // the model.
 func (s *Service) testProtocols(a *row, explicit bool) testProtocolSet {
-	tp := testProtocolSet{rules: a.protocolBinding().compile(), endpoints: map[string]core.EndpointTarget{}, cross: map[string]bool{}}
 	g := s.gen()
+	b := a.protocolBinding(g)
+	tp := testProtocolSet{rules: b.compile(), endpoints: map[string]core.EndpointTarget{}, cross: map[string]bool{}}
 	if g == nil {
 		return tp
 	}
 	bt, _ := s.accountType(a.PluginKey, a.Type)
-	for _, sp := range a.protocolBinding().servedProtocols(typeProtocols(g, bt, s.d.Converters)) {
+	for _, sp := range b.servedProtocols(typeProtocols(g, bt, s.d.Converters)) {
 		if core.CountTokensFamily(sp.Protocol) != "" {
 			continue
 		}

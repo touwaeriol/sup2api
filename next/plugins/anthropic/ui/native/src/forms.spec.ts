@@ -28,7 +28,7 @@ describe('AnthropicKeyForm', () => {
     expect(w.findAll('label').map((l) => l.text()).filter(Boolean)).toEqual(['API key*', 'Base URL', 'Support count_tokens'])
     expect(control(w, LABELS.api_key).attributes('placeholder')).toBe('sk-ant-...')
     expect(control(w, LABELS.base_url).attributes('placeholder')).toBe(messages.en.baseUrl.placeholder)
-    for (const help of [messages.en.apiKey.help, messages.en.baseUrl.help, messages.en.countTokens.help]) expect(w.text()).toContain(help)
+    for (const help of [messages.en.apiKey.help, messages.en.baseUrl.help, 'Turn off when the upstream does not implement this endpoint.']) expect(w.text()).toContain(help)
     // The official address, offered as a preset.
     expect(w.findAll('datalist option').map((o) => o.attributes('value'))).toEqual(['https://api.anthropic.com'])
   })

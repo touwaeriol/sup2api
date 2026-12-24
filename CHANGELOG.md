@@ -8,6 +8,25 @@
 
 开发完成、尚未上线的改动。发布时改成发布日期的一节，补上提交、实际版本号和发布过程。
 
+### 核心 0.3.28（未发布；无迁移，可滚动；内置插件 anthropic 0.6.4、newapi 0.3.2、sub2api 0.3.2、codex 0.8.10，商店插件 relay 0.6.3；界面包 4.6.0，插件协议 4、Host API 11 不变）
+
+#### “支持 count_tokens”开关扩展到 New API、Sub2API 和中转账号
+
+- **四种账号都能关闭计数**（CONTRACTS §176；`anthropic` 0.6.3 → **0.6.4**、`relay` 0.6.2 → **0.6.3**、`newapi` 0.3.1 → **0.3.2**、`sub2api` 0.3.1 → **0.3.2**，`hostCompat` 都改为 `>=0.3.28 <0.4.0`）：站点没有 `/v1/messages/count_tokens` 时，在账号上关掉“支持 count_tokens”。计数请求改由同分组其他账号服务，没有时返回 404；`/v1/messages` 不受影响，sub2api 的 Gemini `countTokens` 照常转发。默认开启，已保存的账号不用改，anthropic 账号已有的设置继续生效。
+- **清单新增 `accountTypes[].platforms[].protocolSwitches`**：由账号类型声明哪个设置字段关闭哪个计数协议，核心按声明执行，删除了写死的 `anthropic` 插件名和设置键名。插件启用、停用、升级后，调度快照立即按新的声明判断。
+- **界面**：账号详情的端点列表只按服务端返回的开放协议显示，关闭计数后计数端点标为“未开放”（之前仍显示开放）。界面包 4.6.0 的 `createApiKeyForm` 新增 `countTokens` 和开关字段的 `defaultOn`。
+- **发布**：`relay` 不随核心内置，合进 `main` 后由 `plugin-release.yml` 发 Release `plugin-relay-v0.6.3`，再向 sup2api-plugin 的 `develop` 登记；它要求核心 0.3.28，先升级核心。
+- **回退**：核心退回 0.3.27 前先把这四个插件退回旧版本。退到不认识 `count_tokens` 的版本（anthropic 0.6.2、relay 0.6.2、newapi 0.3.1、sub2api 0.3.1 及更早）之前，先按 CONTRACTS §176.4 从账号设置里清掉这个键，否则这些账号再保存会被拒。
+
+#### 网关：解绑前现查，缓存放行的账号先复核再计入尝试
+
+- 修复会话绑定可能被过期的“账号不可用”结论误删、并误报 429/502 的问题；解绑前一律现查（CONTRACTS §18.2）。
+- 由 200 毫秒可用性缓存放行的账号，改为在计入尝试次数和写会话绑定之前先现查一次，不可用就直接换下一个，不再用掉唯一一次尝试，也不会把会话留在刚被拒绝的账号上。HTTP 与原生 WebSocket 首轮一致（CONTRACTS §44.7）。
+
+#### codex 0.8.10
+
+- **`codex` 0.8.9 → 0.8.10**（`PLUGIN-CODEX.md` 第 59.1 节，`hostCompat` 仍为 `>=0.3.21 <0.4.0`，无迁移，可直接退回 0.8.9 或 0.8.8）：值班协程唤醒节流在插件升级、节点重启或换节点接管后也生效，已完成冷启动的账号不再每个请求多读一次 `cli:state`，同时修复同节点冷启动完成后在途标志未复位导致常驻期或检查退避到期不重跑冷启动的问题；对端刚完成自动重置而广播丢失时，`CheckModelAvailability` 用抢占时读到的记录重新判断窗口，不再有一次请求被误判为用尽到周重置（不增加 KV 往返，KV 读失败时行为不变）。
+
 ### 商店插件补丁版本：用 x/net v0.64.0 重新打包（GO-2026-7051）与 guard 0.5.2 热路径优化（未发布；不随核心内置，核心版本不变）
 
 - **插件**：不在内置清单（`build-go.sh` 的 `BUILTIN_PLUGINS`、`BUILTIN_PLUGINS_INSTALL_ONLY`）里的 5 个插件，已发布的商店包（GitHub Release `plugin-<key>-v<版本>`）仍是 `golang.org/x/net` v0.60.0 构建；它们的 `go.mod`/`go.sum` 已是 v0.64.0，升补丁版本以便重新打包、登记：azure_openai 0.3.1 → **0.3.2**、bedrock 0.3.1 → **0.3.2**、guard 0.5.0 → **0.5.2**、relay 0.6.1 → **0.6.2**、vertex 0.3.1 → **0.3.2**（商店 `index-main`、`index-develop` 里最新分别是 azure_openai 0.3.1、bedrock 0.3.1、relay 0.6.1、vertex 0.3.1；guard 不在索引里，只发过 Release，最新 0.5.0）。其余 4 个插件自身代码、迁移、界面与 `hostCompat`（`>=0.3.0 <0.4.0`）都不变；guardtest 构建随之改为 `0.5.2-test`（e2e `guard.go`）。

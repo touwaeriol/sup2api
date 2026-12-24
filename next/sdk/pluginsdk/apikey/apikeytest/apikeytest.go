@@ -43,6 +43,8 @@ type Form struct {
 	BaseURL        string
 	RequireBaseURL bool
 	Fill           map[string]any
+	// Switches are the optional boolean fields of the type.
+	Switches []string
 }
 
 // Cases are the shared cases: each way api_key and base_url are refused, a
@@ -50,7 +52,8 @@ type Form struct {
 // accepted (spaces, non-ASCII, 4096 characters), the key and the URL trimmed
 // and the scheme lower-cased on save, and a base URL with a /v1 or an
 // escaped "/" saved as written. The other fields are Fill's; the key cases
-// carry the base URL.
+// carry the base URL. Each of Switches is accepted as a boolean, saved as
+// sent, and refused as anything else.
 func (f Form) Cases() []Case {
 	withKey := func(key any) map[string]any { return f.with(map[string]any{"api_key": key, "base_url": f.BaseURL}) }
 	withURL := func(url any) map[string]any { return f.with(map[string]any{"api_key": f.Key, "base_url": url}) }
@@ -94,6 +97,15 @@ func (f Form) Cases() []Case {
 		missingURL := withURL(nil)
 		delete(missingURL, "base_url")
 		cases = append(cases, refused("base_url missing", "base_url", missingURL), refused("base_url empty", "base_url", withURL("")))
+	}
+	for _, name := range f.Switches {
+		with := func(v any) map[string]any {
+			creds := withURL(f.BaseURL)
+			creds[name] = v
+			return creds
+		}
+		cases = append(cases, accepted(name+" on", with(true), with(true)), accepted(name+" off", with(false), with(false)),
+			refused(name+" a string", name, with("false")), refused(name+" a number", name, with(0)))
 	}
 	return cases
 }

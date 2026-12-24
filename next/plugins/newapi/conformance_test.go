@@ -35,7 +35,7 @@ func TestConformance(t *testing.T) {
 
 func conformanceCases() []conformance.Case {
 	account := &pluginv1.Account{Id: 1, Type: newapi.TypeAPIKey, CredentialsJson: `{"api_key":"sk-conformance-0123456789"}`,
-		SettingsJson: `{"base_url":"https://newapi.example.com"}`}
+		SettingsJson: `{"base_url":"https://newapi.example.com","count_tokens":false}`}
 	var cases []conformance.Case
 	add := func(protocol, endpoint, model, body string, stream bool) {
 		cases = append(cases, conformance.Case{Account: account, Body: []byte(body),

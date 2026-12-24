@@ -11,7 +11,8 @@ export function forms(t: (key: string) => string): Record<string, Component> {
   return {
     Sub2APIKeyForm: createApiKeyForm({
       baseUrl: { required: true, first: true, label: () => t('baseUrl.label'), placeholder: () => 'https://your-sub2api.example.com', help: () => t('baseUrl.help') },
-      apiKey: { placeholder: () => 'sk-...', help: () => t('apiKey.help') }
+      apiKey: { placeholder: () => 'sk-...', help: () => t('apiKey.help') },
+      countTokens: true
     })
   }
 }

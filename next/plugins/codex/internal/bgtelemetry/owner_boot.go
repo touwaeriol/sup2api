@@ -180,12 +180,10 @@ func (o *OwnerSupervisor) runColdBootHandshakes(ctx context.Context, accountID i
 	leaseCtx, cancelLease := o.deriveLeaseContext(ctx, o.lookupWorker(accountID))
 	defer cancelLease()
 	if !o.checkAccountBeforeBootStep(leaseCtx, nil, accountID) {
-		o.resetBootDispatched(accountID)
 		return
 	}
 	bootLH, gotBoot := o.store.TryAcquireLock(leaseCtx, LockNameBoot(accountID), o.bootLockTTL)
 	if !gotBoot {
-		o.resetBootDispatched(accountID)
 		return
 	}
 	defer func() { _ = bootLH.Release(ctx) }()
@@ -250,7 +248,6 @@ func (o *OwnerSupervisor) runColdBootHandshakes(ctx context.Context, accountID i
 	}
 	for _, step := range steps {
 		if !step() {
-			o.resetBootDispatched(accountID)
 			return
 		}
 	}
