@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{header, HeaderMap, HeaderName, HeaderValue, Method};
+use mini_moka::sync::Cache;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -32,8 +33,8 @@ pub(crate) use crate::header_order::{
 };
 pub(crate) use crate::net_policy::normalize_proxy_url;
 use crate::net_policy::{
-    build_redirect_policy, ensure_public_resolved_host, extract_private_proxy_domain_host,
-    validate_url_policy, GuardedDnsResolver,
+    build_redirect_policy, effective_reqwest_proxy_url, ensure_public_resolved_host,
+    extract_private_proxy_domain_host, validate_url_policy, GuardedDnsResolver,
 };
 use crate::scope::resolve_account_scope;
 use crate::turn_anchor::is_codex_responses_endpoint;
@@ -42,6 +43,9 @@ use crate::turn_anchor::is_codex_responses_endpoint;
 mod tests;
 
 const MAX_POOLED_CLIENTS: usize = 512;
+const MAX_TURN_POOLED_CLIENTS: u64 = 512;
+const GLOBAL_CLIENT_IDLE_TTL: Duration = Duration::from_secs(90);
+const TURN_CLIENT_IDLE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TlsBackend {
@@ -229,16 +233,51 @@ async fn validate_target_and_proxy(
     Ok(proxy)
 }
 
+fn extract_outbound_turn_id(headers: &HeaderMap) -> Option<String> {
+    if let Some(raw_tm) = headers
+        .get("x-codex-turn-metadata")
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_tm) {
+            if let Some(tid) = parsed
+                .get("turn_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(tid.to_string());
+            }
+        }
+    }
+    headers
+        .get("turn_id")
+        .or_else(|| headers.get("turn-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
 /// Account- and route-aware pure stateless HTTP client pool.
-#[derive(Default)]
 pub struct CodexHttpPool {
     clients: RwLock<HashMap<PoolKey, reqwest::Client>>,
+    turn_clients: Cache<(PoolKey, String), reqwest::Client>,
+}
+
+impl Default for CodexHttpPool {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CodexHttpPool {
     pub fn new() -> Self {
         Self {
             clients: RwLock::new(HashMap::new()),
+            turn_clients: Cache::builder()
+                .max_capacity(MAX_TURN_POOLED_CLIENTS)
+                .time_to_idle(TURN_CLIENT_IDLE_TTL)
+                .build(),
         }
     }
 
@@ -270,18 +309,11 @@ impl CodexHttpPool {
         guard.insert(key, client);
     }
 
-    fn get_or_build_client(
-        &self,
-        key: PoolKey,
+    fn build_reqwest_client(
+        key: &PoolKey,
         custom_certs: &[reqwest::Certificate],
-        cache_client: bool,
+        idle_timeout: Duration,
     ) -> Result<reqwest::Client, String> {
-        if cache_client {
-            if let Some(client) = self.lookup_cached_client(&key) {
-                return Ok(client);
-            }
-        }
-
         let allowed_private_proxy_host =
             extract_private_proxy_domain_host(key.proxy.as_deref(), key.allow_private_proxy);
         let mut builder = reqwest::Client::builder()
@@ -290,7 +322,7 @@ impl CodexHttpPool {
                 key.allow_private,
                 allowed_private_proxy_host.clone(),
             ))
-            .pool_idle_timeout(Duration::from_secs(90));
+            .pool_idle_timeout(idle_timeout);
 
         let resolver = Arc::new(GuardedDnsResolver {
             allow_private_upstream: key.allow_private,
@@ -299,7 +331,8 @@ impl CodexHttpPool {
 
         builder = match &key.proxy {
             Some(proxy_url) => {
-                let proxy = reqwest::Proxy::all(proxy_url)
+                let effective_proxy = effective_reqwest_proxy_url(proxy_url, key.allow_private);
+                let proxy = reqwest::Proxy::all(&effective_proxy)
                     .map_err(|e| format!("invalid proxy URL: {e}"))?;
                 builder.proxy(proxy).dns_resolver(resolver)
             }
@@ -314,13 +347,43 @@ impl CodexHttpPool {
             }
         }
 
-        let client = builder
+        builder
             .build()
-            .map_err(|e| format!("build reqwest client: {e}"))?;
+            .map_err(|e| format!("build reqwest client: {e}"))
+    }
+
+    fn get_or_build_client(
+        &self,
+        key: PoolKey,
+        custom_certs: &[reqwest::Certificate],
+        cache_client: bool,
+    ) -> Result<reqwest::Client, String> {
+        if cache_client {
+            if let Some(client) = self.lookup_cached_client(&key) {
+                return Ok(client);
+            }
+        }
+
+        let client = Self::build_reqwest_client(&key, custom_certs, GLOBAL_CLIENT_IDLE_TTL)?;
 
         if cache_client {
             self.store_cached_client(key, client.clone());
         }
+        Ok(client)
+    }
+
+    fn get_or_build_turn_client(
+        &self,
+        key: PoolKey,
+        turn_id: String,
+        custom_certs: &[reqwest::Certificate],
+    ) -> Result<reqwest::Client, String> {
+        let cache_key = (key, turn_id);
+        if let Some(client) = self.turn_clients.get(&cache_key) {
+            return Ok(client);
+        }
+        let client = Self::build_reqwest_client(&cache_key.0, custom_certs, TURN_CLIENT_IDLE_TTL)?;
+        self.turn_clients.insert(cache_key, client.clone());
         Ok(client)
     }
 
@@ -353,25 +416,33 @@ impl CodexHttpPool {
 
         let custom_ca = cached_custom_ca()?;
         let tls = Self::select_tls_backend(!custom_ca.is_empty());
-        let fresh_connection = is_responses_post
-            || parsed_url.path().trim_end_matches('/') == ACCOUNTS_CHECK_PATH
-            || is_models_request(&parsed_url)
-            || is_analytics_events_request(&parsed_url)
-            || is_auth_request(&parsed_url);
-        let cache_client = !spec.ephemeral && !fresh_connection;
-        let client = self.get_or_build_client(
-            PoolKey {
-                scope,
-                proxy,
-                tls,
-                custom_ca_hash: custom_ca.hash,
-                follow_redirects: spec.follow_redirects,
-                allow_private: spec.allow_private,
-                allow_private_proxy: spec.allow_private_proxy,
-            },
-            &custom_ca.certs,
-            cache_client,
-        )?;
+        let pool_key = PoolKey {
+            scope,
+            proxy,
+            tls,
+            custom_ca_hash: custom_ca.hash,
+            follow_redirects: spec.follow_redirects,
+            allow_private: spec.allow_private,
+            allow_private_proxy: spec.allow_private_proxy,
+        };
+        let client = if is_responses_post {
+            if !spec.ephemeral {
+                if let Some(turn_id) = extract_outbound_turn_id(&header_map) {
+                    self.get_or_build_turn_client(pool_key, turn_id, &custom_ca.certs)?
+                } else {
+                    self.get_or_build_client(pool_key, &custom_ca.certs, false)?
+                }
+            } else {
+                self.get_or_build_client(pool_key, &custom_ca.certs, false)?
+            }
+        } else {
+            let fresh_connection = parsed_url.path().trim_end_matches('/') == ACCOUNTS_CHECK_PATH
+                || is_models_request(&parsed_url)
+                || is_analytics_events_request(&parsed_url)
+                || is_auth_request(&parsed_url);
+            let cache_client = !spec.ephemeral && !fresh_connection;
+            self.get_or_build_client(pool_key, &custom_ca.certs, cache_client)?
+        };
 
         let ordered_headers =
             apply_endpoint_header_order(header_map, &parsed_url, is_responses_post);

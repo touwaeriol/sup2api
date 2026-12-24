@@ -11,9 +11,11 @@ import (
 	"time"
 
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
+	"github.com/Sub2API-Devs/sup2api/next/sdk/manifest"
 
 	"github.com/Sub2API-Devs/sup2api/next/plugins/modelcheck/internal/model"
 	"github.com/Sub2API-Devs/sup2api/next/plugins/modelcheck/internal/rules"
+	"github.com/Sub2API-Devs/sup2api/next/plugins/modelcheck/internal/verifier"
 )
 
 // probeDelay is how long a fake probe takes.
@@ -124,7 +126,8 @@ func TestBatchRunsConcurrently(t *testing.T) {
 		}
 	}
 
-	// Three models of 101 and one of 102: all four at once.
+	// Three models of 101 and one of 102: 101's three models run serially
+	// (maxAccount == 1) while 102 runs in parallel alongside 101 (maxInflight == 2).
 	e.putConfig(func(c *rules.Config) {
 		c.Accounts = map[string]rules.AccountOverride{"101": {Mode: rules.ModeCustom, Models: []string{"gpt-5", "o3", "gpt-4.1"}}}
 	})
@@ -132,9 +135,83 @@ func TestBatchRunsConcurrently(t *testing.T) {
 		t.Fatalf("queued %d", q)
 	}
 	l.reset()
-	if n, took := e.timed(); n != 4 || took < probeDelay || took >= 2*probeDelay || l.maxAccount != 3 || l.maxInflight != 4 {
+	if n, took := e.timed(); n != 4 || took < 3*probeDelay || took >= 4*probeDelay || l.maxAccount != 1 || l.maxInflight != 2 {
 		t.Fatalf("ran %d in %s, max per account %d, in flight %d", n, took, l.maxAccount, l.maxInflight)
 	}
+}
+
+// TestPerAccountSerialProbesAcrossModelsAndInteractiveModal proves that even
+// when a multi-probe verifier (sending 3 probes per model) runs multiple models
+// of the same account alongside interactive POST /probe requests and parallel
+// accounts, maxInFlightPerAccount stays strictly 1 while distinct accounts
+// probe concurrently.
+func TestPerAccountSerialProbesAcrossModelsAndInteractiveModal(t *testing.T) {
+	e := newEnv(t)
+	l := newLoad(e, 3)
+
+	// Override stubVerifier behavior via a 3-probe wrapper by issuing 3
+	// challenges per Verify call (even concurrently inside Verify) to verify
+	// both account-level and per-verify probe serialization.
+	multiVer := &concurrentTripleVerifier{}
+	e.p.verifiers.Register(multiVer)
+
+	e.putConfig(func(c *rules.Config) {
+		c.Groups = []rules.GroupRule{{GroupID: 9, Scope: rules.ScopeAll, Models: []string{"gpt-5", "o3", "gpt-4.1"}}}
+	})
+	if q := e.postRun(map[string]any{"account_ids": []int64{101, 102}}); q != 6 {
+		t.Fatalf("queued %d", q)
+	}
+	l.reset()
+
+	// Fire an interactive POST /probe on account 101 at the same time as the batch job.
+	var modalProbe probeItem
+	e.do("POST", "/probe", nil, probeBody{AccountID: 101, Model: "gpt-5"}, http.StatusOK, &modalProbe)
+
+	if n := e.runQueued(); n != 6 {
+		t.Fatalf("ran %d, want 6", n)
+	}
+	doneModal := waitProbe(t, e, 101, modalProbe.ID)
+	if doneModal.State != model.StateMatched {
+		t.Fatalf("modal probe = %+v", doneModal)
+	}
+	if l.maxAccount != 1 {
+		t.Fatalf("maxInFlightPerAccount = %d, want strictly 1", l.maxAccount)
+	}
+	if l.maxInflight < 2 {
+		t.Fatalf("maxInflight across distinct accounts = %d, want >= 2", l.maxInflight)
+	}
+}
+
+type concurrentTripleVerifier struct{}
+
+func (concurrentTripleVerifier) ID() string { return "ikale" }
+func (concurrentTripleVerifier) Name() manifest.LocalizedText {
+	return manifest.LocalizedText{"en": "Triple"}
+}
+func (concurrentTripleVerifier) Models() []string { return []string{"gpt-5", "o3", "gpt-4.1"} }
+func (concurrentTripleVerifier) Verify(ctx context.Context, claimed string, probe verifier.ProbeFunc) (verifier.Verdict, error) {
+	var wg sync.WaitGroup
+	errs := make([]error, 3)
+	samples := make([]verifier.Sample, 3)
+	for i := range 3 {
+		wg.Go(func() {
+			start := time.Now()
+			ans, err := probe(ctx, "1..355")
+			errs[i] = err
+			samples[i] = verifier.Sample{ExpectedCount: 300 + i, Attempts: []verifier.Attempt{verifier.NewAttempt(ans, err, time.Since(start))}}
+		})
+	}
+	wg.Wait()
+	trace := verifier.Trace{Samples: samples, ValidSamples: 3}
+	for _, err := range errs {
+		if err != nil {
+			return verifier.Verdict{Trace: trace, Message: err.Error()}, err
+		}
+	}
+	p := 0.95
+	v := verifier.Judge(claimed, []verifier.Ranked{{Model: claimed, Score: 3, Probability: &p}}, 3)
+	v.ReferenceVersion, v.Trace = "built", trace
+	return v, nil
 }
 
 // TestConfigIgnoresRounds: a configuration stored before 0.3.4 with
@@ -348,17 +425,19 @@ func TestNoDoubleStart(t *testing.T) {
 		t.Fatalf("%d probes, want 1 (the pair started twice)", n)
 	}
 
-	// A recheck marked while the run goes on is picked up again.
+	// A recheck marked while the run goes on (another account's probe blocks) is picked up again.
 	e.p.afterRunningRead = nil
+	newLoad(e, 2)
 	blocked := make(chan struct{})
+	probe2 := e.fh.ProbeAccountModelFunc
 	e.fh.ProbeAccountModelFunc = func(ctx context.Context, in *pluginv1.ProbeAccountModelRequest) (*pluginv1.ProbeAccountModelResponse, error) {
 		mu.Lock()
 		probes++
 		mu.Unlock()
-		if in.GetAccountId() == 101 && in.GetModel() == "o3" {
+		if in.GetAccountId() == 102 && in.GetModel() == "o3" {
 			<-blocked
 		}
-		return probe(ctx, in)
+		return probe2(ctx, in)
 	}
 	waitRunning := func(want string) {
 		t.Helper()
@@ -372,13 +451,13 @@ func TestNoDoubleStart(t *testing.T) {
 	e.putConfig(func(c *rules.Config) {
 		c.Groups = []rules.GroupRule{{GroupID: 9, Scope: rules.ScopeAll, Models: []string{"gpt-5", "o3"}}}
 	})
-	e.markRunning(101, "o3")
+	e.markRunning(102, "o3")
 	e.markRunning(101, "gpt-5")
 	done := e.runJob(context.Background())
-	waitRunning("101:o3") // gpt-5 done in this run, o3 blocked
+	waitRunning("102:o3") // 101:gpt-5 done in this run, 102:o3 blocked
 	time.Sleep(50 * time.Millisecond)
 	e.markRunning(101, "gpt-5") // rechecked in the same run
-	waitRunning("101:o3")
+	waitRunning("102:o3")
 	close(blocked)
 	if resp := <-done; resp.GetCount() != 3 || e.running() != "" {
 		t.Fatalf("second run = %+v, running %q", resp, e.running())
