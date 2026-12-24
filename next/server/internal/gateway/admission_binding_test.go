@@ -156,3 +156,49 @@ func TestRefusalAfterAnInternalFailureIsBusy(t *testing.T) {
 		})
 	}
 }
+
+// admissionLimiter runs before with the number of each admission asked for,
+// from 1.
+type admissionLimiter struct {
+	core.PickLimiter
+	before func(n int)
+	asked  []int64
+}
+
+func (l *admissionLimiter) Reserve(ctx context.Context, ref core.AccountRef, model, session string, tokens int64) (core.RateHold, bool, error) {
+	l.asked = append(l.asked, ref.ID)
+	l.before(len(l.asked))
+	return l.PickLimiter.Reserve(ctx, ref, model, session, tokens)
+}
+
+// The failure policy retries the account that failed, while concurrent requests
+// bind the session: first to an account this request left, then to a third. The
+// retry stays on its account and leaves their binding alone.
+func TestRetryLeavesAPeersBinding(t *testing.T) {
+	for name, build := range map[string]func(*testing.T, string) *sessionEnv{"http": httpSession, "websocket": wsSessionEnv} {
+		t.Run(name, func(t *testing.T) {
+			e := build(t, onFailureFailover)
+			p := testFailurePolicy()
+			p.MaxRetries, p.MaxWaitMS, p.Egress = 4, 5000, "account_configured"
+			rule := &p.RetryRules[0]
+			rule.Action, rule.SameAccountRetries, rule.ExhaustedAction, rule.Egress = failureRetry, 1, failureReset, "account_configured"
+			e.setFailurePolicy(p)
+			lim := &admissionLimiter{PickLimiter: newFakeLimiter()}
+			lim.before = func(n int) {
+				switch n {
+				case 3: // account 1 failed twice; 2 is asked now
+					_ = e.mr.Set(e.key, itoa(e.ids[0]))
+				case 4: // the retry on 2
+					_ = e.mr.Set(e.key, itoa(e.ids[2]))
+				}
+			}
+			e.gw.d.Limiter = lim
+			e.fail(e.ids[0], http.StatusBadGateway)
+			e.fail(e.ids[1], http.StatusBadGateway)
+			rec := e.assertServed(t, e.ids[2])
+			require.Equal(t, []int64{e.ids[0], e.ids[0], e.ids[1], e.ids[1], e.ids[2]}, lim.asked)
+			require.True(t, rec.StickyHit)
+			e.assertBound(t, e.ids[2])
+		})
+	}
+}

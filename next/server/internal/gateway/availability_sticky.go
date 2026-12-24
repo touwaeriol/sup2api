@@ -210,10 +210,11 @@ func (c *call) admitPicked(ref *core.AccountRef, release func()) (admitted bool,
 // request, and reports whether a concurrent request bound it elsewhere first.
 // This one then follows: ref gets back the tokens and the session it counted
 // (not the RPM), and the next pick goes to the session's account. A request
-// that already left that account stays on ref instead.
+// that already left that account stays on ref instead, and so does a retry on
+// ref, which may go nowhere else.
 func (c *call) lostSession(ctx context.Context, ref *core.AccountRef, excluded map[int64]bool) bool {
 	winner := c.claimBinding(ctx, ref.ID)
-	if winner == 0 || winner == ref.ID || excluded[winner] {
+	if winner == 0 || winner == ref.ID || excluded[winner] || c.failureState.same != nil {
 		return false
 	}
 	c.releaseAccountHold(ctx)
