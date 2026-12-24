@@ -89,8 +89,8 @@ type availabilityAdmission struct {
 	models []string
 	now    int64
 	// cached marks a pool admission served from the node's 200ms cache rather
-	// than a live plugin RPC in this request, so guardAvailability verifies
-	// the chosen account live before sending.
+	// than a live plugin RPC in this request: the account is asked about
+	// live once picked (confirmPick).
 	cached bool
 	// reason is the fail-open reason code, "" when the plugin said AVAILABLE.
 	reason string
@@ -294,33 +294,17 @@ func (c *call) judgeAvailability(ctx context.Context, refs []core.AccountRef) ma
 // precheck answers 429 when every candidate is unavailable and never 503.
 // A client that went away ends it as canceled.
 func (c *call) filterAvailability(ctx context.Context, refs []core.AccountRef) ([]core.AccountRef, *gwError) {
-	out, _, err := c.filterAvailabilityWithKnown(ctx, refs, nil)
-	return out, err
+	return c.admitJudged(ctx, refs, c.judgeAvailability(ctx, refs))
 }
 
-func (c *call) filterAvailabilityWithKnown(ctx context.Context, refs []core.AccountRef, known map[int64]availabilityVerdict) ([]core.AccountRef, map[int64]availabilityVerdict, *gwError) {
-	var verdicts map[int64]availabilityVerdict
-	if len(known) == 0 {
-		verdicts = c.judgeAvailability(ctx, refs)
-	} else {
-		rest := make([]core.AccountRef, 0, len(refs))
-		for _, ref := range refs {
-			if _, ok := known[ref.ID]; !ok {
-				rest = append(rest, ref)
-			}
-		}
-		restVerdicts := c.judgeAvailability(ctx, rest)
-		if len(restVerdicts) > 0 || len(known) > 0 {
-			verdicts = make(map[int64]availabilityVerdict, len(known)+len(restVerdicts))
-			maps.Copy(verdicts, known)
-			maps.Copy(verdicts, restVerdicts)
-		}
-	}
+// admitJudged is refs without the accounts verdicts block, and the 429 when
+// none is left. It records and logs the precheck.
+func (c *call) admitJudged(ctx context.Context, refs []core.AccountRef, verdicts map[int64]availabilityVerdict) ([]core.AccountRef, *gwError) {
 	if verdicts == nil {
-		return refs, nil, nil
+		return refs, nil
 	}
 	if ctx.Err() != nil {
-		return nil, verdicts, canceledErr()
+		return nil, canceledErr()
 	}
 	out := make([]core.AccountRef, 0, len(refs))
 	var entries []availabilityEntry
@@ -350,13 +334,13 @@ func (c *call) filterAvailabilityWithKnown(ctx context.Context, refs []core.Acco
 	c.setAvailabilityTrace(tr)
 	c.logAvailability(ctx, entries, tr, len(out) == 0)
 	if len(out) > 0 {
-		return out, verdicts, nil
+		return out, nil
 	}
 	failure := availabilityFailure(true)
 	if now := c.g.now().Unix(); retryAt > now {
 		failure.Headers = http.Header{"Retry-After": {itoa(min(retryAt-now, 3600))}}
 	}
-	return out, verdicts, failure
+	return out, failure
 }
 
 // checkAvailability asks the plugin of refs (all of one plugin) about them
@@ -557,7 +541,8 @@ func validAvailabilityBatch(batch *pluginv1.CheckModelAvailabilityRequest, out *
 // reads the snapshot without waiting for one the precheck could not read
 // either, blocks a changed identity or model list, and otherwise asks the
 // plugin again - unless the plugin already failed in this request or its
-// breaker is open, which let the account through.
+// breaker is open, which let the account through. A cached admission vouches
+// for nothing: the live answer replaces it (confirmPick).
 func (c *call) guardAvailability(ctx context.Context, ref *core.AccountRef) *gwError {
 	rt := c.route(ref)
 	if rt == nil || !rt.binding.Type.ModelAvailability {
@@ -578,7 +563,7 @@ func (c *call) guardAvailability(ctx context.Context, ref *core.AccountRef) *gwE
 	if c.quotaPinned && !curStale && !sameQuotaGeneration(c.quotaPin, cur.GetGeneration()) {
 		return c.guardBlocked(ctx, ref, availReasonIdentity, "", c.model, 0, availabilityFailure(false))
 	}
-	if admitted {
+	if admitted && !old.cached {
 		// A stale or absent admission snapshot has no trustworthy
 		// generation: the current one is adopted below, not compared.
 		if !old.stale && old.quota != nil && !sameQuotaIdentity(old.quota, cur) {
@@ -587,7 +572,7 @@ func (c *call) guardAvailability(ctx context.Context, ref *core.AccountRef) *gwE
 		if !sameModelList(old.models, models) {
 			return c.guardBlocked(ctx, ref, availReasonModels, "", c.model, 0, availabilityFailure(false))
 		}
-		if !old.cached && old.now == c.g.now().Unix() && proto.Equal(old.quota, cur) {
+		if old.now == c.g.now().Unix() && proto.Equal(old.quota, cur) {
 			return nil
 		}
 	}

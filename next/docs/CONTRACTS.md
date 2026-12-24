@@ -1027,7 +1027,8 @@ POST `/accounts/:id/test`（`account:test` / `account:own:test`）：
 
 - **限流已满**：绑定账号（以及 WebSocket 桥接的上一轮账号）仍满才算满；其余账号都没选到时，被判限流的账号按最新用量（`core.PickLimiter.ExhaustedNow`）重判，不再满的按同样的顺序规则再试一轮，还不行才是忙。所以 TPM 预占结算成小用量后，下一个请求立即可用。读不到最新用量时，绑定账号由准入脚本决定，其余账号仍按已满处理。
 - **兜底排队的目标**：在用数仍用共用的，排队人数按最新名单（`core.PickQueue.WaitingNow`）算，只在真要排队时读；队伍还有位置的账号优先于已排满的，只有一个账号可选时两者都不读。所以别的节点刚把某个账号排满时，请求去排别的账号，不会误报 429。
-- **绑定账号不在候选里**：`IsCoolingDown` 读最新的冷却；已不在冷却的，再问一次候选，重新出现并通过模型可用性预检的，就由它服务、绑定不变；仍不在（停用、删除、移出分组等）或预检不通过的才解除绑定。
+- **绑定账号不在候选里**：`IsCoolingDown` 读最新的冷却；已不在冷却的，再问一次候选，重新出现并通过模型可用性预检的，就由它服务、绑定不变；仍不在（停用、删除、移出分组等）或预检不通过的才解除绑定。这次预检一律现查插件，不沿用本请求早先对它的结论：预检之后它可能已恢复，会话也可能刚被并发请求绑过去。
+- **模型可用性来自节点缓存的账号**（§44.7）：选中并占到槽位后先对它现查一次，再过限流准入、写会话绑定、计入尝试次数。不可用就释放槽位、本请求不再用它、接着选；它若是会话的绑定账号，两种 `on_failure` 都解除绑定。
 - **冷却**：共用的是冷却结束的时刻，自然到期立即生效；本节点设置或解除的也立即生效。别的节点设置的冷却最多晚 200 毫秒知道，可能多撞一次上游错误，再照常换号；别的节点提前解除的，没有绑定的请求最多晚 200 毫秒才会选到它，组内其余账号都不能服务时，这期间可能返回 503；候选全都显示在冷却时，`Candidates` 先读一次最新的冷却再判断。
 
 请求间隔超过 200 毫秒时每次都读到最新状态。
@@ -1780,7 +1781,7 @@ message RankedAccount {
 
 - **何时写**：① 请求最终以 `error_type = no_account` 结束（`outcome` 为 `none`，429 时为 `busy`）——必写；② 请求选到了账号，但途中有账号因**当时的状态**被跳过（限流、并发满、排队、尝试失败后切换、失败策略收窄重试范围），`outcome = picked`。只因配置或请求形态不合格（模型列表不含该模型等）而选到了别的账号的请求**不写**：那是每个请求都一样的事实，写了只是噪声。
 - 请求在某个账号上开始尝试时，此前记下的它“限流 / 并发满 / 排队 / 失败策略限定 / 尝试失败”随即去掉（旧数据误判，它后来空出来了，或轮到它重试），这次尝试又失败再重新记；其余原因保留；只剩这种记录的请求不写（2026-12-23）。
-- `candidates`：分组内可调度、且账号类型能服务该端点的账号数（`AccountDirectory.Candidates` 的结果）；`eligible`：其中能服务**本请求**的账号数（过了协议绑定〔§110 起〕、模型列表、引用模型、用量计量、资源绑定和模型可用性预检）。
+- `candidates`：分组内可调度、且账号类型能服务该端点的账号数（`AccountDirectory.Candidates` 的结果）；`eligible`：其中能服务**本请求**的账号数（过了协议绑定〔§110 起〕、模型列表、引用模型、用量计量、资源绑定和模型可用性预检；选中后现查被拒的账号从中减去，§44.7）。**例外**：粘性快路径（§44.7）没有展开全池时只查了绑定账号，此时 `eligible` 是过了其余各项、尚未做可用性预检的数量，`skipped` 也不列其余账号的 `availability_blocked` 和 `failure_policy: same_account`，`anomalies.availability` 只含绑定账号；不为记录去补查。典型情况是 `stick` 规则的绑定账号满或限流的 429，以及只在绑定账号上重试的请求。展开过全池的请求按原定义。
 - `skipped`：每个账号每种原因一条，最多 40 条，超出的计入 `omitted`；`counts` 按原因计数，最多 16 个键。`detail` 是原因的对象（模型名、用量种类、账号状态），最长 100 字节；`until` 是定时停用或冷却的结束时间（unix 秒）。
 - **原因码**：
 
@@ -1795,7 +1796,7 @@ message RankedAccount {
 | `referenced_model_not_served` | 请求引用了第二个模型（`fallbacks`、advisor 工具，§13 `modelReferences`），账号模型列表不含它 | 模型名 |
 | `usage_unsupported` | 2026-11-21 起不再产生（用量不参与调度，§120.4）；之前的记录里还有：账号类型无法计量请求要求的用量 | `additional` / `attempts` / 引用的用量种类 |
 | `bound_elsewhere` | 请求的文件资源、辅助历史或回退额度凭证属于另一个账号（只出现在 0.1.290 之前的记录里，随 CCGateway 删除） | `resource` / `helper_history` / `fallback_credit` |
-| `availability_blocked` | 被模型可用性预检拦截（细节在 `anomalies.availability`） | — |
+| `availability_blocked` | 被模型可用性预检拦截，或选中后现查被拒（细节在 `anomalies.availability`，后者在其 `guard` 里） | — |
 | `failure_policy` | 失败策略把重试限定在别的账号 | `same_account` / `proxy_changed` / `egress` |
 | `rank_excluded` | `scheduler.rank` 插件给了权重 0 | — |
 | `conversion_refused` | 请求转不成该账号类型的协议，或账号的损失策略拒绝转换 | — |
@@ -2284,9 +2285,9 @@ Linux 上 `go test -v ./...`（`next/server`）共 **599 个 `=== RUN`，只有 
 
 请求转发前，核心为它算一个**准入估算**（`Precharge` 只估算加检查，不访问 PostgreSQL、不写任何东西），再用 Valkey 缓存的余额判断能否放行：
 
-1. **估算** = 输入费用 + 输出费用预留。输入按插件 `EstimateUsage` 或核心本地 tokenizer 的计数（不少于 `pre_consume_tokens`）；输出预留：
-   - **请求声明了 `max_tokens`**：按 `max_tokens` 计算输出费用；
-   - **未声明 `max_tokens`**：按配置的 `output_reserve_tokens`（默认 4000）计算；
+1. **估算** = 输入费用 + 输出费用预留。输入按插件 `EstimateUsage` 或核心本地 tokenizer 的计数（不少于 `pre_consume_tokens`）；内置平台先用请求体字节数作输入上界试算，余额不够才精确分词，见 §63.7；输出预留：
+   - **内置平台**：一律按配置的 `output_reserve_tokens`（默认 4000）计算，不看请求的 `max_tokens`；
+   - **由平台插件 `EstimateUsage` 估算的**：取插件给出的输出数与 `output_reserve_tokens` 的较大值；
    - 输出费用预留 = `output_tokens × 该模型的输出价格`。
 2. **条件**：`缓存余额 − 估算 > min_balance − 透支上限`，不满足返回 402 `insufficient_balance`。余额读 `balance:{uid}`（按 ledger id 防回退，TTL 10 分钟），未命中时按用户 singleflight 读 PostgreSQL 并写回；Valkey 出错时直接读 PostgreSQL。一个请求（WebSocket 每一轮）只读一次余额：估算前 `CheckBalance` 按估算 0 判断并返回读到的余额，估算后 `Precharge(ctx, record, balance)` 用同一个余额再按上式判断；余额已到线的请求仍在估算之前就被拒。两次判断都先看记账熔断（§170），计费设置各自取当时的值。
 3. **透支上限** = `COALESCE(users.overdraft_limit, settings.billing.max_overdraft_per_user)`：用户上的覆盖值（`PATCH /users/:id` 的 `overdraft_limit`，十进制字符串或 null，非负，最多 8 位小数；null 表示跟随全局）优先，否则取计费设置的全局默认（默认 `"0"`，范围 0–1,000,000，最多 8 位小数）。0 等于原来的语义：余额必须大于 `min_balance`。用户的覆盖值随 API Key 鉴权那条查询一起读出（`core.APIKeyPrincipal.OverdraftLimit`），不增加往返。
@@ -2305,18 +2306,18 @@ Linux 上 `go test -v ./...`（`next/server`）共 **599 个 `=== RUN`，只有 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `pre_consume_tokens` | int64 | 500 | 准入估算的输入 token 下限 |
-| `output_reserve_tokens` | int64 | 4000 | 未声明 `max_tokens` 时，准入估算计入的输出 token 数量；0 = 不计输出 |
+| `output_reserve_tokens` | int64 | 4000 | 准入估算计入的输出 token 数量，与请求的 `max_tokens` 无关；0 = 不预留输出（插件估算给出的仍计） |
 | `max_overdraft_per_user` | 十进制字符串 | `"0"` | 全局默认透支上限（美元），用户的 `overdraft_limit` 为 null 时生效 |
 
 **设计权衡**：
 
 - **透支上限默认 0，由管理员显式放开**（2026-12-13 用户决定，取代 2026-10-04 的“不提供单用户欠费上限”）：准入改读缓存后并发请求本来就可能把余额扣成负数，与其隐含不如给出可配置的上限；内部大户可以按日消费量单独设置。
-- **估算而非严格限制**：模型实际输出可能超过 `max_tokens`（如 Claude 的 stop reason `max_tokens` 仍返回完整 token），估算确保绝大多数请求不透支，但不保证绝对不透支。
+- **估算而非严格限制**：模型实际输出可能超过 `output_reserve_tokens`，超出部分按实际用量扣费；估算确保绝大多数请求不透支，但不保证绝对不透支。
 - **task.submit 端点**：异步任务另有插件声明的 `Reservation`（§25.4），任务提交成功后按估算费用记为 `reserved`，核对后补扣或退回。
 
 **已废止（#50）**：2026-10-04 至 2026-12-13 的做法是**预扣**：准入时在 PostgreSQL 事务里锁余额行、按估算写 `precharge:{request_id}` 流水和 `request_precharges`，请求结束后结算实际用量、多扣的退回。它让同一用户的每个请求两次在余额行锁下串行，2026-12-13 线上出现大量 503 "billing is busy"，已删除（§63.7）。旧核心留下的预扣由迁移 0137 退回，`request_precharges` 表随之删除（§170，讨论串 #78）。
 
-实现位置：`gateway/precharge.go`（估算，函数名沿用）、`billing/precharge.go`（检查）、`billing/billing.go` 的 `OutputReserveTokens` 方法。测试覆盖：输出预留生效、max_tokens 优先于配置、预留为 0 时不计输出费用、透支上限的边界（等于、低于、负余额、用户覆盖与全局默认）。
+实现位置：`gateway/precharge.go`（估算，函数名沿用）、`billing/precharge.go`（检查）、`billing/billing.go` 的 `OutputReserveTokens` 方法。测试覆盖：输出预留生效、预留为 0 时不计输出费用、透支上限的边界（等于、低于、负余额、用户覆盖与全局默认）。
 
 #### 插件 EstimateUsage 返回 Unimplemented 的处理（2026-10-04，与 PL-P1-3 协作）
 
@@ -3121,7 +3122,7 @@ QuotaSnapshot = { supported: boolean, source: "passive"|"active"|"", updated_at:
 
 ### 44.7 插件模型可用性与自动配额查询
 
-- `accountTypes[].modelAvailability` 是可选准入声明。核心在粘性命中及排序前调用账号类型所属插件的 `CheckModelAvailability`；HTTP 换号、映射后的模型以及 WebSocket 已有连接的新轮次同样受约束。**粘性命中单账号快路径与 200 ms 节点级正结果缓存（2026-12-24 起，`gateway/availability_sticky.go`、`availability_cache.go`）**：① 请求（HTTP 与原生 WebSocket 首轮）先解析粘性会话；若绑定账号在当前活跃候选中，先只对该 1 个绑定账号执行可用性预检与 `exhausted` 限流读取，通过则推迟其余候选的全池预检与限流读取（同账号重试期间继续保持推迟），仅在绑定账号被拒、限流、并发槽位已满或故障切换需要选其他账号时才惰性展开全池预检（复用已算出的绑定账号结论，不重查、不重计数，并在曾发生同账号重试后再换号时补齐其余候选的 `same_account` 调度轨迹）；② 多候选（`len(refs) > 1`）、非熔断探测且额度快照非 `missing`/`stale` 的池级预检，在节点内按 `(plugin, account_id, account_type, model, client_model, quota_present, quota.revision, quota.generation)` 缓存明确 `AVAILABLE` 结论 200 ms（上限 16,384 条）；命中池级缓存放行的账号标记 `availabilityAdmission.cached = true`，在被选中真正转发前的 `guardAvailability` 中**不走同秒短路**，必执行 1 次单账号实时 `CheckModelAvailability` 复核（保护插件进程内先于核心 `quota_mirror` 落库的瞬时满额窗口，如 `codex` 的 `observedWindows` 与 `auto_reset`），且任何实时调用返回非 `AVAILABLE` 或出错时立即从节点缓存驱逐对应键。不声明能力的旧插件不增加额外限制。2026-11-02 起（用户决定，原规则「已经声明而超时、返回空结果、缺少结果、重复或越界结果时不能放行」作废）：只有插件明确返回 `UNAVAILABLE` 才拦截；快照读取失败或缺失、插件超时、调用出错（含插件不可用、`Unimplemented`）、返回空结果、缺少结果、重复或越界结果，以及 `UNKNOWN`（含漏填 state），一律放行并记 WARN，账号照常参与选号。分批调用时坏掉的那一批整批放行，已完成且合法的批次照常生效。全部候选被拦只可能是全部 `UNAVAILABLE`，返回 429 `model_quota_exhausted`；预检本身不再产生 503。读快照与调插件各有时限（500 ms、1 s，后者为一次预检的所有分组与批次共用；此前两者共用 200 ms，sup2api-ccp 新建数据库连接约 430 ms 即超时，高峰每小时数个到二十余个 503）。节点级熔断：某插件的可用性调用失败后 10 s 内，本节点对它直接按失败放行、不发调用，之后放一个请求试探。同一请求里已经失败放行过的，执行前检查不再调用插件。客户端已断开时预检不放行，直接按取消结束。设计与取舍见 `MODEL-AVAILABILITY-PRECHECK-DESIGN.md`。
+- `accountTypes[].modelAvailability` 是可选准入声明。核心在粘性命中及排序前调用账号类型所属插件的 `CheckModelAvailability`；HTTP 换号、映射后的模型以及 WebSocket 已有连接的新轮次同样受约束。**粘性命中单账号快路径与 200 ms 节点级正结果缓存（2026-12-24 起，`gateway/availability_sticky.go`、`availability_cache.go`）**：① 请求（HTTP 与原生 WebSocket 首轮）先解析粘性会话；若绑定账号在当前活跃候选中，先只对该 1 个绑定账号执行可用性预检与 `exhausted` 限流读取，通过则推迟其余候选的全池预检与限流读取（同账号重试期间继续保持推迟），仅在绑定账号被拒、限流、并发槽位已满或故障切换需要选其他账号时才惰性展开全池预检（全池预检复用已算出的绑定账号结论，不重查、不重计数，并在曾发生同账号重试后再换号时补齐其余候选的 `same_account` 调度轨迹）；② 多候选（`len(refs) > 1`）、非熔断探测且额度快照非 `missing`/`stale` 的池级预检，在节点内按 `(plugin, account_id, account_type, model, client_model, quota_present, quota.revision, quota.generation)` 缓存明确 `AVAILABLE` 结论 200 ms（上限 16,384 条）；命中池级缓存放行的账号标记 `availabilityAdmission.cached = true`，被选中并占到槽位（含排队得到的）后，由 `confirmPick` 先做 1 次单账号实时 `CheckModelAvailability` 复核（保护插件进程内先于核心 `quota_mirror` 落库的瞬时满额窗口，如 `codex` 的 `observedWindows` 与 `auto_reset`），**早于**限流准入、写会话绑定和计入尝试次数：不可用就释放槽位、本请求排除它并继续选，每个账号至多复核一次，不经失败策略，也不留下本请求写的绑定；没有别的账号可用时返回 429 `model_quota_exhausted`（有账号忙则仍按忙返回）。复核通过的结论替换缓存结论，转发前的 `guardAvailability` 在同一秒且快照未变时不再重复调用插件；复核被拒或失败放行记在 `anomalies.availability.guard`，其 `attempt` 是此前已用的尝试次数（0 不写）。不是缓存放行的账号没有这次复核。任何实时调用返回非 `AVAILABLE` 或出错时立即从节点缓存驱逐对应键。HTTP 与原生 WebSocket 首轮相同。不声明能力的旧插件不增加额外限制。2026-11-02 起（用户决定，原规则「已经声明而超时、返回空结果、缺少结果、重复或越界结果时不能放行」作废）：只有插件明确返回 `UNAVAILABLE` 才拦截；快照读取失败或缺失、插件超时、调用出错（含插件不可用、`Unimplemented`）、返回空结果、缺少结果、重复或越界结果，以及 `UNKNOWN`（含漏填 state），一律放行并记 WARN，账号照常参与选号。分批调用时坏掉的那一批整批放行，已完成且合法的批次照常生效。全部候选被拦只可能是全部 `UNAVAILABLE`，返回 429 `model_quota_exhausted`；预检本身不再产生 503。读快照与调插件各有时限（500 ms、1 s，后者为一次预检的所有分组与批次共用；此前两者共用 200 ms，sup2api-ccp 新建数据库连接约 430 ms 即超时，高峰每小时数个到二十余个 503）。节点级熔断：某插件的可用性调用失败后 10 s 内，本节点对它直接按失败放行、不发调用，之后放一个请求试探。同一请求里已经失败放行过的，执行前检查不再调用插件。客户端已断开时预检不放行，直接按取消结束。设计与取舍见 `MODEL-AVAILABILITY-PRECHECK-DESIGN.md`。
 - 请求按插件批量携带 `ModelAvailabilityCandidate{account_id, account_type, model, client_model, quota}` 与 `now_unix`。`model` 为上游模型，`quota` 为持久化快照，不携带凭据或任意账号配置。结果逐账号、逐模型返回 `AVAILABLE`、`UNAVAILABLE` 或 `UNKNOWN`，可附原因及可信重试时间。核心不认识供应商模型前缀、套餐窗口和耗尽阈值。
 - SDK 提供可选 `ModelAvailabilityChecker`；随 Host API 7 发布。wire protocol 仍为 1，插件不需要实现新接口。
 - 权重、优先级及粘性规则保持原有行为。有效粘性绑定不参加权重抽选，也不累计分配补偿；模型不可用是硬准入，不可用 `scheduler.rank` 的权重 0 代替，不可被排序插件 fail-open 恢复。（「硬准入」只针对插件明确返回的 `UNAVAILABLE`；核心侧检查本身失败时放行，见上一条。）
@@ -3571,7 +3572,7 @@ GET `/groups/:id/models`（`group:read`）返回所有未删除成员账号的�
 
 一次约 1 MB 的 Anthropic 请求在核心里从读完请求体到交给插件约 0.2–0.35 秒，其中大部分是串行的数据库往返和同一份请求体的反复扫描。本节记录把这些工作并行化、去重、并成一次往返的改动；发往上游的字节、对外响应与错误码、计费金额语义、幂等键与审计一律不变。
 
-- **内置平台准入估算字节上界快路径与断流延迟精确分词**（2026-12-24 取代原 `startPromptCount` 后台协程；`gateway/prompt_count.go`、`precharge.go`、`pipeline_submit.go`）。#50 准入改读 Valkey 余额缓存后，大请求体在转发前已无数据库往返可重叠，同步等待 BPE 分词（512 KB 约 35 ms、42 万次分配）成为热路径主要开销。现在内置平台（`Platform.Client == nil` 且非 `task.submit`）：① 纯按次计费（`PerRequest` 且无按 token 计价的引用模型/表达式）直接按 `floor` 准入，不做分词；② 按 token 计费时先取 UTF-8 字节长度数学上界 `max(promptByteUpperBound, floor)`（每个 BPE token 至少编码 1 字节，不相交路径下 `extractPromptText` 字节数严格不超过 `min(len(body), tokenizer.MaxTextBytes)`）试算 `gate.Precharge`，缓存余额足以覆盖字节上界时 O(1) 直接放行（0 次 BPE 分词，标记 `lazyPrompt = true`）；③ 仅当字节上界试算返回 `ErrInsufficientBalance` 时才回退执行精确 `localTokenizerEstimate` 并二次 `Precharge`，紧余额用户零误拒；④ 若请求以 `lazyPrompt` 放行后客户端在收到上游提示侧用量前中途断开、且断开策略非 `free`，`settleCanceled` 以 `context.WithoutCancel(ctx)` 惰性执行精确 `localTokenizerEstimate` 回填 `est.tokens.Input` 与 `est.additional`，绝不按字节上界向断流客户端多扣费。平台插件（`EstimateUsage`）与 `Unimplemented` 回退路径不变。
+- **内置平台准入估算字节上界快路径与断流延迟精确分词**（2026-12-24 取代原 `startPromptCount` 后台协程；`gateway/prompt_count.go`、`precharge.go`、`pipeline_submit.go`）。#50 准入改读 Valkey 余额缓存后，大请求体在转发前已无数据库往返可重叠，同步等待 BPE 分词（512 KB 约 35 ms、42 万次分配）成为热路径主要开销。现在内置平台（`Platform.Client == nil` 且非 `task.submit`）：① 不论按次还是按 token 计费，都先取 UTF-8 字节长度数学上界 `max(promptByteUpperBound, floor)`（每个 BPE token 至少编码 1 字节，不相交路径下 `extractPromptText` 字节数严格不超过 `min(len(body), tokenizer.MaxTextBytes)`）试算 `gate.Precharge`，缓存余额足以覆盖字节上界时 O(1) 直接放行（0 次 BPE 分词，上界大于 `floor` 时标记 `lazyPrompt = true`）；② 仅当字节上界试算返回 `ErrInsufficientBalance` 时才回退执行精确 `localTokenizerEstimate` 并二次 `Precharge`，紧余额用户零误拒；③ 纯按次计费（`PerRequest` 且无按 token 计价的引用模型）的费用与 token 数无关，余额不足时不分词、直接拒绝；④ 若请求以 `lazyPrompt` 放行后客户端在收到上游提示侧用量前中途断开、且断开策略非 `free`，`settleCanceled` 以 `context.WithoutCancel(ctx)` 惰性执行精确 `localTokenizerEstimate` 回填 `est.tokens.Input` 与 `est.additional`，绝不按字节上界向断流客户端多扣费（按次计费的请求同样补这一次分词，只让记录里的 token 数准确，金额不变）。平台插件（`EstimateUsage`）与 `Unimplemented` 回退路径不变。
 - **hooks 没改 body 时复用第一次 `checkModel` 的结果**（`pipeline_request.go` 的 `checkModel`）。`checkModel` 仍在 hooks 前后各跑一次（模型、分组白名单必须按最终 body 判断），但扫描整份 body 的模型引用检查以 `bodyVersion` 为版本缓存：hooks 只能通过 `setBody` 换 body，而 `setBody` 会递增 `bodyVersion`，所以版本未变就说明检查的输入完全一致（hooks 不改 header），第二次直接返回。版本变化时重跑，与原来一致。（资源引用与 fallback-credit 检查随 CCGateway 在 0.1.290 删除。）
 - **请求体解析与摘要每版本只做一次**（`gateway/body_state.go`）。`gjson` 解析会把整份文档复制成字符串：`ParseBytes` 一次约 1 MB 分配，而模型引用扫描每条规则、hook 前后、每次补丁对比都会调一次。现在 `call.bodyRoot()` 每个 `bodyVersion` 解析一次，`modelReferenceLocationsIn` / `modelReferenceSnapshotIn` / `modelReferencePatches` 接收已解析的根；`setBody` 与 `submit` 的 `releaseBodies` 都会丢弃它。同理 `call.bodyDigest()` 每版本只算一次 SHA-256，资源扫描缓存新增 `inspectDigest` 接受调用方已有的摘要。不是当前请求体的字节（转换后的、打好补丁的副本）仍按需解析/哈希（`rootFor` / `digestFor` 只在切片是同一个时复用缓存）。安全语义不变：没有引入任何基于字面量的预筛（`\u` 转义可以绕过），命中的永远是完整解析出的结构。
 - **插件没有打补丁时跳过补丁校验**（`gateway/dispatch.go` 的 `validatePatches`）。`applyPatches` 在补丁为空时原样返回 `upBody`，此时三项“前后对比”是同一份字节与自身比较，必然通过却要付四次扫描与两次哈希。现在先比较 `bytes.Equal(upBody, body)`，只在确实不同时才跑资源引用、端点模型引用与上游模型引用三项守卫；用量规则当时无论如何照旧运行（2026-11-21 起发送前不再检查用量规则，§120.4）。比较的是字节而不是子串，无法被转义绕过；比较为假只意味着多跑一次守卫，不会少跑。
