@@ -46,6 +46,13 @@ export interface ApiKeyFormSpec {
         /** Shown above the API key (a site's address before its key). */
         first?: boolean
       }
+  /**
+   * The switch of the count_tokens setting, below the API key and the base
+   * URL and on by default (`defaultOn`), with this package's texts: for a
+   * type whose manifest lets it turn token counting off (accountTypes[].
+   * platforms[].protocolSwitches, CONTRACTS §176).
+   */
+  countTokens?: boolean
   /** Further fields, in order; each is one SField. */
   extra?: ExtraField[]
   /** Filled into a new account's absent keys. */
@@ -73,6 +80,8 @@ export interface ExtraField {
   when?: (m: Model) => boolean
   /** text, textarea: a monospaced box (keys, ids, paths), as SInput's `mono`. */
   mono?: boolean
+  /** switch: an absent key shows as on, for a new and a saved account alike, and stays absent until the user toggles it. */
+  defaultOn?: boolean
 }
 
 /** A section of extra fields (SFormSection): `collapsed` starts it closed unless one of its fields holds a value or an error. */
@@ -124,7 +133,7 @@ function control(f: ExtraField, form: FormApi<Model>, guard: GuardedSettings): V
     case 'date-time':
       return h(SDateTimeInput, bound)
     case 'switch':
-      return h(SSwitch, { ...bound, modelValue: !!bound.modelValue })
+      return h(SSwitch, { ...bound, modelValue: !!(bound.modelValue ?? f.defaultOn) })
     default:
       return h(SInput, { ...bound, placeholder, mono: f.mono })
   }
@@ -155,6 +164,14 @@ export function createApiKeyForm(spec: ApiKeyFormSpec): Component {
       const form = useCredentialForm(props, (_e, v) => emit('update:modelValue', v), { rules: specRules(spec), defaults: spec.defaults })
       const guard = useGuardedSettings(() => props.accountType)
       expose({ validate: form.validate })
+      const countTokens: ExtraField = {
+        key: 'count_tokens',
+        kind: 'switch',
+        defaultOn: true,
+        label: () => t('ui.form.countTokens.label'),
+        help: () => t('ui.form.countTokens.help')
+      }
+      const fields = [...(spec.countTokens ? [countTokens] : []), ...(spec.extra ?? [])]
 
       const field = (key: string, label: string, help: Text | undefined, child: VNode) => h(SField, { key, prop: key, label, hint: help?.() }, () => child)
       return () => {
@@ -174,7 +191,7 @@ export function createApiKeyForm(spec: ApiKeyFormSpec): Component {
           else nodes.push(url)
         }
         const extra = (f: ExtraField) => field(f.key, f.label(), f.help, control(f, form, guard))
-        for (const g of sections((spec.extra ?? []).filter((f) => !f.when || f.when(form.value())))) {
+        for (const g of sections(fields.filter((f) => !f.when || f.when(form.value())))) {
           if (!g.section) nodes.push(...g.fields.map(extra))
           else
             nodes.push(

@@ -8,7 +8,6 @@ import FormConversionBadge from '@/components/FormConversionBadge.vue'
 import { usePlatforms } from '@/composables/platforms'
 import { isConvertedGrade } from '@/utils/conversion'
 import { useProviderNames } from '@/views/protocols/providerNames'
-import { COUNT_TOKENS_FAMILY } from './protocols/protocolBinding'
 import { useProtocolLabels } from './protocols/protocolLabels'
 
 // Endpoints an account type can currently serve, grouped by platform;
@@ -44,9 +43,8 @@ const byPlatform = computed(() => {
 /** A platform reached through conversion only: its endpoints need a model to turn them on (a form conversion follows its form partner, CONTRACTS §156). */
 const needsModel = (g: { id: string; items: AccountTypeEndpoint[] }) => !!props.platforms && !props.platforms.includes(g.id) && g.items.some((e) => e.grade !== 'local' && e.kind !== 'form')
 
-const servedEntry = (protocol: string) => props.served?.find((s) => s.protocol === protocol)
-/** What the account serves of an endpoint; a count_tokens endpoint follows its generation protocol (§3.3). */
-const entryOf = (e: AccountTypeEndpoint) => servedEntry(e.protocol) ?? (e.protocol in COUNT_TOKENS_FAMILY ? servedEntry(COUNT_TOKENS_FAMILY[e.protocol]) : undefined)
+/** What the account serves of an endpoint, as the server lists it: every protocol by itself, count_tokens ones included. */
+const entryOf = (e: AccountTypeEndpoint) => props.served?.find((s) => s.protocol === e.protocol)
 const closed = (e: AccountTypeEndpoint) => !!props.served && !entryOf(e)
 /** The first models an endpoint is limited to, and all of them for the tooltip. */
 function modelsOf(e: AccountTypeEndpoint) {

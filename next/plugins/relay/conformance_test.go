@@ -22,7 +22,7 @@ func TestConformance(t *testing.T) {
 // non-stream, count_tokens non-stream (it has no stream form).
 func conformanceCases() []conformance.Case {
 	account := &pluginv1.Account{Id: 1, Type: relay.TypeRelayKey,
-		CredentialsJson: `{"api_key":"sk-relay-conformance"}`, SettingsJson: `{"base_url":"https://relay.example.com"}`}
+		CredentialsJson: `{"api_key":"sk-relay-conformance"}`, SettingsJson: `{"base_url":"https://relay.example.com","count_tokens":false}`}
 	request := func(protocol string, stream bool, body string) conformance.Case {
 		return conformance.Case{Account: account, Body: []byte(body),
 			Meta: &pluginv1.RequestMeta{Protocol: protocol, Model: "claude-haiku-4-5", Stream: stream}}

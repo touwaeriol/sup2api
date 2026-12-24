@@ -647,6 +647,15 @@ type AccountPlatform struct {
 	// endpoint of Platform the type serves, with response.stream "sse" and a
 	// request.streamPath.
 	StreamOnly []string `json:"streamOnly,omitempty"`
+	// ProtocolSwitches lets a setting of an account turn a protocol off:
+	// protocol -> the name of a boolean field of SettingsFields. Absent or
+	// true the account serves the protocol, only an explicit false makes the
+	// scheduler skip it (CONTRACTS §176). Each key is a token counting
+	// protocol of an endpoint of Platform the type serves: every other
+	// protocol is opened and closed per account by the administrator
+	// (protocols, CONTRACTS §110), and one with two switches could not say
+	// which decides. Protocols may share a field.
+	ProtocolSwitches map[string]string `json:"protocolSwitches,omitempty"`
 	// Answer says who is answerable for the answers of the protocols the
 	// type declares on Platform; required. AnswerPassthrough: the
 	// upstream's answer is, byte for byte, the declared protocol, and the

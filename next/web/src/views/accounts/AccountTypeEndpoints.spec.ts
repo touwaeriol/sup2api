@@ -39,7 +39,8 @@ describe('endpoints of an account type', () => {
     const served: AccountServedProtocol[] = [
       { protocol: 'openai.chat', via: 'native', grade: 'native', models: null },
       { protocol: 'openai.embeddings', via: 'native', grade: 'native', models: ['text-embedding-3-large'] },
-      { protocol: 'anthropic.messages', via: 'converted', grade: 'fair', hops: ['anthropic.messages', 'openai.chat'], models: ['a', 'b', 'c', '*'] }
+      { protocol: 'anthropic.messages', via: 'converted', grade: 'fair', hops: ['anthropic.messages', 'openai.chat'], models: ['a', 'b', 'c', '*'] },
+      { protocol: 'anthropic.count_tokens', via: 'converted', grade: 'local', models: ['a', 'b', 'c', '*'] }
     ]
     const w = render({ platforms: ['openai'], served })
     expect(lines(w, 'openai')).toEqual([
@@ -48,17 +49,19 @@ describe('endpoints of an account type', () => {
       'POST /openai.responses_wsopenai.responses_ws未开放',
       'POST /openai.embeddingsopenai.embeddings1 个模型：text-embedding-3-large'
     ])
-    // count_tokens follows the generation protocol of its family: open with Messages, closed with Gemini.
     expect(lines(w, 'anthropic')).toEqual(['POST /anthropic.count_tokensanthropic.count_tokens本地估算4 个模型：a、b、c …', 'POST /anthropic.messagesanthropic.messages一般4 个模型：a、b、c …'])
     expect(group(w, 'anthropic').get('[data-testid="endpoint-models"]').attributes('title')).toBe('a、b、c、其余模型')
     expect(group(w, 'gemini').findAll('[data-closed]')).toHaveLength(2)
     expect(group(w, 'openai').findAll('[data-testid="endpoint-closed"]')).toHaveLength(2)
   })
 
-  it('takes a count_tokens entry the server lists over its family', () => {
-    const served: AccountServedProtocol[] = [{ protocol: 'anthropic.messages', via: 'native', grade: 'native', models: ['a'] }, { protocol: 'anthropic.count_tokens', via: 'native', grade: 'native', models: null }]
-    const w = render({ endpoints: claude.endpoints, platforms: ['anthropic'], served })
-    expect(lines(w, 'anthropic')).toEqual(['POST /anthropic.messagesanthropic.messages1 个模型：a', 'POST /anthropic.count_tokensanthropic.count_tokens'])
+  it('judges a count_tokens endpoint by its own entry: closed without one though its generation protocol is open', () => {
+    const messages: AccountServedProtocol = { protocol: 'anthropic.messages', via: 'native', grade: 'native', models: ['a'] }
+    const count: AccountServedProtocol = { protocol: 'anthropic.count_tokens', via: 'native', grade: 'native', models: null }
+    const of = (served: AccountServedProtocol[]) => lines(render({ endpoints: claude.endpoints, platforms: ['anthropic'], served }), 'anthropic')
+    expect(of([messages, count])).toEqual(['POST /anthropic.messagesanthropic.messages1 个模型：a', 'POST /anthropic.count_tokensanthropic.count_tokens'])
+    // The account's count_tokens switch is off (CONTRACTS §176).
+    expect(of([messages])).toEqual(['POST /anthropic.messagesanthropic.messages1 个模型：a', 'POST /anthropic.count_tokensanthropic.count_tokens未开放'])
   })
 
   it('marks a form conversion, which needs nothing opened on the account (CONTRACTS §155)', () => {

@@ -111,7 +111,9 @@ func (v *validator) accountTypes() {
 		}
 		seen := map[string]bool{}
 		for j, ap := range at.Platforms {
-			v.accountPlatform(fmt.Sprintf("%s.platforms[%d]", f, j), ap, seen, ownPlatforms)
+			pf := fmt.Sprintf("%s.platforms[%d]", f, j)
+			v.accountPlatform(pf, ap, seen, ownPlatforms)
+			v.protocolSwitches(pf, ap, ownPlatforms[ap.Platform], at.SettingsFields)
 		}
 		v.suggestedProtocols(f, at, ownPlatforms)
 	}

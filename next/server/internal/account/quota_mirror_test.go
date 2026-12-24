@@ -656,7 +656,8 @@ func TestQuotaMirrorReloadSoonTriggersItsTask(t *testing.T) {
 	db.covered = []int64{1}
 	reg := &changingRegistry{}
 	tasks := newFakeTasks()
-	s := &Service{d: Deps{Registry: reg}, quotaMirror: db.mirror()}
+	s := New(Deps{Registry: reg})
+	s.quotaMirror = db.mirror()
 	s.tasks.Store(&[]core.Tasks{tasks}[0])
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
