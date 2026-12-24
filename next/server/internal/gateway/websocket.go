@@ -633,8 +633,12 @@ func (s *wsSession) begin(ctx context.Context, m wsMessage) *wsTurn {
 		releaseKey()
 		return reject(cl, e)
 	}
-	// The turn goes to the connection's account (CONTRACTS §85).
-	if e := cl.runAttemptHooks(ctx, s.ref); e != nil {
+	// The turn goes to the connection's account (CONTRACTS §85). A refusal
+	// takes back the binding made for the turn that opened the connection;
+	// later turns have none.
+	e = cl.runAttemptHooks(ctx, s.ref)
+	cl.finishSticky(s.present, s.ref.ID, e == nil)
+	if e != nil {
 		return reject(cl, e)
 	}
 	// Quota observations of this turn go under the connection's generation
@@ -671,7 +675,8 @@ func (s *wsSession) begin(ctx context.Context, m wsMessage) *wsTurn {
 
 // connect is the first turn: schedule like an HTTP request (candidates,
 // sticky binding, rankers, rate limits, account slots) and open the upstream
-// WebSocket, failing over on handshake errors the plugin classifies so.
+// WebSocket, failing over on handshake errors the plugin classifies so. The
+// sticky state of a turn that got its connection is the caller's to finish.
 func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 	cl.planRoutes()
 	// The types serving the turns over HTTP are the bridge's (decideMode).
@@ -679,20 +684,9 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 	if len(cl.routeKeys) == 0 {
 		return nil, errEndpointNotServed
 	}
-	all, err := s.g.d.Accounts.Candidates(ctx, cl.principal.Group.ID, cl.routeKeys)
-	if err != nil {
-		return nil, fromCore(core.ErrUnavailable.WithCause(err), errTypeInternal)
-	}
-	if len(all) == 0 && cl.endpointUnserved(ctx) {
-		return nil, errEndpointNotServed
-	}
-	eligible, verdict := cl.eligibleAccounts(all)
-	if e := cl.notServed(ctx, verdict); e != nil {
-		return nil, e
-	}
 	// The session's context outlives the client; the sticky read must not.
-	if e := cl.preparePool(ctx, s.present, eligible, core.ConnectionSession); e != nil {
-		return nil, e
+	if e := cl.loadPool(ctx, s.present, core.ConnectionSession); e != nil {
+		return nil, unlessLeft(s.present, e)
 	}
 	excluded := map[int64]bool{}
 	var last *gwError
@@ -705,33 +699,21 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 	for cl.rec.Attempts < cl.attemptLimit() {
 		ref, release, busy, gwe := cl.pickAttempt(ctx, excluded)
 		if gwe != nil {
-			return nil, gwe
+			return nil, unlessLeft(s.present, gwe)
 		}
 		if ref == nil {
 			if cl.leaveRetry(ctx, cl.rec.Attempts, excluded) {
 				continue
 			}
 			cl.endFailurePolicy("no_eligible_account")
-			if last == nil {
+			if s.present.Err() != nil {
+				last = canceledErr()
+			} else if last == nil {
 				last = cl.noAccountErr(busy)
 			}
 			break
 		}
 		pendingRelease = release
-		if s.g.d.Limiter != nil {
-			admitted, err := cl.admitRate(ref)
-			if err != nil {
-				release()
-				e := cl.admissionFailed(ctx, ref, err)
-				cl.finishSticky(ctx, 0, false)
-				return nil, e
-			}
-			if !admitted {
-				release()
-				last = cl.notAdmitted(ctx, ref, last, excluded)
-				continue
-			}
-		}
 		cl.accountPicked(ref.ID)
 		cl.rec.Attempts++
 		stickyAttempt := cl.stickyAttempt(ref.ID)
@@ -746,7 +728,6 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 			s.routes = cl.routes
 			s.session = cl.session
 			s.quotaGeneration = cl.availability[ref.ID].generation()
-			cl.finishSticky(ctx, ref.ID, true)
 			pendingRelease = nil
 			return release, nil
 		}
@@ -758,23 +739,16 @@ func (s *wsSession) connect(ctx context.Context, cl *call) (func(), *gwError) {
 		case attemptFailover:
 			last = res.err
 			if cl.failOver(ctx, ref, res, excluded, stickyAttempt) {
-				cl.finishSticky(ctx, ref.ID, false)
+				cl.finishSticky(s.present, ref.ID, false)
 				return nil, last
 			}
 		default:
-			cl.finishSticky(ctx, ref.ID, false)
+			cl.finishSticky(s.present, ref.ID, false)
 			return nil, res.err
 		}
 	}
-	if last == nil || (last.RecordType != errTypeUpstream && last.RecordType != errTypeInvalidRequest && last.RecordType != errTypeModelAvailability &&
-		last.Status != http.StatusTooManyRequests) {
-		// As on HTTP (dispatch): upstream answers and requests no account
-		// can serve (a return_error that let the attempt move on) are
-		// relayed; plugin or account problems are "no available account".
-		last = fromCore(core.ErrNoAvailableAccount, errTypeNoAccount)
-	}
-	cl.finishSticky(ctx, 0, false)
-	return nil, last
+	cl.finishSticky(s.present, 0, false)
+	return nil, finalError(last)
 }
 
 // dial asks the account type's plugin for the upstream handshake and opens
@@ -944,12 +918,10 @@ func (s *wsSession) reuse(ctx context.Context, cl *call) (func(), *gwError) {
 		ok := adm.Verdict == core.AdmissionGranted
 		if ok {
 			pendingRelease = release
-			if s.g.d.Limiter != nil {
-				admitted, err := cl.admitRate(s.ref)
-				if failed = err; err != nil || !admitted {
-					release()
-					ok = false
-				}
+			admitted, err := cl.admitRate(s.ref)
+			if failed = err; err != nil || !admitted {
+				release()
+				ok = false
 			}
 		}
 		if ok {
@@ -959,7 +931,7 @@ func (s *wsSession) reuse(ctx context.Context, cl *call) (func(), *gwError) {
 		}
 		if time.Now().After(deadline) {
 			if failed != nil {
-				return nil, cl.admissionFailed(ctx, s.ref, failed)
+				return nil, unlessLeft(s.present, cl.admissionFailed(failed))
 			}
 			return nil, fromCore(core.ErrRateLimited.WithMessage("the account of this connection is busy or rate limited, please retry later"), errTypeRateLimited)
 		}
