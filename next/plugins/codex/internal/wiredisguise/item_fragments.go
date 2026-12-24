@@ -58,10 +58,24 @@ func classifyUserTextKindAndMeta(text string) (string, json.RawMessage) {
 	if k, m, ok := classifyKnownContextFragment(trimmed); ok {
 		return k, m
 	}
-	if len(trimmed) <= maxPromptScanItemSample && isSyntheticUserContextText(trimmed) {
-		return "environments.environment_context", provenanceHarnessJSON
-	}
 	return "user.text", provenanceUserJSON
+}
+
+func classifyForceSaltedMessageParts(item gjson.Result, includeMeta bool) ([]string, []json.RawMessage, bool) {
+	typ := strings.TrimSpace(item.Get("type").Str)
+	if typ != "" && typ != "message" {
+		return nil, nil, false
+	}
+	switch item.Get("role").Str {
+	case "user":
+		k, m := classifyUserContentParts(item.Get("content"), includeMeta)
+		return k, m, true
+	case "developer", "system":
+		k, m := classifyDeveloperContentParts(item.Get("content"), includeMeta)
+		return k, m, true
+	default:
+		return nil, nil, false
+	}
 }
 
 func classifyDeveloperContentParts(content gjson.Result, includeMeta bool) ([]string, []json.RawMessage) {

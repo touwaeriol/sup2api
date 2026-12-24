@@ -272,6 +272,10 @@ func TestParseAndValidateSettings(t *testing.T) {
 	refused := []struct{ raw, field, code string }{
 		{`{"user_agent":"a\nb"}`, "user_agent", "pattern"},
 		{`{"user_agent":"a\u0000"}`, "user_agent", "pattern"},
+		{`{"user_agent":"Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)"}`, "user_agent", "linux_only"},
+		{`{"user_agent":"codex-tui/0.179.0 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.179.0)"}`, "user_agent", "linux_only"},
+		{`{"user_agent":"codex-tui/0.179.0 (FreeBSD 14.2; x86_64) xterm"}`, "user_agent", "linux_only"},
+		{`{"user_agent":"my-custom-agent/2.0"}`, "user_agent", "linux_only"},
 		{`{"originator":"x\u007f"}`, "originator", "pattern"},
 		{`{"originator":"x\u001f"}`, "originator", "pattern"},
 		{`{"user_agent":1}`, "user_agent", "type"},
@@ -372,5 +376,78 @@ func TestPersonaOSInfoAndPlanCatalog(t *testing.T) {
 		if IsManagedConfigPlan(pl) {
 			t.Fatalf("IsManagedConfigPlan(%q) = true, want false", pl)
 		}
+	}
+}
+
+func TestLinuxPresetsAndLongitudinalContinuity(t *testing.T) {
+	// Existing accounts with empty user_agent MUST stay locked to DefaultUserAgent (Ubuntu 24.4.0).
+	legacyResolved := ResolveAgent("", "", false, "", "")
+	if legacyResolved.UserAgent != DefaultUserAgent || legacyResolved.Originator != DefaultOriginator {
+		t.Fatalf("empty-UA ResolveAgent changed: %+v", legacyResolved)
+	}
+	if DeterministicLinuxUserAgent("   ") != DefaultUserAgent {
+		t.Fatalf("empty installation_id must fall back to DefaultUserAgent")
+	}
+
+	all := NewAccountLinuxUserAgents()
+	if len(all) != 30 {
+		t.Fatalf("len(NewAccountLinuxUserAgents()) = %d, want 30", len(all))
+	}
+	seen := make(map[string]bool, len(all))
+	for _, ua := range all {
+		if seen[ua] {
+			t.Fatalf("duplicate Linux preset User-Agent: %q", ua)
+		}
+		seen[ua] = true
+		orig, ver, _, term, suffix, ok := codexprim.ParseOfficialUserAgent(ua)
+		if !ok || orig != DefaultOriginator || ver != OfficialVersion || term == "" || suffix != DefaultOriginator+"; "+OfficialVersion {
+			t.Fatalf("preset %q failed ParseOfficialUserAgent: ok=%v orig=%q ver=%q term=%q suffix=%q", ua, ok, orig, ver, term, suffix)
+		}
+		if !codexprim.IsLinuxUserAgent(ua) {
+			t.Fatalf("preset %q failed IsLinuxUserAgent", ua)
+		}
+		p := ResolvePersona(ua, DefaultOriginator, OfficialVersion)
+		if p.RuntimeOS != "linux" || p.Sandbox != "seccomp" || p.Arch != "x86_64" {
+			t.Fatalf("preset %q resolved non-Linux Persona: %+v", ua, p)
+		}
+		for tagName, tagVal := range map[string]string{
+			"app.version":    p.AppVersion,
+			"originator":     p.Originator,
+			"client_name":    p.ClientName,
+			"client_version": p.ClientVersion,
+			"rpc_transport":  p.RPCTransport,
+			"runtime_os":     p.RuntimeOS,
+			"otel_os":        p.OtelOS,
+			"os_version":     p.OSVersion,
+			"arch":           p.Arch,
+			"terminal":       p.Terminal,
+			"sandbox":        p.Sandbox,
+			"cols_bucket":    p.ColsBucket,
+			"rows_bucket":    p.RowsBucket,
+		} {
+			if !IsValidOTelTagValue(tagVal) {
+				t.Fatalf("preset %q produced invalid OTel tag %s=%q", ua, tagName, tagVal)
+			}
+		}
+	}
+
+	// Deterministic across calls and case-normalized UUIDs, diverse across installation IDs.
+	idA := "550e8400-e29b-41d4-a716-446655440000"
+	uaA1 := DeterministicLinuxUserAgent(idA)
+	uaA2 := DeterministicLinuxUserAgent("  " + strings.ToUpper(idA) + " ")
+	if uaA1 != uaA2 || !seen[uaA1] {
+		t.Fatalf("DeterministicLinuxUserAgent mismatch: %q vs %q", uaA1, uaA2)
+	}
+	distinct := make(map[string]bool)
+	for i := 1; i <= 64; i++ {
+		inst := codexprim.AccountInstallationID(int64(i))
+		got := DeterministicLinuxUserAgent(inst)
+		if !seen[got] {
+			t.Fatalf("DeterministicLinuxUserAgent(%q) = %q not in official table", inst, got)
+		}
+		distinct[got] = true
+	}
+	if len(distinct) < 15 {
+		t.Fatalf("expected wide diversification across 64 installation IDs, got only %d distinct presets", len(distinct))
 	}
 }

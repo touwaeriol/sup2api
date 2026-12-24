@@ -16,7 +16,7 @@ import {
   type SelectOption
 } from '@sub2api/ui'
 import { useCodexHost, type ThresholdDir } from './host'
-import { DEFAULT_AUTOMATION, SETTINGS_DEFAULTS, SETTINGS_RULES, type CodexSettingsValue } from './settings'
+import { DEFAULT_AUTOMATION, linuxUserAgentRule, SETTINGS_DEFAULTS, SETTINGS_RULES, type CodexSettingsValue } from './settings'
 import { formatDays, invalidateAutomation, setAutomationDefaults } from './automation'
 import { CLI_ORIGINATOR, CODEX_CLI_VERSION, type PresetIdentity } from './presets/catalog'
 import { defaultPresetIdentity } from './presets/selector'
@@ -27,7 +27,10 @@ const t = host.t
 const settings = usePluginSettings<CodexSettingsValue>({
   pluginKey: host.plugin.key,
   api: host.api,
-  rules: SETTINGS_RULES,
+  rules: {
+    ...SETTINGS_RULES,
+    user_agent: linuxUserAgentRule(() => t('agent.invalid'), () => t('agent.notLinux'))
+  },
   defaults: SETTINGS_DEFAULTS
 })
 const releaseOrig = settings.claim('originator', () => t('settings.upstreamIdentity'))
