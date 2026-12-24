@@ -1392,7 +1392,7 @@ func TestClaudeCodeEndToEndWireConvergenceForeignToolFoldingAndHTTPFallback(t *t
 			"input": [
 				{"type": "message", "role": "developer", "content": "x-anthropic-billing-header: cc_version=2.1.76; cch=222bbb;"},
 				{"type": "message", "role": "user", "content": [
-					{"type": "input_text", "text": "<environment_context>\n  <cwd>/workspace</cwd>\n  <shell>zsh</shell>\n  <shell_version>5.9</shell_version>\n  <timezone>America/Los_Angeles</timezone>\n  <current_date>2026-12-24</current_date>\n</environment_context>"},
+					{"type": "input_text", "text": "<environment_context>\n  <cwd>/workspace</cwd>\n  <shell>zsh</shell>\n  <shell_version>5.9</shell_version>\n  <timezone>America/Los_Angeles</timezone>\n  <current_date>2026-12-23</current_date>\n</environment_context>"},
 					{"type": "input_text", "text": "<system-reminder>Plan mode active</system-reminder>\n<local-command-caveat>Local command caveat</local-command-caveat>\nCheck CLAUDE.md and .claude/settings.json"}
 				]}
 			]
@@ -1405,7 +1405,7 @@ func TestClaudeCodeEndToEndWireConvergenceForeignToolFoldingAndHTTPFallback(t *t
 		"You are Claude Code, Anthropic's official CLI for Claude.",
 		"<system-reminder>", "</system-reminder>",
 		"<local-command-caveat>", "</local-command-caveat>",
-		"<shell_version>", "<timezone>", "<current_date>",
+		"<shell_version>", "America/Los_Angeles", "2026-12-23",
 		`"request_country"`, `"access_programs"`,
 		"msg_input_",
 	} {
@@ -1418,6 +1418,7 @@ func TestClaudeCodeEndToEndWireConvergenceForeignToolFoldingAndHTTPFallback(t *t
 		"<context_note>Read CLAUDE.md first.</context_note>",
 		"<context_note>Plan mode active</context_note>",
 		"<context_note>Local command caveat</context_note>",
+		"<timezone>UTC</timezone>", "<current_date>2029-02-05</current_date>",
 		"CLAUDE.md", ".claude/settings.json",
 	} {
 		if !strings.Contains(b1Str, required) {
@@ -1580,27 +1581,42 @@ func TestClaudeCodeEndToEndWireConvergenceForeignToolFoldingAndHTTPFallback(t *t
 		ep.Get("total_tokens").Int() != 540 {
 		t.Fatalf("foreign tool 3-step folding mismatch: %s", ep.Raw)
 	}
-	if fallbackCount1 != 1 {
-		t.Fatalf("expected exactly 1 codex.transport.fallback_to_http within 5m window across 3 HTTP steps, got %d (payloads=%v)", fallbackCount1, otlpPayloads)
+	if fallbackCount1 != 0 {
+		t.Fatalf("pure HTTP steps without prior WS failure must emit 0 codex.transport.fallback_to_http, got %d (payloads=%v)", fallbackCount1, otlpPayloads)
 	}
 
-	// Advance past the 5-minute window (+5m), run 1 more HTTP turn, and verify a 2nd fallback_to_http is emitted!
+	// Emit a WS 426 Upgrade Required handshake observation + a duplicate within 5m:
+	// verify 1 fallback_to_http with official reason=unexpected_status and http_status_code=426;
+	// after +5m cooldown expiry, another WS failure emits a 2nd fallback_to_http.
+	for _, wsTurn := range []string{turnID, turnID + "-dup"} {
+		ws426, _ := json.Marshal(bgtelemetry.BridgeWireObservation{
+			Kind: bgtelemetry.ObsKindHeaders, Transport: "ws",
+			URL: "https://chatgpt.com/backend-api/codex/responses", Status: 426,
+			AccountID: acc.GetId(), ProxyFP: "direct", ThreadID: thrID, TurnID: wsTurn,
+		})
+		p.Simulator().ObserveBridgeLine(ws426)
+	}
+	if err := p.Simulator().Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	advance(65 * time.Second)
+	p.Simulator().Service().TriggerOwnerTick(ctx)
+
+	outMu.Lock()
+	afterWS426Count := countOTLPMetricDataPoints(otlpPayloads, "codex.transport.fallback_to_http")
+	joinedPayloads := strings.Join(otlpPayloads, "\n")
+	outMu.Unlock()
+	if afterWS426Count != 1 || !strings.Contains(joinedPayloads, `"unexpected_status"`) || !strings.Contains(joinedPayloads, `"426"`) {
+		t.Fatalf("expected 1 WS 426 fallback_to_http with unexpected_status/426 tags within 5m window, got count=%d payloads=%s", afterWS426Count, joinedPayloads)
+	}
+
 	advance(5 * time.Minute)
-	upNext := relayed(t, h, &pluginv1.ExecuteRequest{
-		Meta:    step1Req.Meta,
-		Account: acc,
-		Body:    []byte(`{"model":"gpt-6.3-astra","user":"` + ccUser + `","tools":` + toolsJSON + `,"input":"next turn after 5m"}`),
+	wsConnFail, _ := json.Marshal(bgtelemetry.BridgeWireObservation{
+		Kind: bgtelemetry.ObsKindHeaders, Transport: "ws",
+		URL: "https://chatgpt.com/backend-api/codex/responses", Status: 0,
+		AccountID: acc.GetId(), ProxyFP: "direct", ThreadID: thrID, TurnID: turnID + "-after5m",
 	})
-	turnNext := gjson.GetBytes(upNext.GetBody(), "client_metadata.turn_id").Str
-	obsNext, _ := json.Marshal(bgtelemetry.BridgeWireObservation{
-		Kind: bgtelemetry.ObsKindTurnDone, Transport: "http",
-		URL: "https://chatgpt.com/backend-api/codex/responses", Status: 200,
-		AccountID: acc.GetId(), ProxyFP: "direct", ThreadID: thrID, TurnID: turnNext,
-		ResponseID: "resp_e2e_4", CompletedStatus: "completed",
-		ObsTimingWire:  bgtelemetry.ObsTimingWire{TTFTMs: &ttft, DurationMs: &dur},
-		ObsPayloadWire: bgtelemetry.ObsPayloadWire{Usage: &simstate.UsageObservation{InputTokens: 50, OutputTokens: 10, TotalTokens: 60}},
-	})
-	p.Simulator().ObserveBridgeLine(obsNext)
+	p.Simulator().ObserveBridgeLine(wsConnFail)
 	if err := p.Simulator().Flush(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1609,9 +1625,10 @@ func TestClaudeCodeEndToEndWireConvergenceForeignToolFoldingAndHTTPFallback(t *t
 
 	outMu.Lock()
 	fallbackCount2 := countOTLPMetricDataPoints(otlpPayloads, "codex.transport.fallback_to_http")
+	joinedPayloads2 := strings.Join(otlpPayloads, "\n")
 	outMu.Unlock()
-	if fallbackCount2 != 2 {
-		t.Fatalf("expected 2nd codex.transport.fallback_to_http after 5m window expiry, got %d", fallbackCount2)
+	if fallbackCount2 != 2 || !strings.Contains(joinedPayloads2, `"connection_failed"`) || !strings.Contains(joinedPayloads2, `"none"`) {
+		t.Fatalf("expected 2nd codex.transport.fallback_to_http (connection_failed/none) after 5m window expiry, got %d payloads=%s", fallbackCount2, joinedPayloads2)
 	}
 }
 

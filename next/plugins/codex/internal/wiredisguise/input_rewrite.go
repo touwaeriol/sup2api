@@ -190,7 +190,7 @@ func rewriteStringInput(src []byte, input gjson.Result, leadDevs [][]byte, ids T
 	if len(rawStrLiteral) <= 1024 && strings.TrimSpace(input.Str) == "" {
 		return joinJSONArray(leadDevs)
 	}
-	cleanedText := scrubUserText(input.Str)
+	cleanedText := scrubUserText(input.Str, ids.NowMs)
 	if cleanedText != input.Str {
 		rawStrLiteral = marshalJSONNoEscape(cleanedText)
 	}

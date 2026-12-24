@@ -58,10 +58,12 @@ func (s *Simulator) SimulateTest(
 	model string,
 	protocols []string,
 ) (*pluginv1.BuildTestRequestResponse, error) {
+	settings := s.settings()
+	agent := creds.ResolveAgent(settings)
 	model = cmp.Or(strings.TrimSpace(model), DefaultTestModel)
 	seed := map[string]any{
 		"model": model,
-		"input": testInputWithDefaultLinuxEnvContext("ping"),
+		"input": testInputWithDefaultEnvContext("ping", agent.UserAgent),
 	}
 	i := slices.IndexFunc(protocols, func(p string) bool {
 		return p == wiredisguise.ProtocolResponses || p == wiredisguise.ProtocolChat || p == wiredisguise.ProtocolImages
@@ -76,7 +78,7 @@ func (s *Simulator) SimulateTest(
 		isImage = true
 		clientProto = wiredisguise.ProtocolImages
 		seed["model"] = ImageChatModel
-		seed["input"] = testInputWithDefaultLinuxEnvContext("a small white dot")
+		seed["input"] = testInputWithDefaultEnvContext("a small white dot", agent.UserAgent)
 		seed["tools"] = []map[string]any{{"type": "image_generation", "model": model, "output_format": "png", "quality": "low"}}
 		seed["tool_choice"] = map[string]string{"type": "image_generation"}
 	}
@@ -91,8 +93,6 @@ func (s *Simulator) SimulateTest(
 		return nil, err
 	}
 
-	settings := s.settings()
-	agent := creds.ResolveAgent(settings)
 	ids := buildTestTurnIdentity(acc.GetId(), creds.InstallationID, agent.Originator, agent.UserAgent, !settings.EffectiveTelemetryEnabled(), nowMs)
 	var routingOverride string
 	if svc := s.svc.Load(); svc != nil && acc.GetId() > 0 {

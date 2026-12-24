@@ -65,12 +65,16 @@ func TestBuiltinPlatforms(t *testing.T) {
 				}
 			}
 			if r.Name == "openai-prompt-cache-key" {
+				// All built-in keySources for openai-prompt-cache-key MUST be strictly
+				// session-scoped (CONTRACTS §169): static user-scoped fields such as
+				// body:user or arbitrary metadata.user_id must never be included, or
+				// converted requests would collapse all concurrent conversations of one
+				// user onto a single upstream Codex thread-id and turn_state.
 				wantSources := []manifest.StickyKeySource{
 					{Type: "body", Path: "prompt_cache_key"},
-					{Type: "body", Path: "metadata.user_id"},
-					{Type: "body", Path: "user"},
 					{Type: "header", Name: "session_id"},
 					{Type: "header", Name: "conversation_id"},
+					{Type: "header", Name: "x-session-id"},
 				}
 				if !slices.Equal(r.KeySources, wantSources) {
 					t.Errorf("openai-prompt-cache-key keySources = %+v, want %+v", r.KeySources, wantSources)

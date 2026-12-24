@@ -33,8 +33,8 @@ pub(crate) use crate::header_order::{
 };
 pub(crate) use crate::net_policy::normalize_proxy_url;
 use crate::net_policy::{
-    build_redirect_policy, effective_reqwest_proxy_url, ensure_public_resolved_host,
-    extract_private_proxy_domain_host, validate_url_policy, GuardedDnsResolver,
+    build_redirect_policy, ensure_public_resolved_host, extract_private_proxy_domain_host,
+    validate_url_policy, GuardedDnsResolver,
 };
 use crate::scope::resolve_account_scope;
 use crate::turn_anchor::is_codex_responses_endpoint;
@@ -331,8 +331,7 @@ impl CodexHttpPool {
 
         builder = match &key.proxy {
             Some(proxy_url) => {
-                let effective_proxy = effective_reqwest_proxy_url(proxy_url, key.allow_private);
-                let proxy = reqwest::Proxy::all(&effective_proxy)
+                let proxy = reqwest::Proxy::all(proxy_url)
                     .map_err(|e| format!("invalid proxy URL: {e}"))?;
                 builder.proxy(proxy).dns_resolver(resolver)
             }

@@ -19,25 +19,39 @@ import (
 )
 
 const (
-	defaultLinuxEnvContextMarker   = "<environment_context>"
-	defaultLinuxEnvContextItemJSON = `{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/home/user</cwd>\n  <shell>bash</shell>\n</environment_context>"}]}`
+	defaultEnvContextMarker          = "<environment_context>"
+	defaultLinuxEnvContextItemJSON   = `{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/home/user</cwd>\n  <shell>bash</shell>\n</environment_context>"}]}`
+	defaultMacOSEnvContextItemJSON   = `{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/Users/user</cwd>\n  <shell>zsh</shell>\n</environment_context>"}]}`
+	defaultWindowsEnvContextItemJSON = `{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>C:\\Users\\user</cwd>\n  <shell>powershell</shell>\n</environment_context>"}]}`
 )
 
-func testInputWithDefaultLinuxEnvContext(prompt string) json.RawMessage {
+func defaultEnvContextItemForUserAgent(userAgent string) string {
+	switch codexprim.ClassifyOSFamily(userAgent) {
+	case "macos":
+		return defaultMacOSEnvContextItemJSON
+	case "windows":
+		return defaultWindowsEnvContextItemJSON
+	default:
+		return defaultLinuxEnvContextItemJSON
+	}
+}
+
+func testInputWithDefaultEnvContext(prompt, userAgent string) json.RawMessage {
+	envItem := defaultEnvContextItemForUserAgent(userAgent)
 	userArr := wiredisguise.UserMessageJSON(prompt)
 	if len(userArr) < 2 || userArr[0] != '[' {
 		return json.RawMessage(userArr)
 	}
-	out := make([]byte, 0, len(defaultLinuxEnvContextItemJSON)+len(userArr)+1)
+	out := make([]byte, 0, len(envItem)+len(userArr)+1)
 	out = append(out, '[')
-	out = append(out, defaultLinuxEnvContextItemJSON...)
+	out = append(out, envItem...)
 	out = append(out, ',')
 	out = append(out, userArr[1:]...)
 	return json.RawMessage(out)
 }
 
-func injectDefaultLinuxEnvContextIfBareProbe(rawBody []byte) []byte {
-	if len(rawBody) == 0 || bytes.Contains(rawBody, []byte(defaultLinuxEnvContextMarker)) {
+func injectDefaultEnvContextIfBareProbe(rawBody []byte, userAgent string) []byte {
+	if len(rawBody) == 0 || bytes.Contains(rawBody, []byte(defaultEnvContextMarker)) {
 		return rawBody
 	}
 	d, err := jsonedit.Parse(rawBody)
@@ -45,7 +59,7 @@ func injectDefaultLinuxEnvContextIfBareProbe(rawBody []byte) []byte {
 		return rawBody
 	}
 	root := d.Root()
-	if strings.Contains(root.Get("instructions").Str, defaultLinuxEnvContextMarker) {
+	if strings.Contains(root.Get("instructions").Str, defaultEnvContextMarker) {
 		return rawBody
 	}
 	inField := root.Get("input")
@@ -54,10 +68,10 @@ func injectDefaultLinuxEnvContextIfBareProbe(rawBody []byte) []byte {
 	}
 	switch {
 	case inField.Type == gjson.String:
-		if strings.TrimSpace(inField.Str) == "" || strings.Contains(inField.Str, defaultLinuxEnvContextMarker) {
+		if strings.TrimSpace(inField.Str) == "" || strings.Contains(inField.Str, defaultEnvContextMarker) {
 			return rawBody
 		}
-		d.Replace(inField, testInputWithDefaultLinuxEnvContext(inField.Str))
+		d.Replace(inField, testInputWithDefaultEnvContext(inField.Str, userAgent))
 		if out, err := d.Bytes(); err == nil {
 			return out
 		}
@@ -67,10 +81,11 @@ func injectDefaultLinuxEnvContextIfBareProbe(rawBody []byte) []byte {
 		if len(items) != 1 || !isBareSingleUserPromptWithoutEnv(items[0]) {
 			return rawBody
 		}
+		envItem := defaultEnvContextItemForUserAgent(userAgent)
 		rawItem := strings.TrimSpace(items[0].Raw)
-		spliced := make([]byte, 0, len(defaultLinuxEnvContextItemJSON)+len(rawItem)+3)
+		spliced := make([]byte, 0, len(envItem)+len(rawItem)+3)
 		spliced = append(spliced, '[')
-		spliced = append(spliced, defaultLinuxEnvContextItemJSON...)
+		spliced = append(spliced, envItem...)
 		spliced = append(spliced, ',')
 		spliced = append(spliced, rawItem...)
 		spliced = append(spliced, ']')
@@ -94,7 +109,7 @@ func isBareSingleUserPromptWithoutEnv(item gjson.Result) bool {
 	}
 	content := item.Get("content")
 	if content.Type == gjson.String {
-		return strings.TrimSpace(content.Str) != "" && !strings.Contains(content.Str, defaultLinuxEnvContextMarker)
+		return strings.TrimSpace(content.Str) != "" && !strings.Contains(content.Str, defaultEnvContextMarker)
 	}
 	if !content.IsArray() {
 		return false
@@ -102,7 +117,7 @@ func isBareSingleUserPromptWithoutEnv(item gjson.Result) bool {
 	hasText := false
 	for _, part := range content.Array() {
 		if t := part.Get("text"); t.Type == gjson.String {
-			if strings.Contains(t.Str, defaultLinuxEnvContextMarker) {
+			if strings.Contains(t.Str, defaultEnvContextMarker) {
 				return false
 			}
 			if strings.TrimSpace(t.Str) != "" {

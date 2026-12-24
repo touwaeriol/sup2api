@@ -143,8 +143,8 @@ func scrubDeveloperText(text string) string {
 	return neutralizeThirdPartyPromptFingerprints(s)
 }
 
-func scrubUserText(text string) string {
-	s := scrubEnvironmentContextBlocks(text)
+func scrubUserText(text string, nowMs int64) string {
+	s := scrubEnvironmentContextBlocks(text, nowMs)
 	return neutralizeThirdPartyPromptFingerprints(s)
 }
 
@@ -157,7 +157,7 @@ func mightNeedInputTextScrub(elemSlice []byte) bool {
 		containsASCIIFold(raw, "x-anthropic-billing-header:")
 }
 
-func preScrubInputObject(elemSlice []byte) (scrubbed []byte, dropEmpty bool) {
+func preScrubInputObject(elemSlice []byte, nowMs int64) (scrubbed []byte, dropEmpty bool) {
 	if !mightNeedInputTextScrub(elemSlice) {
 		return elemSlice, false
 	}
@@ -176,19 +176,21 @@ func preScrubInputObject(elemSlice []byte) (scrubbed []byte, dropEmpty bool) {
 	}
 	content := item.Get("content")
 	if content.Type == gjson.String {
-		return preScrubStringContentItem(elemSlice, content, isDev)
+		return preScrubStringContentItem(elemSlice, content, isDev, nowMs)
 	}
 	if content.IsArray() {
-		return preScrubArrayContentItem(elemSlice, content, isDev)
+		return preScrubArrayContentItem(elemSlice, content, isDev, nowMs)
 	}
 	return elemSlice, false
 }
 
-func preScrubStringContentItem(elemSlice []byte, content gjson.Result, isDev bool) ([]byte, bool) {
+func preScrubStringContentItem(elemSlice []byte, content gjson.Result, isDev bool, nowMs int64) ([]byte, bool) {
 	orig := content.Str
-	next := scrubUserText(orig)
+	var next string
 	if isDev {
 		next = scrubDeveloperText(orig)
+	} else {
+		next = scrubUserText(orig, nowMs)
 	}
 	if next == orig {
 		return elemSlice, false
@@ -205,7 +207,7 @@ func preScrubStringContentItem(elemSlice []byte, content gjson.Result, isDev boo
 	return edited, false
 }
 
-func preScrubArrayContentItem(elemSlice []byte, content gjson.Result, isDev bool) ([]byte, bool) {
+func preScrubArrayContentItem(elemSlice []byte, content gjson.Result, isDev bool, nowMs int64) ([]byte, bool) {
 	parts := content.Array()
 	if len(parts) == 0 {
 		return elemSlice, false
@@ -220,9 +222,11 @@ func preScrubArrayContentItem(elemSlice []byte, content gjson.Result, isDev bool
 			continue
 		}
 		orig := tField.Str
-		next := scrubUserText(orig)
+		var next string
 		if isDev {
 			next = scrubDeveloperText(orig)
+		} else {
+			next = scrubUserText(orig, nowMs)
 		}
 		if next == orig {
 			kept = append(kept, sliceOfResult(elemSlice, part))

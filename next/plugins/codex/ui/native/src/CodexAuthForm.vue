@@ -296,7 +296,7 @@ function onAuthorized(creds: CodexCredentials) {
   fresh.value = creds
   flowBusy.value = false
   localError.value = ''
-  const merged = mergeCredentials(effectiveModel.value, creds)
+  const merged = mergeCredentials(effectiveModel.value, creds, { keepExistingAgent: editing.value })
   if (typeof merged.installation_id === 'string') {
     prefillInstallationId.value = merged.installation_id
   }

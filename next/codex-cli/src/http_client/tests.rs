@@ -1099,121 +1099,16 @@ async fn responses_post_reuses_turn_scoped_client_within_same_turn_and_isolates_
         .is_none());
 }
 
-#[tokio::test]
-async fn public_socks5_proxy_auto_upgrades_to_socks5h_remote_dns_preserving_account_scope() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    assert_eq!(
-        effective_reqwest_proxy_url("socks5://user:pass@127.0.0.1:1080", false),
-        "socks5h://user:pass@127.0.0.1:1080"
-    );
-    assert_eq!(
-        effective_reqwest_proxy_url("SOCKS5://proxy.example.com:1080", false),
-        "socks5h://proxy.example.com:1080"
-    );
-    assert_eq!(
-        effective_reqwest_proxy_url("socks5h://127.0.0.1:1080", false),
-        "socks5h://127.0.0.1:1080"
-    );
-    assert_eq!(
-        effective_reqwest_proxy_url("http://127.0.0.1:8080", false),
-        "http://127.0.0.1:8080"
-    );
-    assert_eq!(
-        effective_reqwest_proxy_url("socks5://127.0.0.1:1080", true),
-        "socks5://127.0.0.1:1080"
-    );
-
-    // Account scope hashing must continue using the raw `socks5://` string so
-    // existing Redis cookie jar scopes stay 100% unchanged.
+#[test]
+fn proxy_scheme_is_preserved_verbatim_without_auto_upgrading_socks5_to_socks5h() {
     let auth_headers = vec![("authorization".to_string(), "Bearer tok-123".to_string())];
     let raw_socks5 = normalize_proxy_url("SOCKS5://user:pass@127.0.0.1:1080", false, true).unwrap();
+    let raw_socks5h =
+        normalize_proxy_url("SOCKS5H://user:pass@127.0.0.1:1080", false, true).unwrap();
     assert_eq!(raw_socks5, "socks5://user:pass@127.0.0.1:1080");
+    assert_eq!(raw_socks5h, "socks5h://user:pass@127.0.0.1:1080");
+
     let scope_socks5 = resolve_account_scope(None, Some(&raw_socks5), &auth_headers);
-    let scope_socks5h = resolve_account_scope(
-        None,
-        Some("socks5h://user:pass@127.0.0.1:1080"),
-        &auth_headers,
-    );
+    let scope_socks5h = resolve_account_scope(None, Some(&raw_socks5h), &auth_headers);
     assert_ne!(scope_socks5, scope_socks5h);
-
-    // Mock SOCKS5 proxy verifying that public outbound `socks5://` sends
-    // ATYP=DOMAIN (0x03) without attempting local DNS resolution on the unresolvable target host.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = listener.local_addr().unwrap();
-    let proxy_task = tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.unwrap();
-        let mut greeting = [0u8; 2];
-        sock.read_exact(&mut greeting).await.unwrap();
-        assert_eq!(greeting[0], 0x05);
-        let mut methods = vec![0u8; greeting[1] as usize];
-        sock.read_exact(&mut methods).await.unwrap();
-        assert!(methods.contains(&0x00));
-        sock.write_all(&[0x05, 0x00]).await.unwrap();
-
-        let mut req_head = [0u8; 4];
-        sock.read_exact(&mut req_head).await.unwrap();
-        assert_eq!(
-            req_head,
-            [0x05, 0x01, 0x00, 0x03],
-            "expected SOCKS5 CONNECT with ATYP=DOMAIN (0x03)"
-        );
-        let mut domain_len = [0u8; 1];
-        sock.read_exact(&mut domain_len).await.unwrap();
-        let mut domain = vec![0u8; domain_len[0] as usize];
-        sock.read_exact(&mut domain).await.unwrap();
-        let mut port_bytes = [0u8; 2];
-        sock.read_exact(&mut port_bytes).await.unwrap();
-
-        sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x00])
-            .await
-            .unwrap();
-
-        let mut http_buf = Vec::new();
-        let mut tmp = [0u8; 1024];
-        while !http_buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            let n = sock.read(&mut tmp).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            http_buf.extend_from_slice(&tmp[..n]);
-        }
-        sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
-            .await
-            .unwrap();
-
-        (
-            String::from_utf8(domain).unwrap(),
-            u16::from_be_bytes(port_bytes),
-        )
-    });
-
-    let pool = CodexHttpPool::new();
-    let spec = HttpRequestSpec {
-        method: "GET".into(),
-        url: "http://remote-dns-only.chatgpt.example/backend-api/wham/usage".into(),
-        headers: auth_headers.clone(),
-        proxy: Some(format!("socks5://{proxy_addr}")),
-        allow_private: false,
-        allow_private_proxy: true,
-        from_bridge: true,
-        ..Default::default()
-    };
-    let resp = pool.execute(&spec, Bytes::new()).await.unwrap();
-    assert_eq!(resp.status().as_u16(), 200);
-    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"ok");
-
-    let (got_domain, got_port) = proxy_task.await.unwrap();
-    assert_eq!(got_domain, "remote-dns-only.chatgpt.example");
-    assert_eq!(got_port, 80);
-
-    let expected_mock_scope =
-        resolve_account_scope(None, Some(&format!("socks5://{proxy_addr}")), &auth_headers);
-    let keys: Vec<PoolKey> = pool.clients.read().unwrap().keys().cloned().collect();
-    assert_eq!(keys.len(), 1);
-    assert_eq!(keys[0].scope, expected_mock_scope);
-    assert_eq!(
-        keys[0].proxy.as_deref(),
-        Some(format!("socks5://{proxy_addr}")).as_deref()
-    );
 }

@@ -156,7 +156,7 @@ func rewriteOneInputObject(
 	profile ModelProfile,
 	mappableCallIDs map[string]bool,
 ) []byte {
-	scrubbedSlice, dropScrubbed := preScrubInputObject(elemSlice)
+	scrubbedSlice, dropScrubbed := preScrubInputObject(elemSlice, ids.NowMs)
 	if dropScrubbed {
 		return nil
 	}

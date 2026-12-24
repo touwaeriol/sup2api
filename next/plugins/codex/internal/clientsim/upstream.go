@@ -62,8 +62,9 @@ func (s *Simulator) SimulateUpstream(ctx context.Context, req UpstreamInput) (*p
 	if err != nil {
 		return nil, err
 	}
+	agent := req.Credentials.ResolveAgent(settings)
 	if env.IsProbe {
-		rawBody = injectDefaultLinuxEnvContextIfBareProbe(rawBody)
+		rawBody = injectDefaultEnvContextIfBareProbe(rawBody, agent.UserAgent)
 	}
 
 	// 2. Single merged PrecheckRequest for cross-account failover + WS previous_response_id continuation ([P1-4]).
@@ -74,7 +75,6 @@ func (s *Simulator) SimulateUpstream(ctx context.Context, req UpstreamInput) (*p
 	)
 
 	// 3. Derive deterministic base TurnIdentity.
-	agent := req.Credentials.ResolveAgent(settings)
 	sb, expSB := wiredisguise.SandboxForUserAgent(agent.UserAgent)
 	telemetryOn := settings.EffectiveTelemetryEnabled()
 	ids := wiredisguise.DeriveIdentityWithOptions(

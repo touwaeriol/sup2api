@@ -63,13 +63,10 @@ const batchKey = "batch"
 // (a manual re-check, the periodic batch) while its verifications go on.
 const pollInterval = 3 * time.Second
 
-// runWindow is how long before its deadline a run stops starting
-// verifications: the longest one takes, so that one started in time is
-// never cut by the run's end. A verification sends its probes at once and
-// replenishes missing slots up to ikale.MaxRetries waves (each wave at most
-// probeTimeoutMax), plus a minute for the analysis and probeStoreMargin to
-// store it. The run then continues in a new run (ContinueAfter) with the
-// pairs left running.
+// runWindow is how long before its deadline a run stops starting new
+// verifications so in-flight work finishes cleanly before taskTimeout and
+// remaining running pairs hand off via ContinueAfter (any verification queued
+// behind an active same-account probe also exits early via runEnding).
 const runWindow = (1+ikale.MaxRetries)*probeTimeoutMax + time.Minute + probeStoreMargin
 
 // enqueue marks the pairs running and queues the JobManual run that
@@ -152,7 +149,7 @@ func (p *Plugin) runManual(ctx context.Context, _ pluginsdk.JobRun) (pluginsdk.J
 			b, err := p.nextBatch(ctx, s, skip(f.mark()))
 			if b != nil {
 				for _, k := range b.keys {
-					f.start(k, func() { p.verifyOne(ctx, b, k, t) })
+					f.start(k, func() { p.verifyOne(ctx, stopAt, b, k, t) })
 				}
 				continue // look again at once: nothing new is the usual answer
 			}
@@ -301,8 +298,8 @@ func (p *Plugin) nextBatch(ctx context.Context, s store, skip func(pairKey) bool
 }
 
 // verifyOne verifies pair k of the batch and counts it.
-func (p *Plugin) verifyOne(ctx context.Context, b *batch, k pairKey, t *tally) {
-	state, err := p.verifyPair(ctx, b, k)
+func (p *Plugin) verifyOne(ctx context.Context, stopAt time.Time, b *batch, k pairKey, t *tally) {
+	state, err := p.verifyPairAt(ctx, stopAt, b, k)
 	if err != nil {
 		p.log.Warn("modelcheck: store a verification failed", "account_id", k.AccountID, "model", k.Model, "error", err.Error())
 	}
@@ -381,6 +378,10 @@ const (
 // stateSkipped returned. It returns the state stored; an error means
 // nothing was stored.
 func (p *Plugin) verifyPair(ctx context.Context, b *batch, k pairKey) (string, error) {
+	return p.verifyPairAt(ctx, time.Time{}, b, k)
+}
+
+func (p *Plugin) verifyPairAt(ctx context.Context, stopAt time.Time, b *batch, k pairKey) (string, error) {
 	acct := b.cat.byID[k.AccountID]
 	if acct != nil && !b.cfg.Verifies(acct.GetStatus()) {
 		return stateSkipped, b.s.setError(ctx, k, "skipped: the account is "+acct.GetStatus())
@@ -394,11 +395,11 @@ func (p *Plugin) verifyPair(ctx context.Context, b *batch, k pairKey) (string, e
 		// The configuration or the account changed since it was queued.
 		return model.StateError, b.s.setError(ctx, k, "no longer verified by the configuration")
 	}
-	done := p.verify(ctx, mt, k.AccountID)
+	done := p.verifyAt(ctx, stopAt, mt, k.AccountID)
 	// The verdict is stored even when the run's context ends meanwhile.
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if done.result.State == model.StateError && runEnding(ctx) {
+	if done.cut || (done.result.State == model.StateError && runEnding(ctx)) {
 		// Cut by the run's end, not failed: its probes go into the history
 		// and the pair stays running, verified again by the next run.
 		if done.run != nil {
@@ -427,6 +428,7 @@ type verification struct {
 	result model.Result
 	run    *model.Run
 	trace  *verifier.Trace
+	cut    bool
 }
 
 // runSummary is the verdict of a run of the history (model.Run.Summary).
@@ -487,6 +489,10 @@ func (p *Plugin) acquireAccount(ctx context.Context, accountID int64) (func(), e
 // as one round: rounds_planned 1, rounds_completed 1 when the answers were
 // ranked; the votes columns stay 0 (nothing reads them).
 func (p *Plugin) verify(ctx context.Context, mt rules.ModelTarget, accountID int64) verification {
+	return p.verifyAt(ctx, time.Time{}, mt, accountID)
+}
+
+func (p *Plugin) verifyAt(ctx context.Context, stopAt time.Time, mt rules.ModelTarget, accountID int64) verification {
 	now := p.now().UTC()
 	r := model.Result{AccountID: accountID, Model: mt.Model, Verifier: mt.Verifier, State: model.StateError, CheckedAt: &now}
 	v, err := p.verifiers.Get(mt.Verifier)
@@ -500,9 +506,9 @@ func (p *Plugin) verify(ctx context.Context, mt rules.ModelTarget, accountID int
 		return verification{result: r}
 	}
 	defer releaseAcct()
-	if runEnding(ctx) {
+	if due(stopAt) || runEnding(ctx) {
 		r.Message = context.DeadlineExceeded.Error()
-		return verification{result: r}
+		return verification{result: r, cut: true}
 	}
 	checkedAt := p.now().UTC()
 	r.CheckedAt = &checkedAt

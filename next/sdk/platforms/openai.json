@@ -378,20 +378,16 @@
           "path": "prompt_cache_key"
         },
         {
-          "type": "body",
-          "path": "metadata.user_id"
-        },
-        {
-          "type": "body",
-          "path": "user"
-        },
-        {
           "type": "header",
           "name": "session_id"
         },
         {
           "type": "header",
           "name": "conversation_id"
+        },
+        {
+          "type": "header",
+          "name": "x-session-id"
         }
       ],
       "ttlSeconds": 3600,
