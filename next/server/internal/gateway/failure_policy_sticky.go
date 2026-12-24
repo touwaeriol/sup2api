@@ -11,10 +11,11 @@ import (
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
 )
 
-// A binding is written when its account is picked, never after the request:
-// concurrent requests of a new session must see it (docs/audits/
-// 2026-11-04-sticky-load-tier.md §3). Claiming and releasing compare accounts,
-// not values, so requests of one session never lose a race to each other.
+// A binding is written once its account has admitted the request (pickAttempt),
+// never after the request: concurrent requests of a new session must see it
+// (docs/audits/2026-11-04-sticky-load-tier.md §3), and go to an account that
+// takes the session. Claiming and releasing compare accounts, not values, so
+// requests of one session never lose a race to each other.
 // stickyAccountLua reads a binding's account: "<id>", or a rolling update's
 // older "v1:<generation>:<id>".
 const stickyAccountLua = `local function account(v) if not v then return '0' end return string.match(v, ':(%d+)$') or v end
@@ -95,24 +96,9 @@ func (c *call) releaseBinding(ctx context.Context, id int64) error {
 	return nil
 }
 
-// unclaimBinding takes back the binding this request made to account id, which
-// then did not admit it: the session goes to the account that serves it. One
-// the session had before stays.
-func (c *call) unclaimBinding(ctx context.Context, id int64) {
-	s := c.sticky
-	if s == nil || s.claimed != id {
-		return
-	}
-	released := s.released
-	if err := c.releaseBinding(ctx, id); err != nil {
-		slog.WarnContext(ctx, "gateway: release sticky binding", "err", err)
-	}
-	// The session was never served there, so leaving is no rebind.
-	s.released = released
-}
-
 // releaseSession takes the request's session off the active sessions of the
-// account a retry leaves (session caps, CONTRACTS §71.3): the session moves
+// account a retry, or a request following its session's binding elsewhere
+// (followPeer), leaves (session caps, CONTRACTS §71.3): the session moves
 // to the next account with its binding, and counting it on both would hold a
 // session slot of an account that no longer serves it. ref is the account
 // last admitted; its admission is released once.

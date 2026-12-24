@@ -14,9 +14,34 @@ type poolAvailability struct {
 	eligible []core.AccountRef // before the precheck
 	cands    []core.AccountRef // past it; while deferred only the bound account
 	// deferred: only the session's bound account was checked, the rest of
-	// eligible is once the request needs another one (expandPool).
+	// eligible is once the request needs another one (widenPool).
 	deferred bool
 	bound    map[int64]availabilityVerdict // the bound account's verdict, while deferred
+	// unrefused counts the accounts of eligible model availability has not
+	// refused, in the precheck or once picked (confirmPick). At 0 that is why
+	// the request finds no account (noAccountErr).
+	unrefused int
+}
+
+// loadPool reads the accounts the group offers the request and prepares the
+// pool of those able to serve it (preparePool). When none is, by configuration
+// alone, it says so before anything is checked, bound or converted for the
+// request: a 404 for an endpoint no account serves or a protocol binding, a
+// plain 503 for a model list (notServed). stickyCtx is what the binding is read
+// under, sessionOwn names a session no sticky rule does (sessionIdentity).
+func (c *call) loadPool(ctx, stickyCtx context.Context, sessionOwn func(string) string) *gwError {
+	all, err := c.g.d.Accounts.Candidates(ctx, c.principal.Group.ID, c.routeKeys)
+	if err != nil {
+		return fromCore(core.ErrUnavailable.WithCause(err), errTypeInternal)
+	}
+	if len(all) == 0 && c.endpointUnserved(ctx) {
+		return errEndpointNotServed
+	}
+	eligible, verdict := c.eligibleAccounts(all)
+	if e := c.notServed(ctx, verdict); e != nil {
+		return e
+	}
+	return c.preparePool(ctx, stickyCtx, eligible, sessionOwn)
 }
 
 // preparePool resolves the request's sticky binding first and runs either a
@@ -50,8 +75,7 @@ func (c *call) preparePool(ctx, stickyCtx context.Context, eligible []core.Accou
 	if gwe != nil {
 		return gwe
 	}
-	c.sched.eligible = len(eligible)
-	c.poolAvail = poolAvailability{eligible: eligible, cands: cands, deferred: true, bound: verdicts}
+	c.poolAvail = poolAvailability{eligible: eligible, cands: cands, deferred: true, bound: verdicts, unrefused: len(eligible)}
 	return nil
 }
 
@@ -70,27 +94,26 @@ func (c *call) checkPool(ctx context.Context, eligible []core.AccountRef, known 
 	}
 	cands, gwe := c.admitJudged(ctx, eligible, verdicts)
 	c.noteDropped(eligible, cands, core.SchedAvailabilityBlocked)
-	c.sched.eligible = len(cands)
-	c.poolAvail = poolAvailability{eligible: eligible, cands: cands}
+	c.poolAvail = poolAvailability{eligible: eligible, cands: cands, unrefused: len(cands)}
 	return gwe
 }
 
-// needFullPool reports whether scheduling has moved past the deferred
-// sticky-bound account and needs the full availability-filtered candidate pool.
-func (c *call) needFullPool(excluded map[int64]bool) bool {
+// widenPool is cands (allowedCandidates) or, once the request needs more than
+// the bound account the precheck was deferred for, the candidates of the whole
+// pool, which it then checks. The bound account is enough while its binding is
+// still to be tried and while the failure policy retries it, unless it is
+// excluded or, for the binding, no longer offered; and when it refused a request
+// that does not leave it.
+func (c *call) widenPool(ctx context.Context, cands []core.AccountRef, excluded map[int64]bool) ([]core.AccountRef, *gwError) {
 	if !c.poolAvail.deferred || c.sticky.refused {
-		return false
+		return cands, nil
 	}
-	id := c.poolAvail.cands[0].ID
-	toTry := !c.sticky.tried && c.sticky.bound == id
-	retry := c.failureState.same != nil && c.failureState.same.ID == id
-	return excluded[id] || !toTry && !retry
-}
-
-// expandPool runs the deferred precheck and answers the attempt's candidates
-// of the whole pool.
-func (c *call) expandPool(ctx context.Context) ([]core.AccountRef, *gwError) {
 	bound := c.poolAvail.cands[0].ID
+	toTry := !c.sticky.tried && c.sticky.bound == bound && len(cands) > 0
+	retry := c.failureState.same != nil && c.failureState.same.ID == bound
+	if !excluded[bound] && (toTry || retry) {
+		return cands, nil
+	}
 	if gwe := c.checkPool(ctx, c.poolAvail.eligible, c.poolAvail.bound); gwe != nil {
 		return nil, gwe
 	}
@@ -114,17 +137,6 @@ func (c *call) allowedCandidates(ctx context.Context) ([]core.AccountRef, *gwErr
 	return cands, nil
 }
 
-func (c *call) attemptCandidates(ctx context.Context, excluded map[int64]bool) ([]core.AccountRef, *gwError) {
-	if c.needFullPool(excluded) {
-		return c.expandPool(ctx)
-	}
-	cands, gwe := c.allowedCandidates(ctx)
-	if gwe == nil && len(cands) == 0 && c.poolAvail.deferred && c.failureState.same == nil {
-		return c.expandPool(ctx)
-	}
-	return cands, gwe
-}
-
 // confirmPick asks the plugin live about a picked account the node's cache let
 // through the precheck, before the pick binds the session, counts against the
 // account's limits or spends an attempt. When it says false the pick is over:
@@ -143,26 +155,72 @@ func (c *call) confirmPick(ctx context.Context, ref *core.AccountRef, release fu
 	if refusal != nil {
 		excluded[ref.ID] = true
 		c.pickRefusal = refusal
-		c.sched.eligible--
+		c.poolAvail.unrefused--
 		c.skipAccount(ref.ID, core.SchedAvailabilityBlocked, "")
 	}
 	return false
 }
 
-// pickAttempt resolves the attempt's candidates and chooses the next account,
-// concluding failure-policy and sticky state on any selection/cancellation error.
+// pickAttempt chooses the attempt's account and admits the request to it: a
+// slot, a live answer about its availability (confirmPick), its limits, and
+// only then the session's binding, so that no other request follows it to an
+// account that did not admit the session. An account that refuses is left for the next one. It
+// returns busy when it found none though some could serve the request but for
+// their slots or limits. An error concludes the failure-policy and sticky state.
 func (c *call) pickAttempt(ctx context.Context, excluded map[int64]bool) (*core.AccountRef, func(), bool, *gwError) {
-	available, gwe := c.attemptCandidates(ctx, excluded)
-	if gwe == nil {
-		var ref *core.AccountRef
-		var release func()
-		var busy bool
-		ref, release, busy, gwe = c.pick(ctx, available, excluded)
-		if gwe == nil {
-			return ref, release, busy, nil
+	refused := false
+	for {
+		admitted := false
+		ref, release, busy, gwe := c.pick(ctx, excluded)
+		if ref != nil {
+			admitted, gwe = c.admitPicked(ref, release)
+		}
+		switch {
+		case gwe != nil:
+			c.endFailurePolicy("no_eligible_account")
+			c.finishSticky(ctx, 0, false)
+			return nil, nil, false, gwe
+		case ref == nil:
+			return nil, nil, busy || refused, nil
+		case !admitted:
+			refused = true
+			c.notAdmitted(ref, excluded)
+		case c.followPeer(ctx, ref, excluded):
+			release()
+		default:
+			return ref, release, false, nil
 		}
 	}
-	c.endFailurePolicy("no_eligible_account")
-	c.finishSticky(ctx, 0, false)
-	return nil, nil, false, gwe
+}
+
+// admitPicked is admitRate for an account just picked, whose slots go back
+// unless it admits the request.
+func (c *call) admitPicked(ref *core.AccountRef, release func()) (admitted bool, gwe *gwError) {
+	defer func() {
+		if !admitted {
+			release()
+		}
+	}()
+	admitted, err := c.admitRate(ref)
+	if err != nil {
+		return false, c.admissionFailed(err)
+	}
+	return admitted, nil
+}
+
+// followPeer binds a session without an account to ref, which has admitted the
+// request, and reports whether a concurrent request bound it elsewhere first.
+// This one then follows: ref gets back the tokens and the session it counted
+// (not the RPM), and the next pick goes to the session's account. A request
+// that already left that account stays on ref instead, and so does a retry on
+// ref, which may go nowhere else.
+func (c *call) followPeer(ctx context.Context, ref *core.AccountRef, excluded map[int64]bool) bool {
+	winner := c.claimBinding(ctx, ref.ID)
+	if winner == 0 || winner == ref.ID || excluded[winner] || c.failureState.same != nil {
+		return false
+	}
+	c.releaseAccountHold(ctx)
+	c.releaseSession(ctx, ref)
+	c.sticky.bound, c.sticky.tried = winner, false
+	return true
 }

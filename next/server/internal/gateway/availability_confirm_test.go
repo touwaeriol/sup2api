@@ -21,36 +21,28 @@ import (
 type hookLimiter struct {
 	*fakeLimiter
 	hmu            sync.Mutex
-	onReserve      func()
 	onExhausted    func()
 	reservedFor    []int64
 	exhaustedCalls int
-}
-
-func (l *hookLimiter) runOnce(hook *func()) {
-	l.hmu.Lock()
-	f := *hook
-	*hook = nil
-	l.hmu.Unlock()
-	if f != nil {
-		f()
-	}
 }
 
 func (l *hookLimiter) Reserve(ctx context.Context, ref core.AccountRef, model, session string, tokens int64) (core.RateHold, bool, error) {
 	l.hmu.Lock()
 	l.reservedFor = append(l.reservedFor, ref.ID)
 	l.hmu.Unlock()
-	l.runOnce(&l.onReserve)
 	return l.fakeLimiter.Reserve(ctx, ref, model, session, tokens)
 }
 
 func (l *hookLimiter) Exhausted(ctx context.Context, refs []core.AccountRef, model, session string) (map[int64]bool, error) {
 	l.hmu.Lock()
 	l.exhaustedCalls++
+	hook := l.onExhausted
+	l.onExhausted = nil
 	l.hmu.Unlock()
 	out, err := l.fakeLimiter.Exhausted(ctx, refs, model, session)
-	l.runOnce(&l.onExhausted)
+	if hook != nil {
+		hook()
+	}
 	return out, err
 }
 
@@ -178,7 +170,8 @@ func TestBoundAccountBackSincePrecheckServes(t *testing.T) {
 			if others == "unavailable" {
 				e.source.deny(3)
 			}
-			e.lim.onReserve = comeBack(e)
+			back := comeBack(e)
+			e.plat.classifyHook = func(*pluginv1.ClassifyErrorRequest, *pluginv1.ClassifyErrorResponse) { back() }
 			r := e.messages(e.sessionBody())
 			require.Equal(t, http.StatusOK, r.status, string(r.body))
 			require.True(t, e.record().StickyHit)
@@ -553,7 +546,7 @@ func TestWebSocketBoundAccountBackSincePrecheckServes(t *testing.T) {
 				lim.onExhausted = comeBack
 			} else {
 				ws.wsUp.reject["oa-11"] = http.StatusBadGateway
-				lim.onReserve = comeBack
+				ws.wsPlat.classifyHook = func(*pluginv1.ClassifyErrorRequest, *pluginv1.ClassifyErrorResponse) { comeBack() }
 			}
 			rec := wsSessionTurn(ws, "ws-s", "response.completed")
 			require.True(t, rec.StickyHit)
