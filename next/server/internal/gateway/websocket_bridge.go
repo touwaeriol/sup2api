@@ -463,8 +463,8 @@ func (w *wsEventWriter) Pusher() http.Pusher { return nil }
 
 // preferredAccount is the account of cands the previous turn of a bridged
 // session was served by, acquired, when it may take this turn too: not
-// excluded, routed and usable, under its rate limits. nil sends the turn to
-// the scheduler.
+// excluded, routed and usable, under its rate limits, available (confirmPick).
+// nil sends the turn to the scheduler.
 func (c *call) preferredAccount(ctx context.Context, cands []core.AccountRef, excluded, exhausted map[int64]bool) (*core.AccountRef, func()) {
 	if c.preferAccount == 0 || excluded[c.preferAccount] {
 		return nil, nil
@@ -480,7 +480,7 @@ func (c *call) preferredAccount(ctx context.Context, cands []core.AccountRef, ex
 		if exhausted[ref.ID] && c.stillExhausted(ctx, ref) {
 			return nil, nil
 		}
-		if release, v := c.acquireAccount(ctx, ref); v == core.AdmissionGranted {
+		if release, v := c.acquireAccount(ctx, ref); v == core.AdmissionGranted && c.confirmPick(ctx, ref, release, excluded) {
 			return ref, release
 		}
 		return nil, nil

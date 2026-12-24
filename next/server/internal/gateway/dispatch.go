@@ -172,7 +172,7 @@ func (c *call) noAccountErr(busy bool) *gwError {
 	switch {
 	case busy || c.admissionRefused:
 		return fromCore(core.ErrRateLimited.WithMessage("all accounts are busy or rate limited, please retry later"), errTypeNoAccount)
-	case c.pickRefusal != nil && c.sched.eligible == 0:
+	case c.pickRefusal != nil && c.poolAvail.unrefused == 0:
 		return c.pickRefusal
 	case c.unsupportedConversion() != nil:
 		// Every candidate was of a type the request does not convert to,
@@ -261,77 +261,107 @@ func (c *call) sessionIdentity(own func(requestID string) string) string {
 	return own(c.rid)
 }
 
-// pick chooses the next account: the sticky binding first (when usable),
-// then by priority, higher first, and within a priority by route grade,
-// native first (CONVERT-MATRIX §5.2), with weighted random order inside a
-// (priority, grade) tier (CONTRACTS §18), over the priority/weight the
-// scheduler.rank plugins left for this request (CONTRACTS §24). Accounts
-// whose rate-limit window is exhausted are skipped, and a converting route
-// converts the request only when one of its accounts comes up (usable). It
-// returns busy when candidates exist but none could be used right now.
-func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[int64]bool) (*core.AccountRef, func(), bool, *gwError) {
-	var boundCleared int64
-	if s := c.sticky; s != nil && !s.tried {
-		var boundExhausted map[int64]bool
-		if s.bound != 0 && !excluded[s.bound] {
-			if i := slices.IndexFunc(cands, func(r core.AccountRef) bool { return r.ID == s.bound }); i >= 0 {
-				boundExhausted = c.exhausted(ctx, cands[i:i+1], excluded)
-			}
-		}
-		wasExhausted := boundExhausted[s.bound]
-		if ref, release := c.tryStickyBinding(ctx, cands, excluded, boundExhausted); ref != nil {
-			if c.confirmPick(ctx, ref, release, excluded) {
-				s.hit = ref.ID
-				return ref, release, false, nil
-			}
-			if ctx.Err() == nil {
-				c.dropBinding(ctx, s)
-			}
-		}
-		if wasExhausted && !boundExhausted[s.bound] {
-			boundCleared = s.bound
-		}
+// pick chooses the next account and takes its slots: the session's bound account
+// (pickBound), else one of the candidates in order (pickInOrder), else the one
+// whose queue the request waited in. It returns busy when candidates exist but
+// none could be used right now.
+func (c *call) pick(ctx context.Context, excluded map[int64]bool) (*core.AccountRef, func(), bool, *gwError) {
+	cands, gwe := c.allowedCandidates(ctx)
+	if gwe == nil {
+		cands, gwe = c.widenPool(ctx, cands, excluded)
 	}
-	// The client left, say while queueing for its bound account.
-	if ctx.Err() != nil {
+	if gwe != nil {
+		return nil, nil, false, gwe
+	}
+	ref, release, underLimits := c.pickBound(ctx, cands, excluded)
+	switch {
+	case ref != nil:
+		return ref, release, false, nil
+	case ctx.Err() != nil:
+		// The client left, say while queueing for its bound account.
 		return nil, nil, false, nil
-	}
-	// CONTRACTS §18.1: a stick rule does not leave a bound account that has no
-	// room, it answers 429; nor does a request that queued for its bound
-	// account and could not get in, whatever the rule.
-	if c.sticky != nil && c.sticky.refused {
+	case c.sticky != nil && c.sticky.refused:
+		// CONTRACTS §18.1: a stick rule does not leave a bound account that
+		// has no room, it answers 429; nor does a request that queued for its
+		// bound account and could not get in, whatever the rule.
 		return nil, nil, true, nil
 	}
-	if c.needFullPool(excluded) {
-		var gwe *gwError
-		cands, gwe = c.expandPool(ctx)
-		if gwe != nil {
-			return nil, nil, false, gwe
-		}
+	if cands, gwe = c.widenPool(ctx, cands, excluded); gwe != nil {
+		return nil, nil, false, gwe
 	}
+	for ctx.Err() == nil {
+		ref, release, full, busy := c.pickInOrder(ctx, cands, excluded, underLimits)
+		if ref != nil {
+			return ref, release, false, nil
+		}
+		target := c.queueTarget(ctx, full)
+		if target == nil {
+			return nil, nil, busy, nil
+		}
+		claim := c.accountClaim(target)
+		claim.MaxWaiting = c.gw.QueueFallbackMaxWaiting
+		release, _, w := c.waitForAccount(ctx, target, claim, c.gw.queueFallbackWait())
+		if w != waitGranted {
+			return nil, nil, true, nil
+		}
+		if c.confirmPick(ctx, target, release, excluded) {
+			return target, release, false, nil
+		}
+		// Its plugin refused it after the wait: the others may have room by now.
+		underLimits = 0
+	}
+	return nil, nil, false, nil
+}
+
+// pickInOrder takes the first candidate that has room: by priority, higher
+// first, and within a priority by route grade, native first (CONVERT-MATRIX
+// §5.2), with weighted random order inside a (priority, grade) tier (CONTRACTS
+// §18), over the priority/weight the scheduler.rank plugins left for this
+// request (CONTRACTS §24). The account a bridged session was last on comes
+// before all of them, those at a rate limit after; underLimits is an account
+// known not to be at one for this session, whatever the shared usage says. A
+// converting route converts the request only when one of its accounts comes up
+// (usable). When none has room, full are those that could serve the request but
+// for their slots, and busy adds those that could but for their limits: not the
+// ones refused for their conversion or live availability.
+func (c *call) pickInOrder(ctx context.Context, cands []core.AccountRef, excluded map[int64]bool, underLimits int64) (ref *core.AccountRef, release func(), full []core.AccountRef, busy bool) {
 	exhausted := c.exhausted(ctx, cands, excluded)
-	if boundCleared != 0 {
-		delete(exhausted, boundCleared)
+	delete(exhausted, underLimits)
+	ref, release = c.preferredAccount(ctx, cands, excluded, exhausted)
+	if ref != nil || ctx.Err() != nil {
+		return ref, release, nil, false
 	}
-	if ref, release := c.preferredAccount(ctx, cands, excluded, exhausted); ref != nil {
-		if c.confirmPick(ctx, ref, release, excluded) {
-			return c.finishPick(ctx, ref, release, cands, excluded)
-		}
-		if ctx.Err() != nil {
-			return nil, nil, false, nil
-		}
+	pool, limited := c.rankedPool(ctx, cands, excluded, exhausted)
+	queued := c.queuedAccounts(ctx)
+	pool = c.orderPick(pool, queued)
+	ref, release = c.take(ctx, pool, excluded)
+	if ref == nil && len(limited) > 0 && ctx.Err() == nil {
+		// One of them may be under its limits again: only what is at them now
+		// is busy.
+		again := c.orderPick(c.underLimits(ctx, limited), queued)
+		ref, release = c.take(ctx, again, excluded)
+		pool = append(pool, again...)
 	}
-	// Plugins may rewrite the priority/weight of the candidates for this
-	// request (CONTRACTS §24); everything below still gates them. A plugin's
-	// weight 0 takes the account out of this request for good: the ranking is
-	// computed once and reused by failover, so a zeroed account is not tried
-	// when its tier's weighted accounts failed, are rate-limited or busy, the
-	// request moves on to the next tier (§24.3). A plugin that
-	// wants a tier it zeroed entirely split evenly gives each account 1.
+	if ref != nil || ctx.Err() != nil {
+		return ref, release, nil, false
+	}
+	usable := func(r core.AccountRef) bool { return !excluded[r.ID] && c.usable(ctx, &r) }
+	full = slices.DeleteFunc(pool, func(r core.AccountRef) bool { return !usable(r) })
+	return nil, nil, full, len(full) > 0 || slices.ContainsFunc(limited, usable)
+}
+
+// rankedPool is cands without the accounts this request cannot or may not go
+// to, those at a rate limit apart, with the priority/weight plugins rewrote for
+// this request (CONTRACTS §24); everything after still gates them. A plugin's
+// weight 0 takes the account out of this request for good: the ranking is
+// computed once and reused by failover, so a zeroed account is not tried
+// when its tier's weighted accounts failed, are rate-limited or busy, the
+// request moves on to the next tier (§24.3). A plugin that
+// wants a tier it zeroed entirely split evenly gives each account 1.
+func (c *call) rankedPool(ctx context.Context, cands []core.AccountRef, excluded, exhausted map[int64]bool) (pool, limited []core.AccountRef) {
 	over := c.rankOverrides(ctx, cands)
 	c.readBalance(ctx, cands)
-	pool := make([]core.AccountRef, 0, len(cands))
-	var limited []core.AccountRef
+	pool = make([]core.AccountRef, 0, len(cands))
 	for i := range cands {
 		if excluded[cands[i].ID] {
 			continue
@@ -355,38 +385,7 @@ func (c *call) pick(ctx context.Context, cands []core.AccountRef, excluded map[i
 		}
 		pool = append(pool, ref)
 	}
-	queued := c.queuedAccounts(ctx)
-	pool = c.orderPick(pool, queued)
-	ref, release := c.take(ctx, pool, excluded)
-	if ref == nil && len(limited) > 0 && ctx.Err() == nil {
-		// One of them may be under its limits again: only what is at them now
-		// is busy.
-		again := c.orderPick(c.underLimits(ctx, limited), queued)
-		ref, release = c.take(ctx, again, excluded)
-		pool = append(pool, again...)
-	}
-	if ref != nil {
-		return c.finishPick(ctx, ref, release, cands, excluded)
-	}
-	if ctx.Err() != nil {
-		return nil, nil, false, nil
-	}
-	// Busy only when an account that could serve the request is full, queued
-	// for or rate limited, not when every one was refused for its conversion
-	// or live availability.
-	usable := func(r core.AccountRef) bool { return !excluded[r.ID] && c.usable(ctx, &r) }
-	pool = slices.DeleteFunc(pool, func(r core.AccountRef) bool { return !usable(r) })
-	if len(pool) == 0 {
-		return nil, nil, slices.ContainsFunc(limited, usable), nil
-	}
-	if ref := c.queueTarget(ctx, pool); ref != nil {
-		claim := c.accountClaim(ref)
-		claim.MaxWaiting = c.gw.QueueFallbackMaxWaiting
-		if release, _, w := c.waitForAccount(ctx, ref, claim, c.gw.queueFallbackWait()); w == waitGranted {
-			return c.finishPick(ctx, ref, release, cands, excluded)
-		}
-	}
-	return nil, nil, true, nil
+	return pool, limited
 }
 
 // orderPick orders pool as orderPool does, the accounts others queue for
@@ -512,15 +511,6 @@ func (c *call) orderPool(pool []core.AccountRef) {
 	}
 }
 
-// finishPick settles an account picked outside the binding: one the plugin no
-// longer serves the model on is left for the next one.
-func (c *call) finishPick(ctx context.Context, ref *core.AccountRef, release func(), cands []core.AccountRef, excluded map[int64]bool) (*core.AccountRef, func(), bool, *gwError) {
-	if !c.confirmPick(ctx, ref, release, excluded) {
-		return c.pick(ctx, cands, excluded)
-	}
-	return ref, release, false, nil
-}
-
 // queuedAccounts are the accounts requests queue for, which a request without
 // a binding tries last rather than add to their queue while other accounts
 // have room. With both queues off nobody queues; a bound request, a retry on
@@ -538,59 +528,77 @@ func (c *call) queuedAccounts(ctx context.Context) map[int64]int {
 	return waiting
 }
 
-// tryStickyBinding honours this request's sticky binding once; the account is
-// nil when there is none to honour or it does not serve now. A bound account that
-// is absent from the schedulable set for this request loses the binding unless
-// it is merely cooling down.
-func (c *call) tryStickyBinding(ctx context.Context, cands []core.AccountRef, excluded map[int64]bool, exhausted map[int64]bool) (*core.AccountRef, func()) {
+// pickBound honours the session's binding, once per request and binding: its
+// account, nil when there is none to honour or it does not serve now. A bound
+// account that is absent from the schedulable set for this request loses the
+// binding unless it is merely cooling down, and so does one its plugin refuses
+// live. underLimits is the bound account when the shared usage has it at a
+// limit that does not hold for this session, say because it already counts in a
+// full session cap; else 0.
+func (c *call) pickBound(ctx context.Context, cands []core.AccountRef, excluded map[int64]bool) (ref *core.AccountRef, release func(), underLimits int64) {
 	s := c.sticky
 	if s == nil || s.tried {
-		return nil, nil
+		return nil, nil, 0
 	}
 	s.tried = true
 	if s.bound == 0 || excluded[s.bound] {
-		return nil, nil
+		return nil, nil, 0
 	}
-	var bound *core.AccountRef
 	if i := slices.IndexFunc(cands, func(r core.AccountRef) bool { return r.ID == s.bound }); i >= 0 {
-		bound = &cands[i]
-	} else if bound = c.boundNow(ctx, s); bound == nil {
-		return nil, nil
+		ref = &cands[i]
 	} else {
-		exhausted = c.exhausted(ctx, []core.AccountRef{*bound}, nil)
+		ref = c.boundNow(ctx, s)
 	}
 	// An unusable type (request not convertible, or refused by the
 	// account's loss policy) keeps the binding; an exhausted rate window
 	// counts as "no free slot".
-	if !c.usable(ctx, bound) {
-		return nil, nil
+	if ref == nil || !c.usable(ctx, ref) {
+		return nil, nil, 0
 	}
-	if exhausted[bound.ID] && c.stillExhausted(ctx, bound) {
-		c.skipAccount(bound.ID, core.SchedRateLimited, "")
-		s.refused = s.rule.OnFailure == onFailureStick
-		return nil, nil
+	if c.exhausted(ctx, []core.AccountRef{*ref}, nil)[ref.ID] {
+		if c.stillExhausted(ctx, ref) {
+			c.skipAccount(ref.ID, core.SchedRateLimited, "")
+			s.refused = s.rule.OnFailure == onFailureStick
+			return nil, nil, 0
+		}
+		underLimits = ref.ID
 	}
-	delete(exhausted, bound.ID)
+	if release = c.takeBound(ctx, ref, excluded); release == nil {
+		return nil, nil, underLimits
+	}
+	if c.confirmPick(ctx, ref, release, excluded) {
+		s.hit = ref.ID
+		return ref, release, underLimits
+	}
+	if ctx.Err() == nil {
+		c.dropBinding(ctx, s)
+	}
+	return nil, nil, underLimits
+}
+
+// takeBound takes the slots of the session's bound account, queueing for them
+// where that is on; nil when the request did not get them.
+func (c *call) takeBound(ctx context.Context, bound *core.AccountRef, excluded map[int64]bool) func() {
 	claim := c.accountClaim(bound)
 	claim.MaxWaiting = c.gw.QueueStickyMaxWaiting
 	// A WebSocket turn cannot wait, nor go to another account mid-session.
 	claim.IgnoreQueue = claim.IgnoreQueue || c.ep.WebSocket()
 	release, v, w := c.waitForAccount(ctx, bound, claim, c.gw.queueStickyWait())
-	if w == waitGranted {
-		return bound, release
-	}
-	if w == waitUnavailable {
+	switch w {
+	case waitGranted:
+		return release
+	case waitUnavailable:
 		c.skipAccount(bound.ID, core.SchedNotSchedulable, "")
 		excluded[bound.ID] = true
-		return nil, nil
+	default:
+		c.skipAccount(bound.ID, skipReason(v), "")
+		// A request that queued for its account and could not get in (the
+		// queue was full, the wait ran out, the node began draining)
+		// answers 429 whatever the rule: the session stays where its
+		// prompt cache is (2026-12-22).
+		c.sticky.refused = w.gaveUp() || c.sticky.rule.OnFailure == onFailureStick
 	}
-	c.skipAccount(bound.ID, skipReason(v), "")
-	// A request that queued for its account and could not get in (the
-	// queue was full, the wait ran out, the node began draining)
-	// answers 429 whatever the rule: the session stays where its
-	// prompt cache is (2026-12-22).
-	s.refused = w.gaveUp() || s.rule.OnFailure == onFailureStick
-	return nil, nil
+	return nil
 }
 
 // boundNow is the session's account when the request was not offered it but

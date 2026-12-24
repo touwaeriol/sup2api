@@ -14,9 +14,13 @@ type poolAvailability struct {
 	eligible []core.AccountRef // before the precheck
 	cands    []core.AccountRef // past it; while deferred only the bound account
 	// deferred: only the session's bound account was checked, the rest of
-	// eligible is once the request needs another one (expandPool).
+	// eligible is once the request needs another one (widenPool).
 	deferred bool
 	bound    map[int64]availabilityVerdict // the bound account's verdict, while deferred
+	// unrefused counts the accounts of eligible model availability has not
+	// refused, in the precheck or once picked (confirmPick). At 0 that is why
+	// the request finds no account (noAccountErr).
+	unrefused int
 }
 
 // preparePool resolves the request's sticky binding first and runs either a
@@ -50,8 +54,7 @@ func (c *call) preparePool(ctx, stickyCtx context.Context, eligible []core.Accou
 	if gwe != nil {
 		return gwe
 	}
-	c.sched.eligible = len(eligible)
-	c.poolAvail = poolAvailability{eligible: eligible, cands: cands, deferred: true, bound: verdicts}
+	c.poolAvail = poolAvailability{eligible: eligible, cands: cands, deferred: true, bound: verdicts, unrefused: len(eligible)}
 	return nil
 }
 
@@ -70,27 +73,26 @@ func (c *call) checkPool(ctx context.Context, eligible []core.AccountRef, known 
 	}
 	cands, gwe := c.admitJudged(ctx, eligible, verdicts)
 	c.noteDropped(eligible, cands, core.SchedAvailabilityBlocked)
-	c.sched.eligible = len(cands)
-	c.poolAvail = poolAvailability{eligible: eligible, cands: cands}
+	c.poolAvail = poolAvailability{eligible: eligible, cands: cands, unrefused: len(cands)}
 	return gwe
 }
 
-// needFullPool reports whether scheduling has moved past the deferred
-// sticky-bound account and needs the full availability-filtered candidate pool.
-func (c *call) needFullPool(excluded map[int64]bool) bool {
+// widenPool is cands (allowedCandidates) or, once the request needs more than
+// the bound account the precheck was deferred for, the candidates of the whole
+// pool, which it then checks. The bound account is enough while its binding is
+// still to be tried and while the failure policy retries it, unless it is
+// excluded or, for the binding, no longer offered; and when it refused a request
+// that does not leave it.
+func (c *call) widenPool(ctx context.Context, cands []core.AccountRef, excluded map[int64]bool) ([]core.AccountRef, *gwError) {
 	if !c.poolAvail.deferred || c.sticky.refused {
-		return false
+		return cands, nil
 	}
-	id := c.poolAvail.cands[0].ID
-	toTry := !c.sticky.tried && c.sticky.bound == id
-	retry := c.failureState.same != nil && c.failureState.same.ID == id
-	return excluded[id] || !toTry && !retry
-}
-
-// expandPool runs the deferred precheck and answers the attempt's candidates
-// of the whole pool.
-func (c *call) expandPool(ctx context.Context) ([]core.AccountRef, *gwError) {
 	bound := c.poolAvail.cands[0].ID
+	toTry := !c.sticky.tried && c.sticky.bound == bound && len(cands) > 0
+	retry := c.failureState.same != nil && c.failureState.same.ID == bound
+	if !excluded[bound] && (toTry || retry) {
+		return cands, nil
+	}
 	if gwe := c.checkPool(ctx, c.poolAvail.eligible, c.poolAvail.bound); gwe != nil {
 		return nil, gwe
 	}
@@ -114,17 +116,6 @@ func (c *call) allowedCandidates(ctx context.Context) ([]core.AccountRef, *gwErr
 	return cands, nil
 }
 
-func (c *call) attemptCandidates(ctx context.Context, excluded map[int64]bool) ([]core.AccountRef, *gwError) {
-	if c.needFullPool(excluded) {
-		return c.expandPool(ctx)
-	}
-	cands, gwe := c.allowedCandidates(ctx)
-	if gwe == nil && len(cands) == 0 && c.poolAvail.deferred && c.failureState.same == nil {
-		return c.expandPool(ctx)
-	}
-	return cands, gwe
-}
-
 // confirmPick asks the plugin live about a picked account the node's cache let
 // through the precheck, before the pick binds the session, counts against the
 // account's limits or spends an attempt. When it says false the pick is over:
@@ -143,7 +134,7 @@ func (c *call) confirmPick(ctx context.Context, ref *core.AccountRef, release fu
 	if refusal != nil {
 		excluded[ref.ID] = true
 		c.pickRefusal = refusal
-		c.sched.eligible--
+		c.poolAvail.unrefused--
 		c.skipAccount(ref.ID, core.SchedAvailabilityBlocked, "")
 	}
 	return false
@@ -156,13 +147,8 @@ func (c *call) confirmPick(ctx context.Context, ref *core.AccountRef, release fu
 // error concludes the failure-policy and sticky state.
 func (c *call) pickAttempt(ctx context.Context, excluded map[int64]bool) (*core.AccountRef, func(), bool, *gwError) {
 	for {
-		var ref *core.AccountRef
-		var release func()
-		var busy, admitted bool
-		available, gwe := c.attemptCandidates(ctx, excluded)
-		if gwe == nil {
-			ref, release, busy, gwe = c.pick(ctx, available, excluded)
-		}
+		admitted := false
+		ref, release, busy, gwe := c.pick(ctx, excluded)
 		if ref != nil {
 			admitted, gwe = c.admitPicked(ref, release)
 		}

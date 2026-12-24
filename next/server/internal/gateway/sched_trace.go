@@ -23,10 +23,10 @@ const (
 // turned into a record when the request found no account or passed one over
 // for a passing reason (schedulingTrace).
 type schedTrace struct {
-	candidates, eligible int
-	skips                []core.SchedulingSkip
-	seen                 map[schedSkipKey]struct{}
-	omitted              int
+	candidates int
+	skips      []core.SchedulingSkip
+	seen       map[schedSkipKey]struct{}
+	omitted    int
 	// passing counts the skips for something that changes from one request
 	// to the next (rate limit, concurrency, a failed attempt), which are
 	// worth a record even when another account served.
@@ -277,7 +277,7 @@ func (c *call) schedulingTrace() *core.SchedulingTrace {
 	if !none && t.passing == 0 {
 		return nil
 	}
-	tr := &core.SchedulingTrace{V: 1, Outcome: core.SchedulingPicked, Candidates: t.candidates, Eligible: t.eligible,
+	tr := &core.SchedulingTrace{V: 1, Outcome: core.SchedulingPicked, Candidates: t.candidates, Eligible: c.poolAvail.unrefused,
 		Counts: map[string]int{}, Skipped: slices.Clone(t.skips), Omitted: t.omitted}
 	if none {
 		tr.Outcome = core.SchedulingNone
