@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/kvstore"
@@ -43,6 +44,9 @@ type IngestPool struct {
 	ensureStarted func()
 
 	obsShards [ObsShardCount]chan obsQueueItem
+
+	fallbackMu        sync.Mutex
+	httpFallbackUntil map[int64]int64
 }
 
 type ingestPoolConfig struct {
@@ -165,19 +169,53 @@ func (p *IngestPool) DrainOnShutdown(ctx context.Context) {
 	}
 }
 
-func isProbeOrTestRequestKind(kind string) bool {
-	k := strings.TrimSpace(kind)
-	return strings.EqualFold(k, "probe") || strings.EqualFold(k, "test")
+func isTestRequestKind(kind string) bool {
+	return strings.EqualFold(strings.TrimSpace(kind), "test")
 }
 
 func isNonTurnObsRequestKind(kind string) bool {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "probe", "test", "quota", "reset_list", "reset_consume",
+	case "test", "quota", "reset_list", "reset_consume",
 		"accounts_check", "analytics_events", "models", "settings_user", "security_setup", "config_bundle":
 		return true
 	default:
 		return false
 	}
+}
+
+func (p *IngestPool) shouldRecordHTTPFallback(accountID, nowMs int64) bool {
+	if accountID <= 0 {
+		return false
+	}
+	p.fallbackMu.Lock()
+	defer p.fallbackMu.Unlock()
+	if until, ok := p.httpFallbackUntil[accountID]; ok && nowMs < until {
+		return false
+	}
+	if p.httpFallbackUntil == nil {
+		p.httpFallbackUntil = make(map[int64]int64)
+	} else if len(p.httpFallbackUntil) >= 4096 {
+		for k, exp := range p.httpFallbackUntil {
+			if nowMs >= exp {
+				delete(p.httpFallbackUntil, k)
+			}
+		}
+		if len(p.httpFallbackUntil) >= 4096 {
+			clear(p.httpFallbackUntil)
+		}
+	}
+	p.httpFallbackUntil[accountID] = nowMs + HTTPFallbackWindowMs
+	return true
+}
+
+// ResetAccountFallback clears the in-process 5-minute HTTP fallback window for accountID.
+func (p *IngestPool) ResetAccountFallback(accountID int64) {
+	if accountID <= 0 {
+		return
+	}
+	p.fallbackMu.Lock()
+	delete(p.httpFallbackUntil, accountID)
+	p.fallbackMu.Unlock()
 }
 
 func (p *IngestPool) isAuxObservation(obs BridgeWireObservation, rec *activeTurnRecord, fallbackThreadSrc string) bool {
@@ -206,7 +244,7 @@ func (p *IngestPool) OnStdoutLine(line []byte) {
 	nowMs := now.UnixMilli()
 	proxyFP := cmp.Or(strings.TrimSpace(obs.ProxyFP), "direct")
 	isChatGPT := obs.URL == "" || simstate.IsChatGPTCookieTarget(obs.URL, p.stateMgr.ChatGPTHost())
-	if isProbeOrTestRequestKind(obs.RequestKind) {
+	if isTestRequestKind(obs.RequestKind) {
 		if isChatGPT && len(obs.SetCookies) > 0 {
 			p.stateMgr.ApplyCookieUpdatesL1Fast(obs.AccountID, proxyFP, obs.URL, obs.SetCookies, now)
 			p.enqueueToAccountShard(obs)

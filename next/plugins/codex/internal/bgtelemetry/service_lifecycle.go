@@ -28,7 +28,7 @@ func (s *Service) SyncActiveTurn(
 	if isAux && cleanFinalThr != "" {
 		metaThreadID = cleanFinalThr
 	}
-	if accountID <= 0 || metaThreadID == "" || isProbeOrTestRequestKind(reqKind) {
+	if accountID <= 0 || metaThreadID == "" || isTestRequestKind(reqKind) {
 		return
 	}
 	s.turns.SyncFields(accountID, metaThreadID, cleanFinalThr, cleanFinalTurn, model, serviceTier, effort, summary, reqKind, isAux)
@@ -208,6 +208,7 @@ func (s *Service) NotifyAccountChanged(ctx context.Context, accountID int64, cre
 		oldPersona = snap.Persona
 	}
 	s.stateMgr.PurgeAccountRuntimeState(ctx, accountID)
+	s.ingest.ResetAccountFallback(accountID)
 	_, _ = s.auth.MutateClientState(ctx, accountID, simstate.BroadcastEventClientStateSync, func(cur *ClientState, exists bool) bool {
 		if !exists {
 			return false

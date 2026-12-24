@@ -195,7 +195,7 @@ func (o *OwnerSupervisor) stepAccountOwner(ctx context.Context, w *accountWorker
 		}
 	}
 	if bundleDue && o.stillHoldingOwner(ctx, w) {
-		if _, stop := o.fetchConfigBundleWithTrigger(leaseCtx, w.accountID, auth, &st, "refresh", false); stop {
+		if _, stop := o.fetchConfigBundleWithTrigger(leaseCtx, w.accountID, auth, &st, "refresh"); stop {
 			return true
 		}
 	}

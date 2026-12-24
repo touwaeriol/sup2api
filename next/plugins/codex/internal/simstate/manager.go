@@ -141,6 +141,7 @@ type Manager struct {
 	localWSLeases  map[int64]map[string]localWSConnInfo
 	localWSPending map[int64][]localWSPendingEntry
 	wsRespToConn   map[int64]map[string]string
+	probeClock     probeTurnClock
 }
 
 // NewManager constructs a self-contained distributed state Manager.

@@ -45,6 +45,7 @@ const zh = {
     regenerateInstallationId: '重新生成',
     installationIdHint: '新建账号时已自动生成专属的 Codex installation_id（UUID v4），可直接手动修改、粘贴本地 Codex CLI 的 installation_id 或点“重新生成”；授权完成时保留当前值。旧版未固化的账号留空时按账号派生固定值并在首次刷新时自动固化。',
     invalid: '不能包含制表符以外的控制字符',
+    notLinux: 'User-Agent 括号里的系统必须是 Linux 或 Linux 发行版（如 Ubuntu 24.4.0; x86_64），以与随包 Linux TLS 传输指纹一致',
     invalidUuid: '必须是合法的 UUID v4 格式（例如 550e8400-e29b-41d4-a716-446655440000）'
   },
   settings: {
@@ -328,6 +329,7 @@ const en: Messages = {
     regenerateInstallationId: 'Regenerate',
     installationIdHint: 'A dedicated Codex installation_id (UUID v4) is pre-generated when creating an account; edit it directly, paste one from a local Codex CLI, or click Regenerate — authorization keeps the current value. Legacy accounts without one derive a fixed per-account UUID v4 until solidified on first refresh.',
     invalid: 'Must not contain control characters other than tab',
+    notLinux: "The system in the User-Agent's parentheses must be Linux or a Linux distribution (e.g. Ubuntu 24.4.0; x86_64) to match the bundled Linux TLS fingerprint",
     invalidUuid: 'Must be a valid UUID v4 (e.g. 550e8400-e29b-41d4-a716-446655440000)'
   },
   settings: {

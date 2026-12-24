@@ -215,9 +215,8 @@ func (o *OwnerSupervisor) runColdBootHandshakes(ctx context.Context, accountID i
 			if !persona.IsManagedConfigPlan(st.PlanType) || (st.LastBundleMs != 0 && nowMs-st.LastBundleMs < o.bundleInterval.Milliseconds()) {
 				return true
 			}
-			useWhamUA := persona.ResolvePersonaTelemetrySpec(auth.Persona.Originator, auth.Persona.ClientName).BaseSessionSource == "cli"
 			return o.runBootStep(bootKeepCtx, accountID, func() bool {
-				abort, _ := o.fetchConfigBundleWithTrigger(bootKeepCtx, accountID, auth, &st, "startup", useWhamUA)
+				abort, _ := o.fetchConfigBundleWithTrigger(bootKeepCtx, accountID, auth, &st, "startup")
 				return !abort
 			})
 		},

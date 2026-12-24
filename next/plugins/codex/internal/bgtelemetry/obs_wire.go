@@ -30,11 +30,11 @@ const (
 
 	FedRAMPHeaderName = "x-openai-fedramp"
 
-	AccountsCheckCompletedSentinelMs = int64(1) << 60
-	ActiveWriteStepMs                = 20_000
-	ModelsETagRetryBackoffMs         = 30_000
-	MaxPendingTurnIdleMs             = 15 * 60 * 1000
-	MaxRetiredTokenHashes            = 8
+	HTTPFallbackWindowMs     = 5 * 60 * 1000
+	ActiveWriteStepMs        = 20_000
+	ModelsETagRetryBackoffMs = 30_000
+	MaxPendingTurnIdleMs     = 15 * 60 * 1000
+	MaxRetiredTokenHashes    = 8
 
 	DefaultOTLPInterval         = 60 * time.Second
 	DefaultModelsInterval       = 5 * time.Minute

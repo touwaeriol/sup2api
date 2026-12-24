@@ -12,21 +12,21 @@ import (
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk/jsonedit"
 )
 
-func sanitizeReplayItem(d *jsonedit.Doc, item gjson.Result, ids TurnIdentity) {
+func sanitizeReplayItem(d *jsonedit.Doc, item gjson.Result, ids TurnIdentity) bool {
 	if strings.TrimSpace(item.Get("type").Str) == "reasoning" {
-		sanitizeReasoningReplayItem(d, item, ids)
-		return
+		return sanitizeReasoningReplayItem(d, item, ids)
 	}
 	idRes := item.Get("id")
 	if !idRes.Exists() {
-		return
+		return false
 	}
 	if ids.ForceSalted || idRes.Type != gjson.String || shouldStripReplayItemID(item, strings.TrimSpace(idRes.Str)) {
 		d.Object(item).Delete("id")
 	}
+	return false
 }
 
-func sanitizeReasoningReplayItem(d *jsonedit.Doc, item gjson.Result, ids TurnIdentity) {
+func sanitizeReasoningReplayItem(d *jsonedit.Doc, item gjson.Result, ids TurnIdentity) bool {
 	obj := d.Object(item)
 	hasValidEnc, hasForeignEnc := false, false
 	var encHash string
@@ -43,10 +43,20 @@ func sanitizeReasoningReplayItem(d *jsonedit.Doc, item gjson.Result, ids TurnIde
 			hasForeignEnc = true
 		}
 	}
+	untrustedEnc := ids.ForceSalted || (ids.ReasoningCacheChecked && encHash != "" && ids.ReasoningIDsByEncHash[encHash] == "")
+	if untrustedEnc {
+		hasValidEnc = false
+	}
 	if !hasValidEnc && (!enc.Exists() || enc.Type != gjson.Null) {
 		obj.Set("encrypted_content", []byte("null"))
 	}
-	wantID := resolveReasoningReplayID(item, hasValidEnc, hasForeignEnc, encHash, ids)
+	if untrustedEnc && isEmptyReasoningSummaryAndContent(item) {
+		return true
+	}
+	wantID := ""
+	if !untrustedEnc {
+		wantID = resolveReasoningReplayID(item, hasValidEnc, hasForeignEnc, encHash, ids)
+	}
 	idRes := item.Get("id")
 	switch {
 	case wantID == "":
@@ -61,6 +71,29 @@ func sanitizeReasoningReplayItem(d *jsonedit.Doc, item gjson.Result, ids TurnIde
 	if sum := item.Get("summary"); !sum.IsArray() {
 		obj.Set("summary", []byte("[]"))
 	}
+	return false
+}
+
+func isEmptyReasoningSummaryAndContent(item gjson.Result) bool {
+	if sum := item.Get("summary"); sum.IsArray() && len(sum.Array()) > 0 {
+		return false
+	}
+	cnt := item.Get("content")
+	if cnt.Type == gjson.String {
+		return strings.TrimSpace(cnt.Str) == ""
+	}
+	if !cnt.IsArray() {
+		return true
+	}
+	for _, part := range cnt.Array() {
+		if part.Type == gjson.String && strings.TrimSpace(part.Str) != "" {
+			return false
+		}
+		if part.IsObject() && strings.TrimSpace(part.Get("text").Str) != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func resolveReasoningReplayID(item gjson.Result, hasValidEnc, hasForeignEnc bool, encHash string, ids TurnIdentity) string {

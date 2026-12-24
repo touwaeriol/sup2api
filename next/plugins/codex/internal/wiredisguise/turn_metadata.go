@@ -1,6 +1,7 @@
 package wiredisguise
 
 import (
+	"cmp"
 	"strings"
 
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/persona"
@@ -86,11 +87,43 @@ func applyTurnMetadataSubagentKind(m map[string]any, subagent, saltedParentThrea
 	}
 }
 
+func applyRegularRootTurnPersonaFields(
+	m map[string]any,
+	orig, finalSandbox string,
+	wasThreadTitle bool,
+) {
+	if finalSandbox == "none" {
+		m["sandbox_mode"] = "danger-full-access"
+	} else {
+		m["sandbox_mode"] = "workspace-write"
+	}
+	if wasThreadTitle {
+		m["thread_source"] = "thread_title"
+		delete(m, "turn_trigger")
+		delete(m, "workspace_kind")
+		return
+	}
+	m["thread_source"] = "user"
+	switch {
+	case orig == persona.DefaultOriginator:
+		m["turn_trigger"] = "user"
+	case orig == persona.LegacyOriginator || orig == "codex_exec":
+		m["turn_trigger"] = "exec"
+	default:
+		delete(m, "turn_trigger")
+	}
+	if orig == persona.DefaultOriginator {
+		m["workspace_kind"] = "projectless"
+	} else {
+		delete(m, "workspace_kind")
+	}
+}
+
 func applyTurnMetadataExecutionFields(
 	m map[string]any,
 	ids TurnIdentity,
 	reqKind, subagent, finalSandbox string,
-	prewarm, isGuardian, isSubagentTurn bool,
+	prewarm, isGuardian, isSubagentTurn, isRegularRootTurn, wasThreadTitle bool,
 ) {
 	orig := ids.effectiveOriginator()
 	lockedHI, hasLockedHI := NormalizeHistoryInitialization(ids.LockedHistoryInit)
@@ -99,8 +132,6 @@ func applyTurnMetadataExecutionFields(
 		return
 	}
 
-	rawSM, hasSM := m["sandbox_mode"]
-	m["sandbox_mode"] = resolveTurnSandboxMode(rawSM, hasSM, finalSandbox)
 	if hasLockedHI {
 		m["history_initialization"] = lockedHI
 	} else if hi, ok := NormalizeHistoryInitialization(m["history_initialization"]); ok {
@@ -108,6 +139,13 @@ func applyTurnMetadataExecutionFields(
 	} else {
 		m["history_initialization"] = "new"
 	}
+	if isRegularRootTurn {
+		applyRegularRootTurnPersonaFields(m, orig, finalSandbox, wasThreadTitle)
+		return
+	}
+
+	rawSM, hasSM := m["sandbox_mode"]
+	m["sandbox_mode"] = resolveTurnSandboxMode(rawSM, hasSM, finalSandbox)
 	if isGuardian {
 		m["thread_source"] = "guardian_review"
 		if prewarm {
@@ -135,34 +173,13 @@ func applyTurnMetadataExecutionFields(
 	}
 	if tt, ok := normalizeTurnTrigger(m["turn_trigger"]); ok {
 		m["turn_trigger"] = tt
+	} else if strings.EqualFold(subagent, "memory_consolidation") {
+		m["turn_trigger"] = "memory_consolidation"
 	} else {
-		switch {
-		case strings.EqualFold(subagent, "memory_consolidation"):
-			m["turn_trigger"] = "memory_consolidation"
-		case isSubagentTurn || ts != "user":
-			delete(m, "turn_trigger")
-		case orig == persona.DefaultOriginator:
-			m["turn_trigger"] = "user"
-		case orig == persona.LegacyOriginator || orig == "codex_exec":
-			m["turn_trigger"] = "exec"
-		default:
-			delete(m, "turn_trigger")
-		}
+		delete(m, "turn_trigger")
 	}
 	if isSubagentTurn || ts != "user" {
 		delete(m, "workspace_kind")
-		return
-	}
-	if rawWK, exists := m["workspace_kind"]; exists {
-		if wk, ok := normalizeWorkspaceKind(rawWK); ok {
-			m["workspace_kind"] = wk
-		} else if orig == persona.DefaultOriginator {
-			m["workspace_kind"] = "projectless"
-		} else {
-			delete(m, "workspace_kind")
-		}
-	} else if orig == persona.DefaultOriginator {
-		m["workspace_kind"] = "projectless"
 	}
 }
 
@@ -170,7 +187,8 @@ func applyTurnMetadataAgentAndFlags(
 	m map[string]any,
 	ids TurnIdentity,
 	subagent, saltedParentThread, model, reasoningEffort, reqKind string,
-	responsesLite, prewarm, isGuardian bool,
+	synthesizedTNI map[string]toolNamespaceEntry,
+	responsesLite, prewarm, isGuardian, isRegularRootTurn bool,
 ) {
 	if _, exists := m["analytics_enabled"]; reqKind == "turn" || prewarm || exists {
 		m["analytics_enabled"] = !ids.TelemetryDisabled
@@ -193,6 +211,40 @@ func applyTurnMetadataAgentAndFlags(
 	}
 
 	defaultReplReview := ModelProfileFor(model).NodeReplAutoReviewRequired
+	if isRegularRootTurn {
+		m["auto_review_enabled"] = false
+		m["node_repl_auto_review_required"] = defaultReplReview
+		m["node_repl_disabled"] = false
+		delete(m, "history_ingest_requested")
+	} else {
+		applyNonRootBooleanFlags(m, defaultReplReview)
+	}
+	if b, ok := m["guardian_recorded_items"].(bool); ok && b {
+		m["guardian_recorded_items"] = true
+	} else {
+		delete(m, "guardian_recorded_items")
+	}
+
+	delete(m, "tool_namespaces_info")
+	if responsesLite && len(synthesizedTNI) > 0 {
+		m["tool_namespaces_info"] = synthesizedTNI
+	}
+	if cmpVal, exists := m["compaction"]; exists {
+		if cmpMap, ok := cmpVal.(map[string]any); !ok || cmpMap == nil {
+			delete(m, "compaction")
+		}
+	}
+	if reqKind != "compaction" {
+		if model != "" {
+			m["model"] = model
+		}
+		if reasoningEffort != "" {
+			m["reasoning_effort"] = reasoningEffort
+		}
+	}
+}
+
+func applyNonRootBooleanFlags(m map[string]any, defaultReplReview bool) {
 	for _, entry := range []struct {
 		key string
 		def bool
@@ -209,26 +261,10 @@ func applyTurnMetadataAgentAndFlags(
 			m[entry.key] = entry.def
 		}
 	}
-	for _, key := range []string{"guardian_recorded_items", "history_ingest_requested"} {
-		if b, ok := m[key].(bool); ok && b {
-			m[key] = true
-		} else {
-			delete(m, key)
-		}
-	}
-	sanitizeToolNamespacesInfo(m, responsesLite)
-	if cmpVal, exists := m["compaction"]; exists {
-		if cmpMap, ok := cmpVal.(map[string]any); !ok || cmpMap == nil {
-			delete(m, "compaction")
-		}
-	}
-	if reqKind != "compaction" {
-		if model != "" {
-			m["model"] = model
-		}
-		if reasoningEffort != "" {
-			m["reasoning_effort"] = reasoningEffort
-		}
+	if b, ok := m["history_ingest_requested"].(bool); ok && b {
+		m["history_ingest_requested"] = true
+	} else {
+		delete(m, "history_ingest_requested")
 	}
 }
 
@@ -237,6 +273,7 @@ func mergeTurnMetadataMap(
 	ids TurnIdentity,
 	saltedParentThread, saltedParentTurn, saltedRootTurn string,
 	subagent, model, reasoningEffort string,
+	synthesizedTNI map[string]toolNamespaceEntry,
 	responsesLite bool,
 	nowMs int64,
 	prewarm, isGuardian bool,
@@ -251,7 +288,8 @@ func mergeTurnMetadataMap(
 		}
 	}
 	rawReqKind, _ := m["request_kind"].(string)
-	wasThreadTitle := strings.EqualFold(strings.TrimSpace(rawReqKind), "thread_title")
+	wasThreadTitle := strings.EqualFold(strings.TrimSpace(rawReqKind), "thread_title") ||
+		normalizeThreadSource(m["thread_source"]) == "thread_title"
 	reqKind := NormalizeTurnRequestKind(rawReqKind)
 	if wasThreadTitle && normalizeThreadSource(m["thread_source"]) == "" {
 		m["thread_source"] = "thread_title"
@@ -279,15 +317,22 @@ func mergeTurnMetadataMap(
 	}
 	applyTurnMetadataLineageAndTiming(m, ids, saltedParentThread, saltedParentTurn, saltedRootTurn, nowMs, prewarm)
 
+	isSubagentTurn := (!isGuardian && subagent != "") || saltedParentThread != ""
+	isRegularRootTurn := reqKind == "turn" && !prewarm && !isGuardian && !isSubagentTurn && !strings.EqualFold(subagent, "memory_consolidation")
+
 	effSandbox := ids.effectiveSandbox()
-	existingSB, _ := m["sandbox"].(string)
-	finalSandbox := alignTurnSandbox(existingSB, ids)
+	var finalSandbox string
+	if isRegularRootTurn {
+		finalSandbox = cmp.Or(ids.ExplicitSandbox, effSandbox)
+	} else {
+		existingSB, _ := m["sandbox"].(string)
+		finalSandbox = alignTurnSandbox(existingSB, ids)
+	}
 	m["sandbox"] = finalSandbox
 
-	isSubagentTurn := (!isGuardian && subagent != "") || saltedParentThread != ""
 	applyTurnMetadataSubagentKind(m, subagent, saltedParentThread, isGuardian, isSubagentTurn)
-	applyTurnMetadataExecutionFields(m, ids, reqKind, subagent, finalSandbox, prewarm, isGuardian, isSubagentTurn)
-	applyTurnMetadataAgentAndFlags(m, ids, subagent, saltedParentThread, model, reasoningEffort, reqKind, responsesLite, prewarm, isGuardian)
+	applyTurnMetadataExecutionFields(m, ids, reqKind, subagent, finalSandbox, prewarm, isGuardian, isSubagentTurn, isRegularRootTurn, wasThreadTitle)
+	applyTurnMetadataAgentAndFlags(m, ids, subagent, saltedParentThread, model, reasoningEffort, reqKind, synthesizedTNI, responsesLite, prewarm, isGuardian, isRegularRootTurn)
 
 	bodyJSON = fitTurnMetadataASCII(m, true, effSandbox)
 	headerJSON = fitTurnMetadataASCII(m, false, effSandbox)

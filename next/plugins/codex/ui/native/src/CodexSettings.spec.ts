@@ -8,6 +8,7 @@ import { setHost } from './host'
 type M = Record<string, any>
 
 const LINUX_CLI_UA = 'codex-tui/0.179.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.179.0)'
+const DEBIAN_CLI_UA = 'codex-tui/0.179.0 (Debian 13.0.0; x86_64) xterm-256color (codex-tui; 0.179.0)'
 const MAC_DESKTOP_UA = 'Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)'
 const WIN_DESKTOP_UA = 'Codex Desktop/0.179.0 (Windows 10.0.26100; x86_64) unknown (Codex Desktop; 26.1215.22330)'
 
@@ -133,7 +134,7 @@ describe('CodexSettings', () => {
     expect(w.find('[data-testid="settings-save-bar"]').exists()).toBe(false)
   })
 
-  it('auto-generates User-Agent and Originator across Desktop/CLI presets, custom shell token, and Follow host OS reset', async () => {
+  it('auto-generates Linux User-Agent and Originator across Linux distros, shells, custom shell token, and Built-in default reset', async () => {
     const { w, core, settings } = await mountSettings({})
 
     // Switch from Built-in default -> Client preset (defaults to Linux · CLI)
@@ -142,36 +143,29 @@ describe('CodexSettings', () => {
     expect(settings.value().originator).toBe('codex-tui')
     expect(w.get('[data-testid="codex-settings-ua-preview-ua"]').text()).toBe(LINUX_CLI_UA)
 
-    // Switch to Windows · Desktop ([3]) -> Originator: Codex Desktop, default terminal unknown
-    const presetSelect = w.get('[data-testid="codex-settings-ua-preset"]')
-    await presetSelect.setValue('3')
-    expect(settings.value().user_agent).toBe(WIN_DESKTOP_UA)
-    expect(settings.value().originator).toBe('Codex Desktop')
-
-    // Switch to Windows · CLI ([4]) -> Originator: codex-tui, default terminal WindowsTerminal
-    await presetSelect.setValue('4')
-    expect(settings.value().user_agent).toBe(
-      'codex-tui/0.179.0 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.179.0)'
-    )
+    // Switch Linux OS version to Debian 13 ([5]) -> Originator: codex-tui, default terminal xterm-256color
+    const versionSelect = w.get('[data-testid="codex-settings-ua-version"]')
+    await versionSelect.setValue('5')
+    expect(settings.value().user_agent).toBe(DEBIAN_CLI_UA)
     expect(settings.value().originator).toBe('codex-tui')
 
-    // Switch Windows CLI shell to powershell (index 1) and custom token (index 8)
+    // Switch Linux CLI shell to bash (index 1) and custom token (index 12)
     const shellSelect = w.get('[data-testid="codex-settings-ua-shell"]')
     await shellSelect.setValue('1')
     expect(settings.value().user_agent).toBe(
-      'codex-tui/0.179.0 (Windows 10.0.26100; x86_64) powershell (codex-tui; 0.179.0)'
+      'codex-tui/0.179.0 (Debian 13.0.0; x86_64) bash (codex-tui; 0.179.0)'
     )
-    await shellSelect.setValue('8')
+    await shellSelect.setValue('12')
     const customShell = w.get('[data-testid="codex-settings-ua-shell-custom"]')
     await customShell.setValue('Tabby/1.0.215')
     expect(settings.value().user_agent).toBe(
-      'codex-tui/0.179.0 (Windows 10.0.26100; x86_64) Tabby/1.0.215 (codex-tui; 0.179.0)'
+      'codex-tui/0.179.0 (Debian 13.0.0; x86_64) Tabby/1.0.215 (codex-tui; 0.179.0)'
     )
     expect(settings.value().originator).toBe('codex-tui')
 
     expect(await settings.save()).toBe(true)
     expect(core.puts.at(-1)).toEqual({
-      user_agent: 'codex-tui/0.179.0 (Windows 10.0.26100; x86_64) Tabby/1.0.215 (codex-tui; 0.179.0)',
+      user_agent: 'codex-tui/0.179.0 (Debian 13.0.0; x86_64) Tabby/1.0.215 (codex-tui; 0.179.0)',
       originator: 'codex-tui',
       session_pool_size: 4,
       session_ttl_minutes: 240,
@@ -186,7 +180,7 @@ describe('CodexSettings', () => {
       auto_credits_enabled: false
     })
 
-    // Switch back to Follow host OS -> clears user_agent and originator to ""
+    // Switch back to Built-in default -> clears user_agent and originator to ""
     await pickMode(w, 'host')
     expect(settings.value().user_agent).toBe('')
     expect(settings.value().originator).toBe('')
@@ -241,9 +235,11 @@ describe('CodexSettings', () => {
 describe('CodexSettings rules', () => {
   const cases: Array<{ name: string; set: M; ok: boolean }> = [
     { name: 'defaults', set: {}, ok: true },
-    { name: 'both set', set: { user_agent: MAC_DESKTOP_UA, originator: 'Codex Desktop' }, ok: true },
-    { name: 'a tab is allowed', set: { user_agent: 'a\tb' }, ok: true },
-    { name: 'a line break in the User-Agent', set: { user_agent: 'a\nb' }, ok: false },
+    { name: 'both set (Linux)', set: { user_agent: DEBIAN_CLI_UA, originator: 'codex-tui' }, ok: true },
+    { name: 'macOS User-Agent rejected', set: { user_agent: MAC_DESKTOP_UA, originator: 'Codex Desktop' }, ok: false },
+    { name: 'Windows User-Agent rejected', set: { user_agent: WIN_DESKTOP_UA, originator: 'Codex Desktop' }, ok: false },
+    { name: 'a tab is allowed in Linux UA', set: { user_agent: 'ua (Ubuntu 24.4.0; x86_64)\tb' }, ok: true },
+    { name: 'a line break in the User-Agent', set: { user_agent: 'a (Ubuntu)\nb' }, ok: false },
     { name: 'a NUL in the originator', set: { originator: 'a\u0000' }, ok: false },
     { name: 'DEL in the originator', set: { originator: 'a\u007f' }, ok: false },
     { name: 'a unit separator in the User-Agent', set: { user_agent: '\u001f' }, ok: false },

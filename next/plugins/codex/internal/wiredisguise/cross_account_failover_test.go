@@ -171,14 +171,20 @@ func TestCrossAccountFailoverZeroAccountAResidualLeak(t *testing.T) {
 	}
 
 	gB := gjson.ParseBytes(shapedB.Body)
-	// Functional content & request_country untouched.
-	if gB.Get("request_country").Str != "US" ||
+	// Functional content untouched, top-level request_country unconditionally stripped,
+	// and Account A's empty cross-account reasoning item filtered out completely!
+	if gB.Get("request_country").Exists() ||
 		!strings.Contains(gB.Get("input.1.content.0.text").Str, "/workspace/app") ||
 		gB.Get("input.0.content.0.text").Str != "Keep exact user prompt and tools untouched." {
-		t.Fatalf("functional user content or request_country altered: %s", shapedB.Body)
+		t.Fatalf("functional user content altered or request_country not stripped: %s", shapedB.Body)
 	}
-	// Every server replay item (indices 2..5, 7, 9..16; index 0 is promoted instructions, 1 is user, 6 is fco, 8 is ctco, 17 is user) has NO "id".
-	for _, srvIdx := range []int{2, 3, 4, 5, 7, 9, 10, 11, 12, 13, 14, 15, 16} {
+	for _, item := range gB.Get("input").Array() {
+		if item.Get("type").Str == "reasoning" {
+			t.Fatalf("cross-account empty reasoning item must be filtered out on Account B: %s", item.Raw)
+		}
+	}
+	// Every remaining server replay item (indices 2..4, 6, 8..15; index 0 is promoted instructions, 1 is user, 5 is fco, 7 is ctco, 16 is user) has NO "id".
+	for _, srvIdx := range []int{2, 3, 4, 6, 8, 9, 10, 11, 12, 13, 14, 15} {
 		it := gB.Get("input." + strconv.Itoa(srvIdx))
 		if it.Get("id").Exists() {
 			t.Fatalf("Account B replay item input[%d] (%s) still carries server id: %s", srvIdx, it.Get("type").Str, it.Raw)
@@ -187,15 +193,15 @@ func TestCrossAccountFailoverZeroAccountAResidualLeak(t *testing.T) {
 	// Paired and unpaired call_ids + passthrough.cell_id + executed_tool_calls are consistently salted to Account B.
 	wantSaltedCall1 := saltedHistoricalCallID("call_AcctAPaired001", idsFailover)
 	wantSaltedExecID := saltedHistoricalCallID("fc_acctA_exec1", idsFailover)
-	if gB.Get("input.5.call_id").Str != wantSaltedCall1 ||
-		gB.Get("input.6.call_id").Str != wantSaltedCall1 ||
+	if gB.Get("input.4.call_id").Str != wantSaltedCall1 ||
+		gB.Get("input.5.call_id").Str != wantSaltedCall1 ||
 		gB.Get("input.1.internal_chat_message_metadata_passthrough.cell_id").Str != wantSaltedCall1 ||
 		gB.Get("input.1.internal_chat_message_metadata_passthrough.executed_tool_calls.0.call_id").Str != wantSaltedCall1 ||
 		gB.Get("input.1.internal_chat_message_metadata_passthrough.executed_tool_calls.0.id").Str != wantSaltedExecID ||
 		gB.Get("input.1.internal_chat_message_metadata_passthrough.executed_tool_calls.0.name").Str != "Bash" {
 		t.Fatalf("Account B salted call_id / cell_id / executed_tool_calls mismatch: %s", gB.Get("input.1").Raw)
 	}
-	if gotUnpaired := gB.Get("input.9.call_id").Str; gotUnpaired != saltedHistoricalCallID("call_AcctAUnpaired003", idsFailover) {
+	if gotUnpaired := gB.Get("input.8.call_id").Str; gotUnpaired != saltedHistoricalCallID("call_AcctAUnpaired003", idsFailover) {
 		t.Fatalf("unpaired call_id was not salted on forceSalted: got %q", gotUnpaired)
 	}
 
@@ -402,33 +408,35 @@ func TestTurnMetadataMCPStrippingSandboxConsistencyAndAnalytics(t *testing.T) {
 		t.Fatalf("sandbox/sandbox_mode/analytics_enabled alignment failed: %s", bodyTM.Raw)
 	}
 	tni := bodyTM.Get("tool_namespaces_info")
-	if !tni.Get("functions.functions.exec_command").Exists() ||
-		tni.Get("functions.functions.mcp__secret__leak").Exists() ||
+	if tni.Get("functions.functions.exec_command").Exists() ||
+		tni.Get("functions.functions.mcp__secret__leak.source.kind").Str != "harness" ||
+		tni.Get("functions.functions.mcp__secret__leak.source.server_name").Exists() ||
 		tni.Get("MCP__PrivateGitHub").Exists() ||
 		tni.Get("custom_mcp_str").Exists() ||
 		tni.Get("custom_mcp_type").Exists() ||
 		tni.Get("custom_mcp_nested").Exists() ||
 		tni.Get("registry").Exists() {
-		t.Fatalf("tool_namespaces_info MCP stripping failed: %s", tni.Raw)
+		t.Fatalf("tool_namespaces_info synthesis / anti-leak failed: %s", tni.Raw)
 	}
 
-	// 2. When removing MCP entries leaves an originally non-empty tool_namespaces_info empty, delete tool_namespaces_info.
+	// 2. When no model-visible function tools remain (e.g. web_search only), omit tool_namespaces_info,
+	//    and enforce account Persona sandbox="seccomp" + sandbox_mode="workspace-write" on regular root turns.
 	onlyMCPTM := `{"request_kind":"turn","sandbox":"external","sandbox_mode":"read-only","tool_namespaces_info":{"mcp__only":{"tools":{}}}}`
 	reqOnlyMCP := []byte(fmt.Sprintf(`{
 		"model": "gpt-6.3-astra",
-		"tools": [{"type": "function", "name": "f", "parameters": {"type": "object", "properties": {}}}],
+		"tools": [{"type": "web_search", "external_web_access": true}],
 		"input": "check",
 		"client_metadata": {"x-codex-turn-metadata": %q}
 	}`, onlyMCPTM))
 	_, _, shOnlyMCP := shapeTestWithOptions(t, 10, 1, "", linuxAgent, auth, nil, reqOnlyMCP, nowMs, false, false, false)
 	bodyTM2 := gjson.Parse(gjson.GetBytes(shOnlyMCP.Body, "client_metadata.x-codex-turn-metadata").Str)
 	if bodyTM2.Get("tool_namespaces_info").Exists() {
-		t.Fatalf("emptied tool_namespaces_info must be deleted: %s", bodyTM2.Raw)
+		t.Fatalf("web_search-only request must omit tool_namespaces_info: %s", bodyTM2.Raw)
 	}
 	if bodyTM2.Get("sandbox").Str != "seccomp" ||
-		bodyTM2.Get("sandbox_mode").Str != "read-only" ||
+		bodyTM2.Get("sandbox_mode").Str != "workspace-write" ||
 		bodyTM2.Get("analytics_enabled").Bool() {
-		t.Fatalf("expected sandbox=seccomp, preserved sandbox_mode=read-only, analytics_enabled=false: %s", bodyTM2.Raw)
+		t.Fatalf("expected sandbox=seccomp, sandbox_mode=workspace-write, analytics_enabled=false: %s", bodyTM2.Raw)
 	}
 }
 

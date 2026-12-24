@@ -61,6 +61,9 @@ func (s *Simulator) SimulateUpstream(ctx context.Context, req UpstreamInput) (*p
 	if err != nil {
 		return nil, err
 	}
+	if env.IsProbe {
+		rawBody = injectDefaultLinuxEnvContextIfBareProbe(rawBody)
+	}
 
 	// 2. Single merged PrecheckRequest for cross-account failover + WS previous_response_id continuation ([P1-4]).
 	svc := s.svc.Load()
@@ -72,11 +75,12 @@ func (s *Simulator) SimulateUpstream(ctx context.Context, req UpstreamInput) (*p
 	// 3. Derive deterministic base TurnIdentity.
 	agent := req.Credentials.ResolveAgent(settings)
 	sb, expSB := wiredisguise.SandboxForUserAgent(agent.UserAgent)
-	telemetryOn := settings.EffectiveTelemetryEnabled() && !env.IsProbe
+	telemetryOn := settings.EffectiveTelemetryEnabled()
 	ids := wiredisguise.DeriveIdentityWithOptions(
 		accountID, apiKeyID, req.Credentials.InstallationID, sb,
 		telemetryOn, env, nowMs, forceSalted, restored,
 	)
+	ids.TelemetryDisabled = !telemetryOn
 	ids.Originator, ids.ExplicitSandbox = agent.Originator, expSB
 
 	// 4-5. Resolve distributed pools/cookies/ObsContext and conditionally backfill missing reasoning ([P1-3]).

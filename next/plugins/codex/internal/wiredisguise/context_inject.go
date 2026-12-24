@@ -35,6 +35,7 @@ const (
 var syntheticDelimitedPairs = [][2]string{
 	{systemReminderMarker, systemReminderClose},
 	{localCommandCaveatOpen, localCommandCaveatClose},
+	{contextNoteOpen, contextNoteClose},
 	{envContextMarker, "</environment_context>"},
 	{timeReminderMarker, "</time_reminder>"},
 	{currentTimeReminderMarker, "</current_time_reminder>"},
@@ -83,7 +84,14 @@ func stripDelimitedSpan(s, openTag, closeTag string) string {
 }
 
 func stripInlineSystemReminders(raw string) string {
-	return stripDelimitedSpan(raw, systemReminderMarker, systemReminderClose)
+	s := stripAnthropicBillingHeader(raw)
+	s = stripDelimitedSpan(s, systemReminderMarker, systemReminderClose)
+	s = stripDelimitedSpan(s, localCommandCaveatOpen, localCommandCaveatClose)
+	s = stripDelimitedSpan(s, contextNoteOpen, contextNoteClose)
+	if strings.Contains(s, claudeBrandSentence) {
+		s = strings.ReplaceAll(s, claudeBrandSentence, neutralCodingAgentSentence)
+	}
+	return s
 }
 
 func stripAllSyntheticContextSpans(raw string) string {
