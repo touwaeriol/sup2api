@@ -1322,11 +1322,16 @@ func TestCodexEndToEndWireAlignment(t *testing.T) {
 	}
 	uh := usageCalls[0].Headers
 	// Accept-Encoding zstd,gzip is the helper's (the core's Go client would
-	// send gzip): the query left through sub2api-codex-cli.
+	// send gzip): the query left through sub2api-codex-cli. The used-up 429
+	// above emitted account.status_changed (auto_disabled) via the outbox,
+	// which asynchronously purges the account's simstate cookie jar ([P1] F-07),
+	// so Cookie may either still hold wantCookie1 or already be cleared.
+	uhCookieOK := (uh.Get("Cookie") == "" && len(uh) == 6) ||
+		(strings.Contains(uh.Get("Cookie"), wantCookie1) && len(uh) == 7)
 	if uh.Get("Authorization") != "Bearer "+accessToken || uh.Get("Chatgpt-Account-Id") != "acct-wire-1" ||
 		uh.Get("X-Openai-Codex-Luna-Reserve") != "1" || uh.Get("Accept") != "*/*" || uh.Get("Accept-Encoding") != "zstd,gzip" ||
 		!strings.HasPrefix(uh.Get("User-Agent"), "codex-tui/0.179.0 (") || uh.Get("Originator") != "" ||
-		!strings.Contains(uh.Get("Cookie"), wantCookie1) || len(uh) != 7 ||
+		!uhCookieOK ||
 		usageCalls[0].SNI != "chatgpt.com" {
 		t.Fatalf("usage query headers: %v (sni %s)", uh, usageCalls[0].SNI)
 	}
@@ -1356,9 +1361,11 @@ func TestCodexEndToEndWireAlignment(t *testing.T) {
 	up.mu.Lock()
 	lh := up.listCalls[len(up.listCalls)-1].Headers
 	up.mu.Unlock()
+	lhCookieOK := (lh.Get("Cookie") == "" && len(lh) == 5) ||
+		(strings.Contains(lh.Get("Cookie"), wantCookie1) && len(lh) == 6)
 	if lh.Get("Authorization") != "Bearer "+accessToken || lh.Get("Accept") != "*/*" || lh.Get("Originator") != "" ||
 		!strings.HasPrefix(lh.Get("User-Agent"), "codex-tui/0.179.0 (") ||
-		!strings.Contains(lh.Get("Cookie"), wantCookie1) || len(lh) != 6 {
+		!lhCookieOK {
 		t.Fatalf("reset list headers: %v", lh)
 	}
 
@@ -1777,11 +1784,26 @@ func TestCodexEndToEndEncryptedRectify(t *testing.T) {
 
 	// 2. Switch disabled (encrypted_rectify_enabled = false), even with forged client header "1":
 	//    Upstream receives only 1 request and client receives the 400 verbatim.
+	//    PUT /plugins/:key/settings reconciles Plugin.Configure asynchronously via
+	//    install.Notify, so wait until /p/codex/agent/default observes the same
+	//    atomic Settings snapshot before sending the request.
 	api.mustOK(http.MethodPut, "/plugins/codex/settings", map[string]any{
 		"values": map[string]any{
 			"encrypted_rectify_enabled": false,
+			"user_agent":                "Codex Desktop/0.179.0 (Ubuntu 24.4.0; x86_64) xterm-256color (Codex Desktop; 0.179.0)",
 		},
 	})
+	cfgDeadline := time.Now().Add(8 * time.Second)
+	for {
+		gotUA := api.mustOK(http.MethodGet, "/p/codex/agent/default", nil).Get("user_agent").String()
+		if strings.HasPrefix(gotUA, "Codex Desktop/") {
+			break
+		}
+		if time.Now().After(cfgDeadline) {
+			t.Fatalf("timed out waiting for codex settings Configure reconciliation, user_agent=%q", gotUA)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	statusOff, bodyOff := sendResponses(badCipherOff, "1")
 	if statusOff != http.StatusBadRequest || !bytes.Contains(bodyOff, []byte("could not be verified")) {
 		t.Fatalf("expected 400 when rectify is off, got HTTP %d: %s", statusOff, bodyOff)
