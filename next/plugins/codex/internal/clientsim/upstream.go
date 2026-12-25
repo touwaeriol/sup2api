@@ -111,6 +111,7 @@ func (s *Simulator) SimulateUpstream(ctx context.Context, req UpstreamInput) (*p
 		ObsCtxHeader:       obsHeader,
 		WSMaxConns:         settings.EffectiveWSMaxConnections(),
 		WSMaxConnsOverride: wsMaxConnsOverride,
+		RectifyEncrypted:   s.bridgeActive() && settings.EffectiveEncryptedRectifyEnabled(),
 		NowMs:              nowMs,
 	})
 	if err != nil {

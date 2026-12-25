@@ -21,6 +21,7 @@ type ShapeOptions struct {
 	ObsCtxHeader       string
 	WSMaxConns         int
 	WSMaxConnsOverride string
+	RectifyEncrypted   bool // HTTP only; set only while the transport bridge is active
 	NowMs              int64
 }
 
@@ -41,6 +42,7 @@ type BodyInfo struct {
 	CookieHeader       string
 	ObsCtxHeader       string
 	WSMaxConnsOverride string
+	RectifyEncrypted   bool
 }
 
 // ShapedRequest holds the final upstream JSON body, HTTP/WS headers, and BodyInfo.
@@ -79,6 +81,7 @@ func ShapeRequest(
 	info.CookieHeader = strings.TrimSpace(opts.CookieHeader)
 	info.ObsCtxHeader = strings.TrimSpace(opts.ObsCtxHeader)
 	info.WSMaxConnsOverride = strings.TrimSpace(opts.WSMaxConnsOverride)
+	info.RectifyEncrypted = opts.RectifyEncrypted
 
 	var headers map[string]string
 	if env.WebSocket {

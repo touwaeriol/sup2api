@@ -1,6 +1,6 @@
 # codex 插件：ChatGPT 账号（Codex 设备码 / Sign in with Codex）
 
-日期：2026-11-08（额度窗口 2026-11-09，官方用量重置次数 2026-11-10，官方 CLI 全链路对齐、插件自托管传输桥与反关联加固 2026-11-30，非 Codex 客户端官方双块注入与条目 ID 清洗 2026-12-01，非 Codex 客户端 `Responses Lite` 快车道、模型推理默认值、无状态会话首轮缓存锚点与 `turn_state` 同轮自动回放 2026-12-02）。状态：已实现（插件 0.1.1 已上线；0.1.2 增加 `codex_device` 的 5h / 周额度窗口，见第 9 节，需核心 ≥0.1.257；0.1.3 接入官方用量重置次数，见第 10 节，需核心 ≥0.1.269；0.1.4 随权限加固发布，只改授权相关行为，见第 11 节，需核心 ≥0.1.286；0.1.7 的用量窗口只取自响应头，见第 13 节，同版新增 Sign in with Codex（`codex_oauth`）并删除 Sign in with ChatGPT（`chatgpt_siwc`），见第 14 节，需核心 ≥0.1.297）。0.2.0 同日随核心 0.1.304 发布（需核心 ≥0.1.304、界面包 4.0（`hostUICompat` `^4.0`））：按转发 V2 改写（第 18 节；开发中曾编号 0.1.12，从未发布，因为是不兼容的契约变化，与其他平台插件一样升次版本号），并且授权请求由核心经账号表单选的代理发出，插件不再联网（第 19 节，CONTRACTS §117），以及经核心转换服务 OpenAI 生图接口（第 21 节，CONTRACTS §121）；0.2.1 是迁移一致性审核后的修复（见 CHANGELOG），0.2.2 在授权处加个人使用提示（第 23 节），0.2.3 把 `server_is_overloaded` 回成 529（第 24 节），0.2.4/0.2.5 协议对齐（第 25 节）；0.3.1 于 2026-11-30 随核心 0.1.322 部署 ec2pool（0.3.0 为合入 develop 时 CI 自动发出的首版包，不上线）：随包内置 `sub2api-codex-cli`，经极高风险宿主权限 `exec` + `net.direct` 自托管传输桥，全链路对齐官方 `openai/codex`（`codex-rs` `0.172.0`）的 HTTP/SSE 传输（严格使用操作系统原生静态 OpenSSL TLS 指纹、零 `rustls` 错误回退、zstd 请求压缩、按账号/代理/身份隔离连接池与 Cookie 池）、请求头、请求体格式、OAuth/刷新、新建表单预生成 `Installation ID` 与跨账号零关联加固，并移除 WebSocket 支持（第 26 节，CONTRACTS §143）；0.3.2 增加非 Codex 客户端官方双块注入与 `input[i].id` 规范化清洗（第 27 节）。当前版本为 0.6.0（未发布，清单 `hostCompat: ">=0.3.2 <0.4.0"`，插件协议 4：原生 Responses WebSocket 经随包辅助进程完整对齐官方 Codex 指纹、HTTP 指纹补齐，第 36 节）；它之前的 0.4.0（插件协议 3，第 35 节）；它之前的 0.3.3（未发布，`hostCompat: ">=0.1.321 <0.2.0"`）：为非 Codex 客户端自动接入官方 `Responses Lite`（`RLite`）快车道、按 `models.json` 补齐 `reasoning`（默认 `effort`、`summary: "auto"`，与真实 CLI 一致默认不注入 `stream_options`）与 `text.verbosity`、为不传 `prompt_cache_key` 的 `/v1/chat/completions` 等无状态多轮会话派生首轮会话锚点并稳定同轮工具续接 `turn_id` 及历史 `msg_input_<uuidv7>` / `fco_<uuidv7>` / `ctco_<uuidv7>`、加盐重写 `internal_chat_message_metadata_passthrough.turn_id`、按 `ResponsesApiRequest` 顶层声明顺序输出字段并对齐根轮次 `x-codex-turn-metadata`（`root_turn_id`、`agent_name`、`model`、`reasoning_effort`、`node_repl_auto_review_required`），同时在 `sub2api-codex-cli` 内按 `(account_scope, thread_id, active_user_turn_anchor)` 自动回放同一用户轮次工具续接的 `x-codex-turn-state`（第 28 节）。核心契约见 CONTRACTS §83、§112、§141、§143，额度见 §44、§69。第 4 节按演进主线写；第 6–25 节是各版本当时的记录，现状以第 26–28 节、第 35–38 节及第 53–60 节（当前开发版本 **0.8.11**，`hostCompat: ">=0.3.21 <0.4.0"`）为准。
+日期：2026-11-08（额度窗口 2026-11-09，官方用量重置次数 2026-11-10，官方 CLI 全链路对齐、插件自托管传输桥与反关联加固 2026-11-30，非 Codex 客户端官方双块注入与条目 ID 清洗 2026-12-01，非 Codex 客户端 `Responses Lite` 快车道、模型推理默认值、无状态会话首轮缓存锚点与 `turn_state` 同轮自动回放 2026-12-02）。状态：已实现（插件 0.1.1 已上线；0.1.2 增加 `codex_device` 的 5h / 周额度窗口，见第 9 节，需核心 ≥0.1.257；0.1.3 接入官方用量重置次数，见第 10 节，需核心 ≥0.1.269；0.1.4 随权限加固发布，只改授权相关行为，见第 11 节，需核心 ≥0.1.286；0.1.7 的用量窗口只取自响应头，见第 13 节，同版新增 Sign in with Codex（`codex_oauth`）并删除 Sign in with ChatGPT（`chatgpt_siwc`），见第 14 节，需核心 ≥0.1.297）。0.2.0 同日随核心 0.1.304 发布（需核心 ≥0.1.304、界面包 4.0（`hostUICompat` `^4.0`））：按转发 V2 改写（第 18 节；开发中曾编号 0.1.12，从未发布，因为是不兼容的契约变化，与其他平台插件一样升次版本号），并且授权请求由核心经账号表单选的代理发出，插件不再联网（第 19 节，CONTRACTS §117），以及经核心转换服务 OpenAI 生图接口（第 21 节，CONTRACTS §121）；0.2.1 是迁移一致性审核后的修复（见 CHANGELOG），0.2.2 在授权处加个人使用提示（第 23 节），0.2.3 把 `server_is_overloaded` 回成 529（第 24 节），0.2.4/0.2.5 协议对齐（第 25 节）；0.3.1 于 2026-11-30 随核心 0.1.322 部署 ec2pool（0.3.0 为合入 develop 时 CI 自动发出的首版包，不上线）：随包内置 `sub2api-codex-cli`，经极高风险宿主权限 `exec` + `net.direct` 自托管传输桥，全链路对齐官方 `openai/codex`（`codex-rs` `0.172.0`）的 HTTP/SSE 传输（严格使用操作系统原生静态 OpenSSL TLS 指纹、零 `rustls` 错误回退、zstd 请求压缩、按账号/代理/身份隔离连接池与 Cookie 池）、请求头、请求体格式、OAuth/刷新、新建表单预生成 `Installation ID` 与跨账号零关联加固，并移除 WebSocket 支持（第 26 节，CONTRACTS §143）；0.3.2 增加非 Codex 客户端官方双块注入与 `input[i].id` 规范化清洗（第 27 节）。当前版本为 0.6.0（未发布，清单 `hostCompat: ">=0.3.2 <0.4.0"`，插件协议 4：原生 Responses WebSocket 经随包辅助进程完整对齐官方 Codex 指纹、HTTP 指纹补齐，第 36 节）；它之前的 0.4.0（插件协议 3，第 35 节）；它之前的 0.3.3（未发布，`hostCompat: ">=0.1.321 <0.2.0"`）：为非 Codex 客户端自动接入官方 `Responses Lite`（`RLite`）快车道、按 `models.json` 补齐 `reasoning`（默认 `effort`、`summary: "auto"`，与真实 CLI 一致默认不注入 `stream_options`）与 `text.verbosity`、为不传 `prompt_cache_key` 的 `/v1/chat/completions` 等无状态多轮会话派生首轮会话锚点并稳定同轮工具续接 `turn_id` 及历史 `msg_input_<uuidv7>` / `fco_<uuidv7>` / `ctco_<uuidv7>`、加盐重写 `internal_chat_message_metadata_passthrough.turn_id`、按 `ResponsesApiRequest` 顶层声明顺序输出字段并对齐根轮次 `x-codex-turn-metadata`（`root_turn_id`、`agent_name`、`model`、`reasoning_effort`、`node_repl_auto_review_required`），同时在 `sub2api-codex-cli` 内按 `(account_scope, thread_id, active_user_turn_anchor)` 自动回放同一用户轮次工具续接的 `x-codex-turn-state`（第 28 节）。核心契约见 CONTRACTS §83、§112、§141、§143，额度见 §44、§69。第 4 节按演进主线写；第 6–25 节是各版本当时的记录，现状以第 26–28 节、第 35–38 节及第 53–61 节（当前开发版本 **0.8.12**，`hostCompat: ">=0.3.21 <0.4.0"`）为准。
 
 ## 1. 目标与边界
 
@@ -1337,3 +1337,60 @@
 
 - 无数据库迁移，不新增宿主权限或用户权限，`hostCompat`（`>=0.3.21 <0.4.0`）与 `hostUICompat`（`"^4.0"`）不变，可随核心 `rolling-v1` 零中断滚动升级。
 - `thr:meta`、`thr:rs`、`cli:pool`、`cli:state` 等 KV 结构对 `0.8.10` / `0.8.9` 向后兼容（新增 JSON `omitempty` 布尔字段 `last_step_reportable` 旧版本解码自动忽略）；如需单退插件，可直接 `POST /api/v1/plugins/codex/upgrade {"version":"0.8.10"}` 回退，无需清理 KV 或恢复数据库备份。
+
+## 61. 0.8.12：加密内容整流（2026-12-25，讨论串 #115；未发布，无迁移，hostCompat 与宿主权限不变）
+
+会话换到另一个 ChatGPT 账号后，新账号解不开历史里由旧账号加密的内容，上游返回 400（`The encrypted content for item … could not be verified`）。第 60.3 节第 6 条只清洗 `reasoning` 的密文，`agent_message` 等条目 `content[]` 里的密文仍会原样发出。0.8.12 起，随包 `sub2api-codex-cli` 遇到这个 400 时去掉解不开的密文，用同一账号重发。对平台来说仍是一次请求、一个账号、一条用量记录，不触发平台的重试或换号。
+
+### 61.1 设置
+
+- `encrypted_rectify_enabled`（布尔，默认 `true`），控制台名称“加密内容整流”，与“客户端遥测”同级。旧设置没有这个键时按打开处理；显式 `false` 保持关闭；非布尔值保存时报 `type` 错误。
+- 保存后对新请求生效，不用重启。
+- 关闭后不重发，也不提前去除，400 原样返回。`reasoning` 的现有清洗不受这个开关影响。
+
+### 61.2 插件与传输桥的约定
+
+- 内部头 `x-sub2api-codex-rectify-encrypted: 1`（`wiredisguise.RectifyEncryptedHeader`）。值是 `1` 才启用，没有或为其他值都按关闭处理。
+- 只有三个条件都满足时插件才加这个头：开关打开、传输桥可用、请求是 HTTP Responses。WebSocket 握手和没有桥时都不加，所以它不会直达上游。
+- 头只由插件生成，客户端传入的同名头无效。传输桥在出站前移除它。
+
+### 61.3 处理流程（`next/codex-cli/src/encrypted_rectify/`）
+
+1. 账号有效（`account_id > 0`）且本节点有该账号的失效密文记录时，发送前先去掉命中的密文；若预剥离会让 `input` 变空则不剥离、仍发原请求体。没有该账号记录时不解析请求体；请求体已带 `Content-Encoding` 或不是合法顶层 JSON 对象（或含重复 `input` 键）时不整流。
+2. 响应不是 400 时立刻按原流程流式返回，不缓冲。是 400 时有界读取错误体（超限不截断，把已读部分与剩余流拼接原样返回；`gzip`/`zstd` 解压副本同样限制输出大小）：错误码为 `invalid_encrypted_content`，或错误信息同时包含 `encrypted content`（或 `encrypted function output content`）与“无法验证、解密、解码、`hydration failed`”之一才算命中；其他 400 原样返回。
+3. 第一次重发：错误点名的条目 id 能在请求里找到且该条确有非空密文可去时，只去掉那一条的密文；找不到或该条没有可去密文时，直接转为去掉全部密文。
+4. 第二次重发：点名剥离重发后仍是同类 400，就去掉剩余全部密文。
+5. **最多重发 2 次**。重发得到非 400 响应（如 2xx、429、5xx）时直接返回该响应，且仅在重发返回 2xx 时写入失效密文记录；没有可去掉的非空密文、去掉后 `input` 为空、或重发时传输失败，都返回手里最近一次的 400。中间的 400 不进 `wire_tap` 观测，只有最终响应照常上报。
+
+### 61.4 去除规则
+
+| 内容 | 处理 |
+|---|---|
+| `reasoning` | 去掉顶层非空 `encrypted_content`（置为 `null`）并删 `id`，缺 `summary` 数组时补 `[]`（与 `wiredisguise/item_replay.go` 对不可信密文结果一致）；没有明文摘要和内容时删除整条 |
+| `agent_message` | 删顶层 `encrypted_content` 及 `content[]` 里的密文片段，保留明文；除密文外没有剩余内容时删除整条 |
+| 工具输出 | 删顶层 `encrypted_content` 及 `output[]`、`content_items[]` 里的密文片段；整条保留，变空时 `output` 置为空字符串 |
+| `function_call` | 删顶层 `encrypted_content`；`encrypted_function_args` 列出的非空字符串参数清空并将该列表置为 `[]`，保留 `call_id`、名称和其他参数（`arguments` 无法解析为 JSON 对象时保留 `arguments` 与 `encrypted_function_args` 不改，顶层 `encrypted_content` 仍删） |
+| `compaction`、`compaction_summary`、`context_compaction` | 带非空顶层 `encrypted_content` 时删除整条 |
+| 其他类型 | 只删非空顶层 `encrypted_content` |
+
+空字符串密文或 `encrypted_function_args` 列出的参数都不是非空字符串时一律视为没有密文，不改动、不重发。不加占位说明；没有涉及的条目与字节逐字节不变。
+
+### 61.5 失效密文记录
+
+- 重发成功（2xx）后，按账号记下去掉的全部密文摘要（走到“去掉全部”时连带删除的密文摘要也会一并记下 1 小时），之后的请求提前去掉。只存摘要，不存也不打印正文或密文。按账号隔离，会话回到原账号时原密文不会被误删。
+- 1 小时过期；最多 256 个账号，每个账号最多 2048 条。超过每账号 2048 条上限时，旧摘要会被挤出，后续每轮若仍携带它可能多一次重发。
+- **只在本节点内存里**，不跨节点同步。换节点或重启后，最多多一次“失败再重发”，不影响正确性。
+
+### 61.6 限制与代价
+
+- **仅 HTTP**：WebSocket 不处理；HTTP 200 之后在流里才报出的同类错误也不处理。
+- **去掉的内容无法恢复**：没有旧账号的密钥，正文找不回来；压缩记录被删时，模型可能忘记部分早期内容。
+- 走到“去掉全部”时无法判断哪几段仍有效，可能连带删掉少量有效密文，且重发成功后这些密文摘要也会在本节点被记住 1 小时。
+- 触发整流的请求会多等 1 至 2 次上游往返。
+- 中间的 400 不进观测，最终响应照常上报，整流成功的请求在使用记录里是一次普通的 200。每次整流由传输桥向 stderr 记一行日志（仅含账号 id、阶段 `remembered`/`targeted`/`full` 和去掉的条数，不含正文、密文或条目 id）；线上宿主按 Debug 级别转发桥日志，默认看不到。
+
+### 61.7 兼容与回退
+
+- 没有数据库迁移，不新增宿主权限或用户权限，`hostCompat`（`>=0.3.21 <0.4.0`）与 `hostUICompat`（`"^4.0"`）不变。
+- 需要停用时关闭开关即可，不用回退版本。
+- 退回 0.8.11 或更早之前，如果保存过插件设置，要先从设置里去掉 `encrypted_rectify_enabled`：旧版本不认识这个键，会拒绝整份设置（`unknown`）。

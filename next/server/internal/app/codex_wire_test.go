@@ -1322,11 +1322,16 @@ func TestCodexEndToEndWireAlignment(t *testing.T) {
 	}
 	uh := usageCalls[0].Headers
 	// Accept-Encoding zstd,gzip is the helper's (the core's Go client would
-	// send gzip): the query left through sub2api-codex-cli.
+	// send gzip): the query left through sub2api-codex-cli. The used-up 429
+	// above emitted account.status_changed (auto_disabled) via the outbox,
+	// which asynchronously purges the account's simstate cookie jar ([P1] F-07),
+	// so Cookie may either still hold wantCookie1 or already be cleared.
+	uhCookieOK := (uh.Get("Cookie") == "" && len(uh) == 6) ||
+		(strings.Contains(uh.Get("Cookie"), wantCookie1) && len(uh) == 7)
 	if uh.Get("Authorization") != "Bearer "+accessToken || uh.Get("Chatgpt-Account-Id") != "acct-wire-1" ||
 		uh.Get("X-Openai-Codex-Luna-Reserve") != "1" || uh.Get("Accept") != "*/*" || uh.Get("Accept-Encoding") != "zstd,gzip" ||
 		!strings.HasPrefix(uh.Get("User-Agent"), "codex-tui/0.179.0 (") || uh.Get("Originator") != "" ||
-		!strings.Contains(uh.Get("Cookie"), wantCookie1) || len(uh) != 7 ||
+		!uhCookieOK ||
 		usageCalls[0].SNI != "chatgpt.com" {
 		t.Fatalf("usage query headers: %v (sni %s)", uh, usageCalls[0].SNI)
 	}
@@ -1356,9 +1361,11 @@ func TestCodexEndToEndWireAlignment(t *testing.T) {
 	up.mu.Lock()
 	lh := up.listCalls[len(up.listCalls)-1].Headers
 	up.mu.Unlock()
+	lhCookieOK := (lh.Get("Cookie") == "" && len(lh) == 5) ||
+		(strings.Contains(lh.Get("Cookie"), wantCookie1) && len(lh) == 6)
 	if lh.Get("Authorization") != "Bearer "+accessToken || lh.Get("Accept") != "*/*" || lh.Get("Originator") != "" ||
 		!strings.HasPrefix(lh.Get("User-Agent"), "codex-tui/0.179.0 (") ||
-		!strings.Contains(lh.Get("Cookie"), wantCookie1) || len(lh) != 6 {
+		!lhCookieOK {
 		t.Fatalf("reset list headers: %v", lh)
 	}
 
@@ -1628,6 +1635,186 @@ func TestCodexEndToEndWireAlignment(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// TestCodexEndToEndEncryptedRectify verifies encrypted-content 400 rectification
+// end-to-end through the real core gateway, compiled codex plugin, and bundled
+// sub2api-codex-cli helper process (both with encrypted_rectify_enabled on and off).
+func TestCodexEndToEndEncryptedRectify(t *testing.T) {
+	db := testutil.DB(t)
+	mr := miniredis.RunT(t)
+	up := newMockCodexWireUpstream(t)
+	t.Setenv("SSL_CERT_FILE", up.caPEM)
+
+	const (
+		onlineErrMsg = "The encrypted content for item amsg_0f3853c4f346afa8016b2e149d035887d0af2bde98763cf3c3 could not be verified. Reason: encrypted content hydration failed: Encrypted content could not be decrypted or parsed."
+		badCipherOn  = "gAAAAABoIPOHrectifyEnabledBadCiphertext0123456789abcdefghijklmnopqrstuvwxyzABCD"
+		badCipherOff = "gAAAAABoIPOHrectifyDisabledBadCiphertext9876543210zyxwvutsrqponmlkjihgfedcbaZYXW"
+		adminEmail   = "admin@codex-rectify-wire.test"
+		adminPass    = "Codex-Rectify-Admin-123!"
+	)
+
+	up.responsesHook = func(_ int, call recordedCodexWireCall, w http.ResponseWriter) bool {
+		if bytes.Contains(call.Body, []byte(badCipherOn)) || bytes.Contains(call.Body, []byte(badCipherOff)) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"detail": onlineErrMsg})
+			return true
+		}
+		return false
+	}
+
+	builtinDir, trustKey := codexWireBuiltin(t)
+	node := startCodexWireCore(t, db, mr, builtinDir, trustKey, "codex-rectify-node", adminEmail, adminPass)
+	api := node.admin()
+	adminID := api.login()
+
+	prxURL, err := url.Parse(up.prxSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prxPort, _ := strconv.Atoi(prxURL.Port())
+	proxyID := api.mustOK(http.MethodPost, "/proxies", map[string]any{
+		"name": "codex-rectify-proxy", "protocol": "http", "host": prxURL.Hostname(), "port": prxPort,
+	}).Get("id").Int()
+
+	groupID := api.mustOK(http.MethodPost, "/groups", map[string]any{
+		"name": "codex-rectify-grp", "description": "rectify wire", "visibility": "public", "rate_multiplier": "1", "model_allowlist": []string{},
+	}).Get("id").Int()
+
+	api.mustOK(http.MethodPost, "/accounts", map[string]any{
+		"name": "codex-rectify-acct", "plugin_key": "codex", "type": "codex_oauth",
+		"group_ids": []int64{groupID}, "proxy_id": proxyID, "priority": 10, "max_concurrency": 10,
+		"schedulable": true,
+		"credentials": map[string]any{
+			"access_token":       "at-rectify-wire-1",
+			"refresh_token":      "rt-rectify-wire-1",
+			"chatgpt_account_id": "acct-wire-1",
+		},
+	})
+
+	api.mustOK(http.MethodPost, "/prices", map[string]any{
+		"model": "gpt-6-sol", "mode": "expression", "expression": "p*2 + c*10 + cr*0.2", "note": "rectify test",
+	})
+	api.mustOK(http.MethodPost, fmt.Sprintf("/users/%d/balance/adjust", adminID), map[string]any{
+		"amount": "100", "credit": true, "note": "seed",
+	}, "Idempotency-Key", "codex-rectify-seed")
+	apiKey := api.mustOK(http.MethodPost, "/me/api-keys", map[string]any{
+		"name": "codex-rectify-key", "group_id": groupID,
+	}).Get("key").String()
+
+	sendResponses := func(cipher, forgedHeader string) (int, []byte) {
+		t.Helper()
+		payload := map[string]any{
+			"model":  "gpt-6-sol",
+			"stream": true,
+			"input": []map[string]any{
+				{
+					"type": "message",
+					"role": "user",
+					"content": []map[string]any{
+						{"type": "input_text", "text": "continue subagent task"},
+					},
+				},
+				{
+					"type":      "agent_message",
+					"id":        "amsg_0f3853c4f346afa8016b2e149d035887d0af2bde98763cf3c3",
+					"author":    "/root",
+					"recipient": "/root/worker",
+					"content": []map[string]any{
+						{"type": "input_text", "text": "Message Type: NEW_TASK\nSender: /root\nPayload:\n"},
+						{"type": "encrypted_content", "encrypted_content": cipher},
+					},
+				},
+			},
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequest(http.MethodPost, node.baseURL+"/v1/responses", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		if forgedHeader != "" {
+			req.Header.Set("X-Sub2api-Codex-Rectify-Encrypted", forgedHeader)
+		}
+		resp, err := node.cli.Do(req)
+		if err != nil {
+			t.Fatalf("POST /v1/responses: %v", err)
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, out
+	}
+
+	assertNoInternalHeaders := func(what string, h http.Header) {
+		t.Helper()
+		for k := range h {
+			if strings.HasPrefix(strings.ToLower(k), "x-sub2api-") {
+				t.Fatalf("%s leaked internal header %q to upstream: %v", what, k, h)
+			}
+		}
+	}
+
+	// 1. Default setting (encrypted_rectify_enabled = true):
+	//    Attempt 1 hits 400 -> bridge strips ciphertext and resends -> Attempt 2 returns 200 SSE.
+	statusOn, bodyOn := sendResponses(badCipherOn, "0")
+	if statusOn != http.StatusOK || !bytes.Contains(bodyOn, []byte("response.completed")) {
+		t.Fatalf("expected 200 SSE after rectification, got HTTP %d: %s", statusOn, bodyOn)
+	}
+	up.mu.Lock()
+	callsOn := append([]recordedCodexWireCall(nil), up.httpCalls...)
+	up.httpCalls = nil
+	up.mu.Unlock()
+
+	if len(callsOn) != 2 {
+		t.Fatalf("expected 2 upstream /responses calls when rectify is on, got %d", len(callsOn))
+	}
+	if !bytes.Contains(callsOn[0].Body, []byte(badCipherOn)) {
+		t.Fatalf("expected initial upstream request to contain ciphertext: %s", callsOn[0].Body)
+	}
+	if bytes.Contains(callsOn[1].Body, []byte(badCipherOn)) {
+		t.Fatalf("expected retried upstream request to strip ciphertext: %s", callsOn[1].Body)
+	}
+	assertNoInternalHeaders("rectify-on initial call", callsOn[0].Headers)
+	assertNoInternalHeaders("rectify-on retry call", callsOn[1].Headers)
+
+	// 2. Switch disabled (encrypted_rectify_enabled = false), even with forged client header "1":
+	//    Upstream receives only 1 request and client receives the 400 verbatim.
+	//    PUT /plugins/:key/settings reconciles Plugin.Configure asynchronously via
+	//    install.Notify, so wait until /p/codex/agent/default observes the same
+	//    atomic Settings snapshot before sending the request.
+	api.mustOK(http.MethodPut, "/plugins/codex/settings", map[string]any{
+		"values": map[string]any{
+			"encrypted_rectify_enabled": false,
+			"user_agent":                "Codex Desktop/0.179.0 (Ubuntu 24.4.0; x86_64) xterm-256color (Codex Desktop; 0.179.0)",
+		},
+	})
+	cfgDeadline := time.Now().Add(8 * time.Second)
+	for {
+		gotUA := api.mustOK(http.MethodGet, "/p/codex/agent/default", nil).Get("user_agent").String()
+		if strings.HasPrefix(gotUA, "Codex Desktop/") {
+			break
+		}
+		if time.Now().After(cfgDeadline) {
+			t.Fatalf("timed out waiting for codex settings Configure reconciliation, user_agent=%q", gotUA)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	statusOff, bodyOff := sendResponses(badCipherOff, "1")
+	if statusOff != http.StatusBadRequest || !bytes.Contains(bodyOff, []byte("could not be verified")) {
+		t.Fatalf("expected 400 when rectify is off, got HTTP %d: %s", statusOff, bodyOff)
+	}
+	up.mu.Lock()
+	callsOff := append([]recordedCodexWireCall(nil), up.httpCalls...)
+	up.mu.Unlock()
+	if len(callsOff) != 1 {
+		t.Fatalf("expected 1 upstream /responses call when rectify is off, got %d", len(callsOff))
+	}
+	assertNoInternalHeaders("rectify-off call", callsOff[0].Headers)
 }
 
 // codexWireBuiltin builds the signed codex bundle (plugin, helper) into a

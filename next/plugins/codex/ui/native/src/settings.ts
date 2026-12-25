@@ -5,7 +5,8 @@ import { isLinuxUserAgent } from './presets/parser'
 // The plugin settings (Go: codex.Settings, checked again by parseSettings,
 // which is final): the client headers of the accounts that set none, ""
 // for the built-in ones; the session pools; native Responses WebSocket and its
-// per-account upstream connection cap; and global quota/credits automation.
+// per-account upstream connection cap; client telemetry; encrypted content
+// rectification; and global quota/credits automation.
 export interface CodexSettingsValue extends Record<string, unknown> {
   user_agent?: string
   originator?: string
@@ -16,6 +17,7 @@ export interface CodexSettingsValue extends Record<string, unknown> {
   native_websocket?: boolean
   ws_max_connections?: number
   telemetry_enabled?: boolean
+  encrypted_rectify_enabled?: boolean
   auto_reset_enabled?: boolean
   auto_reset_threshold_dir?: ThresholdDir
   auto_reset_days?: number
@@ -41,6 +43,7 @@ export const SETTINGS_DEFAULTS: CodexSettingsValue = {
   native_websocket: true,
   ws_max_connections: 8,
   telemetry_enabled: true,
+  encrypted_rectify_enabled: true,
   ...DEFAULT_AUTOMATION
 }
 
@@ -79,6 +82,7 @@ export const SETTINGS_RULES: Rules<CodexSettingsValue> = {
   native_websocket: { type: 'boolean' },
   ws_max_connections: { type: 'integer', min: 1, max: 1024 },
   telemetry_enabled: { type: 'boolean' },
+  encrypted_rectify_enabled: { type: 'boolean' },
   auto_reset_enabled: { type: 'boolean' },
   auto_reset_threshold_dir: { type: 'string', enum: THRESHOLD_DIRS },
   auto_reset_days: { type: 'number', min: 0, max: 7 },

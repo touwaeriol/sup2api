@@ -291,6 +291,9 @@ func TestParseAndValidateSettings(t *testing.T) {
 		{`{"ws_max_connections":0}`, "ws_max_connections", "minimum"},
 		{`{"ws_max_connections":1025}`, "ws_max_connections", "maximum"},
 		{`{"telemetry_enabled":"true"}`, "telemetry_enabled", "type"},
+		{`{"encrypted_rectify_enabled":"true"}`, "encrypted_rectify_enabled", "type"},
+		{`{"encrypted_rectify_enabled":1}`, "encrypted_rectify_enabled", "type"},
+		{`{"encrypted_rectify_enabled":null}`, "encrypted_rectify_enabled", "type"},
 	}
 	for _, tc := range refused {
 		_, _, err := ParseAndValidateSettings([]byte(tc.raw))
@@ -317,6 +320,32 @@ func TestParseAndValidateSettings(t *testing.T) {
 	}
 	if sTrim.UserAgent != "UA/1 (Debian 13.0.0; x86_64) xterm" || sTrim.Originator != "o" {
 		t.Fatalf("trimmed Settings = %+v", sTrim)
+	}
+}
+
+func TestEncryptedRectifySetting(t *testing.T) {
+	if !(*Settings)(nil).EffectiveEncryptedRectifyEnabled() || !DefaultSettings().EffectiveEncryptedRectifyEnabled() {
+		t.Fatal("encrypted rectify must default to on")
+	}
+	for _, tc := range []struct {
+		raw, norm string
+		want      bool
+	}{
+		{`{}`, "", true},
+		{`{"telemetry_enabled":false}`, "", true},
+		{`{"encrypted_rectify_enabled":true}`, "", true},
+		{`{"encrypted_rectify_enabled":false}`, "", false},
+		// Normalizing other settings neither adds the key nor changes its value.
+		{`{"originator":" o "}`, `{"originator":"o"}`, true},
+		{`{"originator":" o ","encrypted_rectify_enabled":false}`, `{"encrypted_rectify_enabled":false,"originator":"o"}`, false},
+	} {
+		s, norm, err := ParseAndValidateSettings([]byte(tc.raw))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.raw, err)
+		}
+		if got := s.EffectiveEncryptedRectifyEnabled(); got != tc.want || string(norm) != tc.norm {
+			t.Errorf("%s: enabled=%v norm=%s, want %v %s", tc.raw, got, norm, tc.want, tc.norm)
+		}
 	}
 }
 

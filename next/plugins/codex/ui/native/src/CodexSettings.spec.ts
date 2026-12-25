@@ -40,6 +40,7 @@ describe('CodexSettings', () => {
       native_websocket: true,
       ws_max_connections: 8,
       telemetry_enabled: true,
+      encrypted_rectify_enabled: true,
       auto_reset_enabled: false,
       auto_reset_threshold_dir: 'gte',
       auto_reset_days: 3,
@@ -55,6 +56,7 @@ describe('CodexSettings', () => {
     await input(w, 'native-websocket').setValue(false)
     await input(w, 'ws-max-connections').setValue('4')
     await input(w, 'telemetry-enabled').setValue(false)
+    await input(w, 'encrypted-rectify-enabled').setValue(false)
     await input(w, 'auto-reset-enabled').setValue(true)
     await w.get('[data-testid="codex-settings-auto-reset-dir"] input[value="lte"]').setValue(true)
     await input(w, 'auto-reset-days').setValue('2.5')
@@ -72,6 +74,7 @@ describe('CodexSettings', () => {
         native_websocket: false,
         ws_max_connections: 4,
         telemetry_enabled: false,
+        encrypted_rectify_enabled: false,
         auto_reset_enabled: true,
         auto_reset_threshold_dir: 'lte',
         auto_reset_days: 2.5,
@@ -101,6 +104,8 @@ describe('CodexSettings', () => {
       'settings.wsMaxConnectionsHint',
       'settings.telemetryEnabled',
       'settings.telemetryEnabledHint',
+      'settings.encryptedRectifyEnabled',
+      'settings.encryptedRectifyEnabledHint',
       'settings.automationGroup',
       'settings.automationGroupHint',
       'settings.autoResetEnabled',
@@ -124,8 +129,23 @@ describe('CodexSettings', () => {
     expect(input(w, 'auto-reset-days').attributes('placeholder')).toBe('3')
     expect((input(w, 'native-websocket').element as HTMLInputElement).checked).toBe(true)
     expect((input(w, 'telemetry-enabled').element as HTMLInputElement).checked).toBe(true)
+    expect((input(w, 'encrypted-rectify-enabled').element as HTMLInputElement).checked).toBe(true)
     expect((input(w, 'auto-reset-enabled').element as HTMLInputElement).checked).toBe(false)
     expect((input(w, 'auto-credits-enabled').element as HTMLInputElement).checked).toBe(false)
+  })
+
+  it('encrypted rectify: missing key loads on, and saving another setting keeps the stored value', async () => {
+    const legacy = await mountSettings({ telemetry_enabled: false })
+    expect((input(legacy.w, 'encrypted-rectify-enabled').element as HTMLInputElement).checked).toBe(true)
+    await input(legacy.w, 'session-pool-size').setValue('6')
+    expect(await legacy.settings.save()).toBe(true)
+    expect(legacy.core.puts.at(-1)).toMatchObject({ session_pool_size: 6, encrypted_rectify_enabled: true })
+
+    const off = await mountSettings({ encrypted_rectify_enabled: false })
+    expect((input(off.w, 'encrypted-rectify-enabled').element as HTMLInputElement).checked).toBe(false)
+    await input(off.w, 'session-pool-size').setValue('6')
+    expect(await off.settings.save()).toBe(true)
+    expect(off.core.puts.at(-1)).toMatchObject({ session_pool_size: 6, encrypted_rectify_enabled: false })
   })
 
   it('without edit rights every control is disabled and there is no save bar', async () => {
@@ -174,6 +194,7 @@ describe('CodexSettings', () => {
       native_websocket: true,
       ws_max_connections: 8,
       telemetry_enabled: true,
+      encrypted_rectify_enabled: true,
       auto_reset_enabled: false,
       auto_reset_threshold_dir: 'gte',
       auto_reset_days: 3,
@@ -269,6 +290,8 @@ describe('CodexSettings rules', () => {
     { name: 'ws connections over 1024', set: { ws_max_connections: 1025 }, ok: false },
     { name: 'telemetry disabled', set: { telemetry_enabled: false }, ok: true },
     { name: 'telemetry not a boolean', set: { telemetry_enabled: 'yes' }, ok: false },
+    { name: 'encrypted rectify disabled', set: { encrypted_rectify_enabled: false }, ok: true },
+    { name: 'encrypted rectify not a boolean', set: { encrypted_rectify_enabled: 'yes' }, ok: false },
     { name: 'auto reset enabled', set: { auto_reset_enabled: true }, ok: true },
     { name: 'auto reset not a boolean', set: { auto_reset_enabled: 'yes' }, ok: false },
     { name: 'auto reset threshold dir gte', set: { auto_reset_threshold_dir: 'gte' }, ok: true },
@@ -297,6 +320,7 @@ describe('CodexSettings rules', () => {
         native_websocket: true,
         ws_max_connections: 8,
         telemetry_enabled: true,
+        encrypted_rectify_enabled: true,
         auto_reset_enabled: false,
         auto_reset_threshold_dir: 'gte',
         auto_reset_days: 3,

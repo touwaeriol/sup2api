@@ -2,7 +2,7 @@
 // The codex plugin settings (manifest ui.settings.component), shown in the
 // plugin's settings tab: the default upstream identity (`user_agent` and
 // `originator`) of accounts that follow global settings, plus session/turn
-// pools, WebSocket and telemetry controls (GET / PUT /plugins/codex/settings).
+// pools, WebSocket, telemetry and encrypted content controls (GET / PUT /plugins/codex/settings).
 import { computed, onScopeDispose, watch } from 'vue'
 import {
   SHint,
@@ -201,6 +201,9 @@ function onSelectIdentityMode(raw: SelectOption['value']) {
       </SSettingRow>
       <SSettingRow prop="telemetry_enabled" :label="t('settings.telemetryEnabled')" :description="t('settings.telemetryEnabledHint')">
         <SSwitch v-bind="settings.bind('telemetry_enabled')" data-testid="codex-settings-telemetry-enabled" />
+      </SSettingRow>
+      <SSettingRow prop="encrypted_rectify_enabled" :label="t('settings.encryptedRectifyEnabled')" :description="t('settings.encryptedRectifyEnabledHint')">
+        <SSwitch v-bind="settings.bind('encrypted_rectify_enabled')" data-testid="codex-settings-encrypted-rectify-enabled" />
       </SSettingRow>
     </SSettingsGroup>
 

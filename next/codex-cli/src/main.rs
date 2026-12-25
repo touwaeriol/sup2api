@@ -1,5 +1,6 @@
 mod client_metadata_shuffle;
 mod custom_ca;
+mod encrypted_rectify;
 mod header_order;
 mod http_client;
 mod json_scan;

@@ -17,7 +17,7 @@ use mini_moka::sync::Cache;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-pub(crate) use codec::{compress_zstd_for_url, should_compress_zstd};
+pub(crate) use codec::{compress_zstd_for_url, decode_body_bounded, should_compress_zstd};
 pub use codec::{
     format_reqwest_error, has_compressed_content_encoding, read_decoded_body, response_headers_vec,
 };
