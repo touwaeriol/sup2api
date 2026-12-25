@@ -1,6 +1,7 @@
 //! Request/response compression, zstd/gzip body decoding, error formatting, and
 //! hop-by-hop header filtering for `http_client`.
 
+use std::borrow::Cow;
 use std::io::{Cursor, Read};
 
 use flate2::read::MultiGzDecoder;
@@ -39,6 +40,47 @@ pub fn has_compressed_content_encoding(headers: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .is_some_and(|s| s.eq_ignore_ascii_case("gzip") || s.eq_ignore_ascii_case("zstd"))
+}
+
+/// Decodes a raw HTTP body buffer (`identity`, `gzip`, or `zstd`) without
+/// consuming the response, enforcing `max_decoded_bytes` to prevent memory bombs.
+pub(crate) fn decode_body_bounded<'a>(
+    headers: &HeaderMap,
+    raw: &'a [u8],
+    max_decoded_bytes: usize,
+) -> Option<Cow<'a, [u8]>> {
+    let encoding = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match encoding {
+        None => (raw.len() <= max_decoded_bytes).then_some(Cow::Borrowed(raw)),
+        Some(enc) if enc.eq_ignore_ascii_case("identity") => {
+            (raw.len() <= max_decoded_bytes).then_some(Cow::Borrowed(raw))
+        }
+        Some(enc) if enc.eq_ignore_ascii_case("zstd") => {
+            let dec = zstd::stream::read::Decoder::new(Cursor::new(raw)).ok()?;
+            read_bounded_stream(dec, raw.len(), max_decoded_bytes).map(Cow::Owned)
+        }
+        Some(enc) if enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip") => {
+            let dec = MultiGzDecoder::new(Cursor::new(raw));
+            read_bounded_stream(dec, raw.len(), max_decoded_bytes).map(Cow::Owned)
+        }
+        Some(_) => None,
+    }
+}
+
+fn read_bounded_stream<R: Read>(
+    reader: R,
+    raw_len_hint: usize,
+    max_decoded_bytes: usize,
+) -> Option<Vec<u8>> {
+    let limit = (max_decoded_bytes as u64).saturating_add(1);
+    let mut out = Vec::with_capacity(raw_len_hint.min(max_decoded_bytes).min(16 * 1024));
+    reader.take(limit).read_to_end(&mut out).ok()?;
+    (out.len() <= max_decoded_bytes).then_some(out)
 }
 
 /// Reads an HTTP response body, transparently decoding `Content-Encoding: zstd` or `gzip`.
