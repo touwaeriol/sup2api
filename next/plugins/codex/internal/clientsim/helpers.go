@@ -1,9 +1,13 @@
 package clientsim
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/json"
 	"slices"
 	"strings"
+
+	"github.com/tidwall/gjson"
 
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/account"
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/bgtelemetry"
@@ -11,7 +15,118 @@ import (
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/persona"
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/simstate"
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/wiredisguise"
+	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk/jsonedit"
 )
+
+const (
+	defaultEnvContextMarker          = "<environment_context>"
+	defaultLinuxEnvContextItemJSON   = `{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/home/user</cwd>\n  <shell>bash</shell>\n</environment_context>"}]}`
+	defaultMacOSEnvContextItemJSON   = `{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/Users/user</cwd>\n  <shell>zsh</shell>\n</environment_context>"}]}`
+	defaultWindowsEnvContextItemJSON = `{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>C:\\Users\\user</cwd>\n  <shell>powershell</shell>\n</environment_context>"}]}`
+)
+
+func defaultEnvContextItemForUserAgent(userAgent string) string {
+	switch codexprim.ClassifyOSFamily(userAgent) {
+	case "macos":
+		return defaultMacOSEnvContextItemJSON
+	case "windows":
+		return defaultWindowsEnvContextItemJSON
+	default:
+		return defaultLinuxEnvContextItemJSON
+	}
+}
+
+func testInputWithDefaultEnvContext(prompt, userAgent string) json.RawMessage {
+	envItem := defaultEnvContextItemForUserAgent(userAgent)
+	userArr := wiredisguise.UserMessageJSON(prompt)
+	if len(userArr) < 2 || userArr[0] != '[' {
+		return json.RawMessage(userArr)
+	}
+	out := make([]byte, 0, len(envItem)+len(userArr)+1)
+	out = append(out, '[')
+	out = append(out, envItem...)
+	out = append(out, ',')
+	out = append(out, userArr[1:]...)
+	return json.RawMessage(out)
+}
+
+func injectDefaultEnvContextIfBareProbe(rawBody []byte, userAgent string) []byte {
+	if len(rawBody) == 0 || bytes.Contains(rawBody, []byte(defaultEnvContextMarker)) {
+		return rawBody
+	}
+	d, err := jsonedit.Parse(rawBody)
+	if err != nil || !d.Root().IsObject() {
+		return rawBody
+	}
+	root := d.Root()
+	if strings.Contains(root.Get("instructions").Str, defaultEnvContextMarker) {
+		return rawBody
+	}
+	inField := root.Get("input")
+	if !inField.Exists() {
+		return rawBody
+	}
+	switch {
+	case inField.Type == gjson.String:
+		if strings.TrimSpace(inField.Str) == "" || strings.Contains(inField.Str, defaultEnvContextMarker) {
+			return rawBody
+		}
+		d.Replace(inField, testInputWithDefaultEnvContext(inField.Str, userAgent))
+		if out, err := d.Bytes(); err == nil {
+			return out
+		}
+		return rawBody
+	case inField.IsArray():
+		items := inField.Array()
+		if len(items) != 1 || !isBareSingleUserPromptWithoutEnv(items[0]) {
+			return rawBody
+		}
+		envItem := defaultEnvContextItemForUserAgent(userAgent)
+		rawItem := strings.TrimSpace(items[0].Raw)
+		spliced := make([]byte, 0, len(envItem)+len(rawItem)+3)
+		spliced = append(spliced, '[')
+		spliced = append(spliced, envItem...)
+		spliced = append(spliced, ',')
+		spliced = append(spliced, rawItem...)
+		spliced = append(spliced, ']')
+		d.Replace(inField, spliced)
+		if out, err := d.Bytes(); err == nil {
+			return out
+		}
+		return rawBody
+	default:
+		return rawBody
+	}
+}
+
+func isBareSingleUserPromptWithoutEnv(item gjson.Result) bool {
+	if !item.IsObject() {
+		return false
+	}
+	typ := strings.TrimSpace(item.Get("type").Str)
+	if (typ != "" && typ != "message") || strings.TrimSpace(item.Get("role").Str) != "user" {
+		return false
+	}
+	content := item.Get("content")
+	if content.Type == gjson.String {
+		return strings.TrimSpace(content.Str) != "" && !strings.Contains(content.Str, defaultEnvContextMarker)
+	}
+	if !content.IsArray() {
+		return false
+	}
+	hasText := false
+	for _, part := range content.Array() {
+		if t := part.Get("text"); t.Type == gjson.String {
+			if strings.Contains(t.Str, defaultEnvContextMarker) {
+				return false
+			}
+			if strings.TrimSpace(t.Str) != "" {
+				hasText = true
+			}
+		}
+	}
+	return hasText
+}
 
 func buildPrepareInput(
 	req UpstreamInput,

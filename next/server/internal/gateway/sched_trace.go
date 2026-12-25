@@ -23,14 +23,14 @@ const (
 // turned into a record when the request found no account or passed one over
 // for a passing reason (schedulingTrace).
 type schedTrace struct {
-	candidates, eligible int
-	skips                []core.SchedulingSkip
-	seen                 map[schedSkipKey]struct{}
-	omitted              int
-	// passing: an account was passed over for something that changes from
-	// one request to the next (rate limit, concurrency, a failed attempt),
-	// which is worth a record even when another account served.
-	passing bool
+	candidates int
+	skips      []core.SchedulingSkip
+	seen       map[schedSkipKey]struct{}
+	omitted    int
+	// passing counts the skips for something that changes from one request
+	// to the next (rate limit, concurrency, a failed attempt), which are
+	// worth a record even when another account served.
+	passing int
 	// unschedulable: the accounts of the group that were never offered, read
 	// once when no account could be picked.
 	unschedulable []core.UnschedulableAccount
@@ -42,24 +42,20 @@ type schedSkipKey struct {
 	reason string
 }
 
-// passingSchedReason reports whether reason is a state of the moment rather
-// than of the account's configuration and the request's shape.
-func passingSchedReason(reason string) bool {
-	switch reason {
-	case core.SchedRateLimited, core.SchedConcurrencyFull, core.SchedQueued, core.SchedAttemptFailed, core.SchedFailurePolicy:
-		return true
-	}
-	return false
-}
+// passingSchedReasons are the states of the moment, rather than of the account's
+// configuration and the request's shape.
+var passingSchedReasons = []string{core.SchedRateLimited, core.SchedConcurrencyFull, core.SchedQueued, core.SchedAttemptFailed, core.SchedFailurePolicy}
 
 // skipAccount notes that account id is not used for this request. An account
 // is noted once per reason; the first detail stands.
 func (c *call) skipAccount(id int64, reason, detail string) {
 	t := &c.sched
-	t.passing = t.passing || passingSchedReason(reason)
 	key := schedSkipKey{id, reason}
 	if _, ok := t.seen[key]; ok {
 		return
+	}
+	if slices.Contains(passingSchedReasons, reason) {
+		t.passing++
 	}
 	if t.seen == nil {
 		t.seen = map[schedSkipKey]struct{}{}
@@ -70,6 +66,26 @@ func (c *call) skipAccount(id int64, reason, detail string) {
 		return
 	}
 	t.skips = append(t.skips, core.SchedulingSkip{AccountID: id, Reason: reason, Detail: truncateUTF8(detail, maxSchedDetail)})
+}
+
+// accountPicked drops the notes of passing reasons on account id, which now gets
+// an attempt: it had room after all, or its turn came. Should the attempt fail,
+// that is noted then.
+func (c *call) accountPicked(id int64) {
+	t := &c.sched
+	for _, reason := range passingSchedReasons {
+		key := schedSkipKey{id, reason}
+		if _, ok := t.seen[key]; !ok {
+			continue
+		}
+		delete(t.seen, key)
+		t.passing--
+		listed := len(t.skips)
+		t.skips = slices.DeleteFunc(t.skips, func(s core.SchedulingSkip) bool { return s.AccountID == id && s.Reason == reason })
+		if len(t.skips) == listed {
+			t.omitted--
+		}
+	}
 }
 
 // protocolSchedReason reports whether reason is one an account's protocol
@@ -203,12 +219,19 @@ func (c *call) notServed(ctx context.Context, verdict unserved) *gwError {
 	return nil
 }
 
-// noteDropped notes the accounts of before that are not in after.
+// noteDropped notes the accounts of before that are not in after, a subset
+// of it.
 func (c *call) noteDropped(before, after []core.AccountRef, reason string) {
+	if len(after) == len(before) {
+		return
+	}
+	kept := make(map[int64]struct{}, len(after))
+	for i := range after {
+		kept[after[i].ID] = struct{}{}
+	}
 	for i := range before {
-		id := before[i].ID
-		if !slices.ContainsFunc(after, func(r core.AccountRef) bool { return r.ID == id }) {
-			c.skipAccount(id, reason, "")
+		if _, ok := kept[before[i].ID]; !ok {
+			c.skipAccount(before[i].ID, reason, "")
 		}
 	}
 }
@@ -251,10 +274,10 @@ func (c *call) concludeScheduling(ctx context.Context) {
 func (c *call) schedulingTrace() *core.SchedulingTrace {
 	t := &c.sched
 	none := c.rec != nil && c.rec.ErrorType == errTypeNoAccount
-	if !none && !t.passing {
+	if !none && t.passing == 0 {
 		return nil
 	}
-	tr := &core.SchedulingTrace{V: 1, Outcome: core.SchedulingPicked, Candidates: t.candidates, Eligible: t.eligible,
+	tr := &core.SchedulingTrace{V: 1, Outcome: core.SchedulingPicked, Candidates: t.candidates, Eligible: c.poolAvail.unrefused,
 		Counts: map[string]int{}, Skipped: slices.Clone(t.skips), Omitted: t.omitted}
 	if none {
 		tr.Outcome = core.SchedulingNone

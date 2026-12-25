@@ -169,12 +169,12 @@ func (s *Store) ReadBackendOnlyWithErr(ctx context.Context, key string) ([]byte,
 	return append([]byte(nil), val...), true, nil
 }
 
-// WriteNow updates L1 + keySeq immediately and writes unsuperseded items under ioMu.
+// WriteNow updates L1 + keySeq immediately and writes unsuperseded items under per-key shard locks.
 func (s *Store) WriteNow(ctx context.Context, items ...pluginsdk.KVItem) error {
 	return s.writeItems(ctx, true, items...)
 }
 
-// WriteBackendOnly writes items directly to Host.KV under ioMu while evicting L1/dirty.
+// WriteBackendOnly writes items directly to Host.KV under per-key shard locks while evicting L1/dirty.
 func (s *Store) WriteBackendOnly(ctx context.Context, items ...pluginsdk.KVItem) error {
 	return s.writeItems(ctx, false, items...)
 }
@@ -189,6 +189,7 @@ func (s *Store) writeItems(ctx context.Context, cacheL1 bool, items ...pluginsdk
 	}
 	nowMs := s.NowMs()
 	staged := make([]stagedWrite, 0, len(items))
+	var mask uint64
 	var oversizeErr error
 
 	s.mu.Lock()
@@ -208,6 +209,7 @@ func (s *Store) writeItems(ctx context.Context, cacheL1 bool, items ...pluginsdk
 		} else {
 			delete(s.l1, it.Key)
 		}
+		mask |= uint64(1) << keyShard(it.Key)
 		staged = append(staged, stagedWrite{item: pluginsdk.KVItem{Key: it.Key, Value: cp, TTL: it.TTL}, seq: seq})
 	}
 	s.mu.Unlock()
@@ -215,8 +217,8 @@ func (s *Store) writeItems(ctx context.Context, cacheL1 bool, items ...pluginsdk
 		return oversizeErr
 	}
 
-	s.ioMu.Lock()
-	defer s.ioMu.Unlock()
+	unlock := s.lockShardMask(mask)
+	defer unlock()
 
 	toSend, sentSeq := make([]pluginsdk.KVItem, 0, len(staged)), make(map[string]uint64, len(staged))
 	s.mu.RLock()
@@ -244,7 +246,7 @@ func (s *Store) writeItems(ctx context.Context, cacheL1 bool, items ...pluginsdk
 	return oversizeErr
 }
 
-// DeleteNow removes keys from dirty staging, local L1, and Host.KV under ioMu.
+// DeleteNow removes keys from dirty staging, local L1, and Host.KV under per-key shard locks.
 func (s *Store) DeleteNow(ctx context.Context, keys ...string) error {
 	if len(keys) == 0 {
 		return nil
@@ -266,8 +268,8 @@ func (s *Store) DeleteNow(ctx context.Context, keys ...string) error {
 	if s.host == nil || s.host.KV() == nil || len(staged) == 0 {
 		return nil
 	}
-	s.ioMu.Lock()
-	defer s.ioMu.Unlock()
+	unlock := s.lockKeys(keys)
+	defer unlock()
 	valid := make([]string, 0, len(staged))
 	s.mu.RLock()
 	for _, sd := range staged {
@@ -279,7 +281,7 @@ func (s *Store) DeleteNow(ctx context.Context, keys ...string) error {
 	return s.deleteBackendChunks(ctx, valid)
 }
 
-// DeleteBackendOnly deletes keys directly from Host.KV under ioMu without touching L1.
+// DeleteBackendOnly deletes keys directly from Host.KV under per-key shard locks without touching L1.
 func (s *Store) DeleteBackendOnly(ctx context.Context, keys ...string) error {
 	if len(keys) == 0 || s.host == nil || s.host.KV() == nil {
 		return nil
@@ -290,8 +292,8 @@ func (s *Store) DeleteBackendOnly(ctx context.Context, keys ...string) error {
 			valid = append(valid, k)
 		}
 	}
-	s.ioMu.Lock()
-	defer s.ioMu.Unlock()
+	unlock := s.lockKeys(valid)
+	defer unlock()
 	return s.deleteBackendChunks(ctx, valid)
 }
 
@@ -316,18 +318,18 @@ func (s *Store) TouchBackendTTL(ctx context.Context, key string, ttl time.Durati
 	}
 	kv := s.host.KV()
 	for range 4 {
-		s.ioMu.Lock()
+		unlock := s.lockKey(key)
 		res, casErr := pluginsdk.KVCompareAndSwap(ctx, kv, s.namespace, key, pluginsdk.KVCASRequest{
 			ExpectFound: true, Expect: curRaw, Value: curRaw, TTL: ttl,
 		})
-		s.ioMu.Unlock()
+		unlock()
 		if casErr == nil && res.Swapped {
 			return true, nil
 		}
 		if errors.Is(casErr, pluginsdk.ErrKVCASUnsupported) {
-			s.ioMu.Lock()
+			unlockSet := s.lockKey(key)
 			setErr := kv.Set(ctx, s.namespace, key, curRaw, ttl)
-			s.ioMu.Unlock()
+			unlockSet()
 			return setErr == nil, setErr
 		}
 		if casErr != nil || !res.Found {

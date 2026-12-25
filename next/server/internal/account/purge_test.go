@@ -109,6 +109,7 @@ func TestPurgePluginAccounts(t *testing.T) {
 		t.Fatalf("candidates before: %v %v", refs, err)
 	}
 	e.mr.Set(cooldownKey(ids[0]), "1")
+	keepCooldowns(t, e.svc, ids[0])
 	sent := e.bus.count()
 
 	n, err := e.svc.PurgePluginAccounts(ctx, "anthropic")
@@ -138,6 +139,9 @@ func TestPurgePluginAccounts(t *testing.T) {
 	}
 	if e.mr.Exists(cooldownKey(ids[0])) {
 		t.Fatal("cooldown not cleared")
+	}
+	if sharedCooldowns(t, e.svc, ids[0])[0] {
+		t.Fatal("the node still shares the cooldown of a purged account")
 	}
 	if e.bus.count() != sent+1 {
 		t.Fatalf("account:changed broadcasts = %d", e.bus.count()-sent)

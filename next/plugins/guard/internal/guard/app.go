@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -38,9 +39,38 @@ type usageRecorded struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+type statsKey struct {
+	minute, group int64
+	model         string
+}
+
+// statsBatch collects one counter row per minute, group and model (an INSERT
+// cannot update a row twice), in the order the events first touch them: the
+// order the one statement per event this replaces locked them in.
+type statsBatch struct {
+	rows  []model.StatsMinutely
+	index map[statsKey]int
+}
+
+func (b *statsBatch) add(at time.Time, groupID int64, modelName string, requests, blocked int64) {
+	minute := minuteOf(at)
+	k := statsKey{minute.Unix(), groupID, modelName}
+	j, ok := b.index[k]
+	if !ok {
+		if b.index == nil {
+			b.index = make(map[statsKey]int)
+		}
+		j = len(b.rows)
+		b.index[k] = j
+		b.rows = append(b.rows, model.StatsMinutely{Minute: minute, GroupID: groupID, Model: modelName})
+	}
+	b.rows[j].Requests += requests
+	b.rows[j].Blocked += blocked
+}
+
 // OnEvents implements pluginsdk.EventHandler. Each event is processed once:
 // processed_events guards against redelivery, in the same transaction as the
-// counter update.
+// batched counter update.
 func (p *Plugin) OnEvents(ctx context.Context, in *pluginv1.OnEventsRequest) (*pluginv1.OnEventsResponse, error) {
 	evs := in.GetEvents()
 	if len(evs) == 0 {
@@ -51,44 +81,65 @@ func (p *Plugin) OnEvents(ctx context.Context, in *pluginv1.OnEventsRequest) (*p
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
 	var last int64
+	processed := make([]model.ProcessedEvent, 0, len(evs))
+	seen := make(map[int64]struct{}, len(evs))
+	for _, ev := range evs {
+		id := ev.GetId()
+		if id > last {
+			last = id
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			processed = append(processed, model.ProcessedEvent{EventID: id})
+		}
+	}
 	err = db.Transaction(func(tx *gorm.DB) error {
-		for _, ev := range evs {
-			if err := p.applyEvent(tx, ev); err != nil {
-				return err
+		inserted := make(map[int64]bool, len(processed))
+		for chunk := range slices.Chunk(processed, pgdb.MaxBatchRows) {
+			batch := chunk[:len(chunk):len(chunk)]
+			// Empty Returning (RETURNING *) makes GORM reset &batch to length 0
+			// and append only the rows PostgreSQL actually inserted.
+			res := tx.Clauses(
+				clause.OnConflict{Columns: []clause.Column{{Name: "event_id"}}, DoNothing: true},
+				clause.Returning{},
+			).Create(&batch)
+			if res.Error != nil {
+				return res.Error
 			}
-			if ev.GetId() > last {
-				last = ev.GetId()
+			for _, row := range batch {
+				inserted[row.EventID] = true
 			}
 		}
-		return nil
+		if len(inserted) == 0 {
+			return nil
+		}
+		var counts statsBatch
+		for _, ev := range evs {
+			id := ev.GetId()
+			if !inserted[id] {
+				continue
+			}
+			delete(inserted, id)
+			if ev.GetType() != "usage.recorded" {
+				continue
+			}
+			var u usageRecorded
+			if err := json.Unmarshal([]byte(ev.GetPayloadJson()), &u); err != nil {
+				p.log.Warn("guard: bad usage.recorded payload", "event_id", id, "error", err.Error())
+				continue
+			}
+			at := u.CreatedAt
+			if at.IsZero() {
+				at = time.UnixMilli(ev.GetOccurredAtUnixMs())
+			}
+			counts.add(at, u.GroupID, u.Model, 1, 0)
+		}
+		return addStats(tx, counts.rows)
 	})
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, fmt.Sprintf("guard: store events: %v", err))
 	}
 	return &pluginv1.OnEventsResponse{AckedThroughId: last}, nil
-}
-
-// applyEvent records one event as processed and counts it. The idempotency
-// insert and the counter update share the caller's transaction, so a
-// redelivered event is either fully applied or not at all.
-func (p *Plugin) applyEvent(tx *gorm.DB, ev *pluginv1.Event) error {
-	res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&model.ProcessedEvent{EventID: ev.GetId()})
-	if res.Error != nil {
-		return res.Error
-	}
-	if res.RowsAffected == 0 || ev.GetType() != "usage.recorded" { // 0: applied before
-		return nil
-	}
-	var u usageRecorded
-	if err := json.Unmarshal([]byte(ev.GetPayloadJson()), &u); err != nil {
-		p.log.Warn("guard: bad usage.recorded payload", "event_id", ev.GetId(), "error", err.Error())
-		return nil
-	}
-	at := u.CreatedAt
-	if at.IsZero() {
-		at = time.UnixMilli(ev.GetOccurredAtUnixMs())
-	}
-	return addStats(tx, []model.StatsMinutely{{Minute: minuteOf(at), GroupID: u.GroupID, Model: u.Model, Requests: 1}})
 }
 
 // minuteOf is the start of t's minute, as date_trunc('minute', t) (time

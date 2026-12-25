@@ -27,7 +27,7 @@ const (
 	ImageChatModel = "gpt-6-luna"
 )
 
-func buildTestTurnIdentity(accID int64, instID, originator, userAgent string, nowMs int64) wiredisguise.TurnIdentity {
+func buildTestTurnIdentity(accID int64, instID, originator, userAgent string, telemetryDisabled bool, nowMs int64) wiredisguise.TurnIdentity {
 	salt, baseInstID := wiredisguise.AccountFixedSalt(accID, instID)
 	sb, expSB := wiredisguise.SandboxForUserAgent(userAgent)
 	testThreadID := codexprim.NewUUIDv7At(nowMs - 9)
@@ -36,7 +36,7 @@ func buildTestTurnIdentity(accID int64, instID, originator, userAgent string, no
 	return wiredisguise.TurnIdentity{
 		TurnSaltingSpec: wiredisguise.TurnSaltingSpec{
 			Salt: salt, NowMs: nowMs, TurnTimestampMs: nowMs,
-			HasExplicitClientTurn: true, TelemetryDisabled: true,
+			HasExplicitClientTurn: true, TelemetryDisabled: telemetryDisabled,
 			Originator: originator, LogicalThreadID: testThreadID,
 			Sandbox: sb, ExplicitSandbox: expSB,
 		},
@@ -58,10 +58,12 @@ func (s *Simulator) SimulateTest(
 	model string,
 	protocols []string,
 ) (*pluginv1.BuildTestRequestResponse, error) {
+	settings := s.settings()
+	agent := creds.ResolveAgent(settings)
 	model = cmp.Or(strings.TrimSpace(model), DefaultTestModel)
 	seed := map[string]any{
 		"model": model,
-		"input": json.RawMessage(wiredisguise.UserMessageJSON("ping")),
+		"input": testInputWithDefaultEnvContext("ping", agent.UserAgent),
 	}
 	i := slices.IndexFunc(protocols, func(p string) bool {
 		return p == wiredisguise.ProtocolResponses || p == wiredisguise.ProtocolChat || p == wiredisguise.ProtocolImages
@@ -76,7 +78,7 @@ func (s *Simulator) SimulateTest(
 		isImage = true
 		clientProto = wiredisguise.ProtocolImages
 		seed["model"] = ImageChatModel
-		seed["input"] = json.RawMessage(wiredisguise.UserMessageJSON("a small white dot"))
+		seed["input"] = testInputWithDefaultEnvContext("a small white dot", agent.UserAgent)
 		seed["tools"] = []map[string]any{{"type": "image_generation", "model": model, "output_format": "png", "quality": "low"}}
 		seed["tool_choice"] = map[string]string{"type": "image_generation"}
 	}
@@ -91,8 +93,7 @@ func (s *Simulator) SimulateTest(
 		return nil, err
 	}
 
-	agent := creds.ResolveAgent(s.settings())
-	ids := buildTestTurnIdentity(acc.GetId(), creds.InstallationID, agent.Originator, agent.UserAgent, nowMs)
+	ids := buildTestTurnIdentity(acc.GetId(), creds.InstallationID, agent.Originator, agent.UserAgent, !settings.EffectiveTelemetryEnabled(), nowMs)
 	var routingOverride string
 	if svc := s.svc.Load(); svc != nil && acc.GetId() > 0 {
 		routingOverride = svc.AccountRoutingOverride(acc.GetId())

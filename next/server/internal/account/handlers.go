@@ -182,8 +182,8 @@ func (a *row) testModels() []string {
 
 func (a *row) modelLimits() []core.ModelLimit { return parseModelLimits(a.ModelLimits) }
 
-// coreAccount is the account with the given plaintext credentials, as the
-// gateway sees it.
+// coreAccount is the account with the given plaintext credentials, without
+// its ProtocolRules, which take the plugin generation (readAccount).
 func (a *row) coreAccount(plain []byte) core.Account {
 	settings := a.Settings
 	if len(settings) == 0 {
@@ -193,8 +193,7 @@ func (a *row) coreAccount(plain []byte) core.Account {
 		AccountRef: core.AccountRef{ID: a.ID, Name: a.Name, PluginKey: a.PluginKey, Type: a.Type,
 			Priority: a.Priority, Weight: a.Weight, MaxConcurrency: a.MaxConcurrency, ProxyID: a.ProxyID,
 			Models: a.Models, ModelMapping: a.mapping(), RPMLimit: a.RPMLimit, TPMLimit: a.TPMLimit, SPMLimit: a.SPMLimit, SPMWindowSeconds: a.SPMWindowSeconds, ModelLimits: a.modelLimits(),
-			Environment: a.Environment, ConversionLossPolicy: core.ValueOr(a.LossPolicy, ""),
-			ProtocolRules: a.protocolBinding().compile()},
+			Environment: a.Environment, ConversionLossPolicy: core.ValueOr(a.LossPolicy, "")},
 		Status:            a.Status,
 		Schedulable:       a.Schedulable,
 		AutoDisable:       a.AutoDisable,
@@ -438,9 +437,11 @@ func (s *Service) views(ctx context.Context, rows []*row) ([]*View, error) {
 				slog.WarnContext(ctx, "account: read slots", "err", err)
 				return
 			}
-			waiting, err := s.d.Slots.InUseMany(ctx, core.AccountWaitSlots, ids)
-			if err != nil {
-				slog.WarnContext(ctx, "account: read queue", "err", err)
+			var waiting map[int64]int
+			if s.d.Queue != nil {
+				if waiting, err = s.d.Queue.Waiting(ctx); err != nil {
+					slog.WarnContext(ctx, "account: read queue", "err", err)
+				}
 			}
 			for _, v := range out {
 				v.InUse = inUse[v.ID]
@@ -2046,6 +2047,7 @@ func (s *Service) clearCooldown(ctx context.Context, id int64) (bool, error) {
 		return false, nil
 	}
 	n, err := s.d.Redis.Del(ctx, cooldownKey(id)).Result()
+	s.cooldowns.Invalidate(id)
 	if err != nil {
 		return false, core.ErrUnavailable.WithCause(err)
 	}
@@ -2073,6 +2075,7 @@ func (s *Service) clearCooldownWithPrefix(ctx context.Context, id int64, prefix 
 		fenced, value = "1", *seen
 	}
 	n, err := delCooldownWithPrefix.Run(ctx, s.d.Redis, []string{cooldownKey(id)}, prefix, fenced, value).Int()
+	s.cooldowns.Invalidate(id)
 	if err != nil {
 		return false, core.ErrUnavailable.WithCause(err)
 	}
@@ -2134,6 +2137,7 @@ func (s *Service) delete(c *gin.Context) {
 	}
 	if s.d.Redis != nil {
 		_ = s.d.Redis.Del(ctx, cooldownKey(id)).Err()
+		s.cooldowns.Invalidate(id)
 	}
 	s.evictQuotaCache(ctx, id)
 	s.evictBalanceCache(ctx, id)

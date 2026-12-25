@@ -225,7 +225,7 @@ func ConnectionSession(requestID string) string { return connectionSessionPrefix
 // (tasks, downloads) is neither checked against SPM nor counted.
 type AccountLimiter interface {
 	// Exhausted returns the ids among refs that reached a limit for model
-	// and session; an account already holding the session passes its SPM.
+	// and session, those at their SPM whether or not they hold the session.
 	// Accounts without limits are never listed.
 	Exhausted(ctx context.Context, refs []AccountRef, model, session string) (map[int64]bool, error)
 	// TryHit atomically checks the limits for model and session and counts an
@@ -263,6 +263,16 @@ type AccountLimiter interface {
 	// the most tokens today first; InUse is left to the caller. Sessions are
 	// counted over the account's session window.
 	ModelRates(ctx context.Context, ref AccountRef, midnight time.Time) ([]ModelRates, error)
+}
+
+// PickLimiter is the AccountLimiter the gateway picks accounts by. Its
+// Exhausted may miss what changed a moment ago, which is good enough to
+// choose what to try; turning an account down for good takes ExhaustedNow.
+type PickLimiter interface {
+	AccountLimiter
+	// ExhaustedNow is Exhausted by counters read after the call, and an
+	// account already holding the session passes its SPM.
+	ExhaustedNow(ctx context.Context, refs []AccountRef, model, session string) (map[int64]bool, error)
 }
 
 // ModelRates are the figures of one client model of an account ("" = the
@@ -368,6 +378,9 @@ type AccountDirectory interface {
 	// outside the account service takes its client here; the service itself
 	// goes by the account row it has just read.
 	Egress(ctx context.Context, id int64) (Egress, error)
+	// IsCoolingDown reports whether the account cools down, read after the
+	// call. Candidates may miss a cooldown another node ended a moment ago;
+	// asked after IsCoolingDown it does not.
 	IsCoolingDown(ctx context.Context, id int64) (bool, error)
 	SetCooldown(ctx context.Context, id int64, until time.Time, reason string) error
 	// AutoDisable sets status=auto_disabled with a reason and emits

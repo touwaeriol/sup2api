@@ -58,7 +58,7 @@ func TestSQLPluginAccountsPage(t *testing.T) {
 func TestSQLProtocolAccounts(t *testing.T) {
 	t.Run("converting", func(t *testing.T) {
 		gormtest.Assert(t, func(db *gorm.DB) *gorm.DB {
-			return convertingAccounts(db).Scopes(core.AccountRows().Scope(snapshotScope)).Find(&[]convertingRow{})
+			return convertingAccounts(db, testGen(nil)).Scopes(core.AccountRows().Scope(snapshotScope)).Find(&[]convertingRow{})
 		})
 	})
 	t.Run("declaring", func(t *testing.T) {

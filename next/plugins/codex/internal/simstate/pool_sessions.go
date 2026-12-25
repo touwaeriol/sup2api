@@ -13,8 +13,7 @@ func (s *AccountPoolState) assignSessionTarget(
 	allowThreadUUID bool,
 	decision *PoolDecision,
 	dirty *bool,
-) (pooledParent string, newlyAllocSlotIdx int) {
-	newlyAllocSlotIdx = -1
+) (pooledParent string) {
 	ttlMs := p.Cfg.SessionTTL.Milliseconds()
 	switch {
 	case p.isAuxHelper():
@@ -43,22 +42,15 @@ func (s *AccountPoolState) assignSessionTarget(
 		pooledParent = s.assignSubagentSession(p, thrLogical, candThreadUUID, allowThreadUUID, ttlMs, decision, dirty)
 
 	case p.Cfg.SessionPoolSize > 0:
-		if parentThr := s.activeCrossThreadBorrowParent(p); parentThr != "" {
-			return s.assignBorrowedOverflowSession(p, thrLogical, parentThr, ttlMs, decision, dirty), -1
-		}
 		decision.SessionPooled = true
-		resolvedID, allocIdx, borrowedInFlight, tNew, tReused, tChanged := s.resolveSessionSlotWithState(
-			thrLogical, candThreadUUID, allowThreadUUID, "", p.Cfg.SessionPoolSize, ttlMs, p.NowMs,
+		resolvedID, tNew, tReused, tChanged := s.resolveSessionSlotWithHistory(
+			thrLogical, candThreadUUID, allowThreadUUID, "", p.HistoryInit, p.Cfg.SessionPoolSize, ttlMs, p.NowMs,
 		)
 		*dirty = *dirty || tChanged
-		if borrowedInFlight {
-			return s.assignBorrowedOverflowSession(p, thrLogical, resolvedID, ttlMs, decision, dirty), -1
-		}
-		newlyAllocSlotIdx = allocIdx
 		decision.ThreadID = resolvedID
 		decision.SessionSlotNew, decision.SessionReused = tNew, tReused
 		decision.SessionID = s.resolveSessionIDField(
-			p.LogicalSessionID, thrLogical, decision.ThreadID, "", "",
+			p.LogicalSessionID, thrLogical, decision.ThreadID, "", "", p.HistoryInit,
 			allowThreadUUID, p.Cfg.SessionPoolSize, ttlMs, p.NowMs, dirty, &decision.SessionSlotNew,
 		)
 
@@ -67,7 +59,7 @@ func (s *AccountPoolState) assignSessionTarget(
 		decision.ParentThreadID = p.ParentThreadID
 		decision.SessionID = cmp.Or(p.LogicalSessionID, thrLogical)
 	}
-	return pooledParent, newlyAllocSlotIdx
+	return pooledParent
 }
 
 func (s *AccountPoolState) assignSubagentSession(
@@ -127,7 +119,7 @@ func formatNonSlotSessionID(rawSession, origThread, resolvedThread string) strin
 }
 
 func (s *AccountPoolState) resolveSessionIDField(
-	rawSession, origThread, pooledThread, origParent, pooledParent string,
+	rawSession, origThread, pooledThread, origParent, pooledParent, histInit string,
 	allowPassthrough bool, poolSize int, ttlMs, nowMs int64, dirty, slotNew *bool,
 ) string {
 	rawSession = strings.TrimSpace(rawSession)
@@ -144,11 +136,11 @@ func (s *AccountPoolState) resolveSessionIDField(
 		if origParent != "" && strings.EqualFold(rhs, origParent) {
 			return pfx + ":" + pooledParent
 		}
-		id, isNew, _, ch := s.resolveSessionSlot(rhs, rhs, allowPassthrough, "", poolSize, ttlMs, nowMs)
+		id, isNew, _, ch := s.resolveSessionSlotWithHistory(rhs, rhs, allowPassthrough, "", histInit, poolSize, ttlMs, nowMs)
 		*dirty, *slotNew = *dirty || ch, *slotNew || isNew
 		return pfx + ":" + id
 	}
-	id, isNew, _, ch := s.resolveSessionSlot(rawSession, rawSession, allowPassthrough, "", poolSize, ttlMs, nowMs)
+	id, isNew, _, ch := s.resolveSessionSlotWithHistory(rawSession, rawSession, allowPassthrough, "", histInit, poolSize, ttlMs, nowMs)
 	*dirty, *slotNew = *dirty || ch, *slotNew || isNew
 	return id
 }
@@ -166,22 +158,14 @@ func (s *AccountPoolState) ensureSessionSlotsSize(poolSize int) {
 func (s *AccountPoolState) resolveSessionSlot(
 	logicalID, rawCandidate string, allowPassthrough bool, avoidID string, poolSize int, ttlMs, nowMs int64,
 ) (string, bool, bool, bool) {
-	id, _, _, isNew, isReused, ch := s.resolveSessionSlotWithState(logicalID, rawCandidate, allowPassthrough, avoidID, poolSize, ttlMs, nowMs)
-	return id, isNew, isReused, ch
+	return s.resolveSessionSlotWithHistory(logicalID, rawCandidate, allowPassthrough, avoidID, "", poolSize, ttlMs, nowMs)
 }
 
-func (s *AccountPoolState) resolveSessionSlotWithIdx(
-	logicalID, rawCandidate string, allowPassthrough bool, avoidID string, poolSize int, ttlMs, nowMs int64,
-) (resolved string, newlyAllocatedIdx int, slotNew, reused, changed bool) {
-	id, idx, _, isNew, isReused, ch := s.resolveSessionSlotWithState(logicalID, rawCandidate, allowPassthrough, avoidID, poolSize, ttlMs, nowMs)
-	return id, idx, isNew, isReused, ch
-}
-
-func (s *AccountPoolState) resolveSessionSlotWithState(
-	logicalID, rawCandidate string, allowPassthrough bool, avoidID string, poolSize int, ttlMs, nowMs int64,
-) (resolved string, newlyAllocatedIdx int, borrowedInFlight, slotNew, reused, changed bool) {
+func (s *AccountPoolState) resolveSessionSlotWithHistory(
+	logicalID, rawCandidate string, allowPassthrough bool, avoidID, histInit string, poolSize int, ttlMs, nowMs int64,
+) (resolved string, slotNew, reused, changed bool) {
 	if poolSize <= 0 {
-		return logicalID, -1, false, false, false, false
+		return logicalID, false, false, false
 	}
 	s.ensureSessionSlotsSize(poolSize)
 	if s.SessionRoutes == nil {
@@ -195,7 +179,7 @@ func (s *AccountPoolState) resolveSessionSlotWithState(
 		}
 	}
 	if hitID, hit, ch := s.tryHitSessionRoute(logicalID, avoidID, curSeq, ttlMs, nowMs); hit {
-		return hitID, -1, false, false, true, changed || ch
+		return hitID, false, true, changed || ch
 	} else if ch {
 		changed = true
 	}
@@ -203,18 +187,11 @@ func (s *AccountPoolState) resolveSessionSlotWithState(
 
 	for idx := range poolSize {
 		if s.SessionSlots[idx] == nil {
-			return s.allocateFreeSessionSlot(idx, logicalID, rawCandidate, allowPassthrough, avoidID, curSeq, ttlMs, nowMs), idx, false, true, false, true
+			return s.allocateFreeSessionSlot(idx, logicalID, rawCandidate, allowPassthrough, avoidID, curSeq, ttlMs, nowMs), true, false, true
 		}
 	}
 	targetIdx := s.pickEvictableSessionSlot(avoidID, poolSize, nowMs)
 	sl := s.SessionSlots[targetIdx]
-	if nowMs < sl.InFlightUntilMs {
-		if pinned := s.preferredInFlightOverflowParent(logicalID, avoidID, nowMs); pinned != "" {
-			return pinned, -1, true, false, false, true
-		}
-		sl.LastUsedSeq = curSeq
-		return sl.ID, -1, true, false, false, true
-	}
 	sl.LastUsedSeq, sl.LastSeenAtMs = curSeq, max(sl.LastSeenAtMs, nowMs)
 	if logicalID != "" && sl.BoundLogical != logicalID {
 		for k, r := range s.SessionRoutes {
@@ -224,13 +201,17 @@ func (s *AccountPoolState) resolveSessionSlotWithState(
 		}
 		sl.BoundLogical = logicalID
 		sl.IdleDeadlineMs = min(nowMs+ttlMs, sl.HardDeadlineMs)
-		sl.MaxWindowNumber++
-		sl.HistoryInit = "cleared"
+		if sl.FirstTurnClaimed {
+			sl.MaxWindowNumber++
+			sl.HistoryInit = cmp.Or(strings.TrimSpace(histInit), "new")
+		} else {
+			sl.HistoryInit = ""
+		}
 	}
 	if logicalID != "" {
 		s.SessionRoutes[logicalID] = SessionRoute{SlotIdx: targetIdx, ID: sl.ID, SeenAtMs: nowMs}
 	}
-	return sl.ID, -1, false, false, false, true
+	return sl.ID, false, false, true
 }
 
 func (s *AccountPoolState) tryHitSessionRoute(logicalID, avoidID string, curSeq uint64, ttlMs, nowMs int64) (string, bool, bool) {

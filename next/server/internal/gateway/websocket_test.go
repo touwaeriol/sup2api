@@ -25,6 +25,7 @@ import (
 	"github.com/Sub2API-Devs/sup2api/next/sdk/observation"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/account"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
+	"github.com/Sub2API-Devs/sup2api/next/server/internal/snapshot"
 )
 
 const (
@@ -1080,7 +1081,7 @@ func TestWebSocketHandshakeEndsWhenTheClientLeaves(t *testing.T) {
 // it serves (CONTRACTS §71.3): a later turn passes a cap the connection fills.
 func TestWebSocketConnectionCountsOneSession(t *testing.T) {
 	e := newWSEnv(t)
-	e.gw.d.Limiter = account.NewLimiter(e.rdb)
+	e.gw.d.Limiter = account.NewLimiter(e.rdb).Shared()
 	e.accounts.set(11, func(a *core.Account) { a.SPMLimit = 1 })
 	c := e.mustDial()
 	for turn := range 2 {
@@ -1090,7 +1091,7 @@ func TestWebSocketConnectionCountsOneSession(t *testing.T) {
 			t.Fatalf("turn %d: %+v", turn, r)
 		}
 	}
-	u, err := e.gw.d.Limiter.Usage(t.Context(), []core.AccountRef{{ID: 11}})
+	u, err := account.NewLimiter(e.rdb).Usage(t.Context(), []core.AccountRef{{ID: 11}})
 	if err != nil || u[11].Sessions != 1 || u[11].RPM != 2 {
 		t.Fatal(u, err)
 	}
@@ -1100,7 +1101,7 @@ func TestWebSocketConnectionCountsOneSession(t *testing.T) {
 // left (CONTRACTS §71.3): only the account that serves the connection holds it.
 func TestWebSocketHandshakeFailoverReleasesTheSession(t *testing.T) {
 	e := newWSEnv(t)
-	e.gw.d.Limiter = account.NewLimiter(e.rdb)
+	e.gw.d.Limiter = account.NewLimiter(e.rdb).Shared()
 	e.wsUp.reject["oa-11"] = http.StatusUnauthorized
 	c := e.mustDial()
 	c.send(create(wsModel, "hello"))
@@ -1108,7 +1109,7 @@ func TestWebSocketHandshakeFailoverReleasesTheSession(t *testing.T) {
 	if r := e.record(); r.AccountID == nil || *r.AccountID != 12 || r.Attempts != 2 {
 		t.Fatalf("record after failover: %+v", r)
 	}
-	u, err := e.gw.d.Limiter.Usage(t.Context(), []core.AccountRef{{ID: 11}, {ID: 12}})
+	u, err := account.NewLimiter(e.rdb).Usage(t.Context(), []core.AccountRef{{ID: 11}, {ID: 12}})
 	if err != nil || u[11].Sessions != 0 || u[12].Sessions != 1 {
 		t.Fatal(u, err)
 	}
@@ -1125,7 +1126,7 @@ func TestWebSocketTurnsAreBalanced(t *testing.T) {
 	lim.usage = map[int64]core.RateUsage{11: {RPM: 90}}
 	e.gw.d.Limiter = lim
 	e.setScheduling(SchedulingSettings{Metric: balanceMetricRPM, LimitLoad: true})
-	// Weights 1:1 would take oa-11 at 0.4; its load of 90 (0.1:1), then the
+	// Weights 1:1 would tie and take oa-11, the first; its load of 90 (0.1:1), then the
 	// traffic balance against the idle oa-12, leave it almost nothing.
 	e.gw.randFloat = func() float64 { return 0.4 }
 	c := e.mustDial()
@@ -1542,4 +1543,60 @@ func TestWebSocketSwitchOffSparesOpenSessions(t *testing.T) {
 	if keys, _ := e.wsUp.snapshot(); len(keys) != 1 {
 		t.Fatalf("upstream connections: %v", keys)
 	}
+}
+
+// A handshake that fails gives back the tokens it reserved before its account
+// is asked again: they do not keep the retry out.
+func TestWebSocketRetryIsNotRefusedForItsOwnTokens(t *testing.T) {
+	e := newWSEnv(t)
+	p := simpleTestPolicy()
+	p.RetriesPerAccount, p.MaxRetries = 1, 1
+	p.BackoffMS = 3 * int(snapshot.LiveAge.Milliseconds()) // half of it at least: the shared usage is read again
+	e.setFailurePolicy(p)
+	e.accounts.groups[testGroup] = []int64{11}
+	e.accounts.set(11, func(a *core.Account) { a.TPMLimit = 1 })
+	e.gw.d.Limiter = account.NewLimiter(e.rdb).Shared()
+	e.wsUp.reject["oa-11"] = http.StatusServiceUnavailable
+	c := e.mustDial()
+	c.send(create(wsModel, "hello"))
+	c.until("error")
+	if r := e.record(); r.Attempts != 2 || r.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("record: %+v", r)
+	}
+}
+
+// A later turn whose limits cannot be read waits as for a busy account, then
+// says why.
+func TestWebSocketTurnWithUnreadableLimits(t *testing.T) {
+	e := newWSEnv(t)
+	e.gw.ws.slotWait = 300 * time.Millisecond
+	lim := &refusingLimiter{fakeLimiter: newFakeLimiter()}
+	e.gw.d.Limiter = lim
+	c := e.mustDial()
+	e.turn(c, "first")
+	lim.err = errors.New("redis down")
+	c.send(create(wsModel, "again"))
+	if ev := c.until("error"); ev[len(ev)-1].Get("status").Int() != http.StatusServiceUnavailable {
+		t.Fatalf("%v", ev)
+	}
+	if r := e.record(); r.ErrorType != errTypeInternal {
+		t.Fatalf("record: %+v", r)
+	}
+	lim.err = nil
+	if r := e.turn(c, "third"); !r.Success {
+		t.Fatalf("record: %+v", r)
+	}
+}
+
+// No account of the group is of a type that serves the endpoint: a 404, as
+// over HTTP.
+func TestWebSocketGroupWithoutTheEndpoint(t *testing.T) {
+	e := newWSEnv(t)
+	e.accounts.groups[testGroup] = []int64{1}
+	c := e.mustDial()
+	c.send(create(wsModel, "hello"))
+	if ev := c.until("error"); ev[0].Get("status").Int() != http.StatusNotFound {
+		t.Fatalf("%v", ev)
+	}
+	e.record()
 }

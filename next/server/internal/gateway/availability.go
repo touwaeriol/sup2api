@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"regexp"
@@ -87,6 +88,10 @@ type availabilityAdmission struct {
 	stale  bool
 	models []string
 	now    int64
+	// cached marks a pool admission served from the node's 200ms cache rather
+	// than a live plugin RPC in this request: the account is asked about
+	// live once picked (confirmPick).
+	cached bool
 	// reason is the fail-open reason code, "" when the plugin said AVAILABLE.
 	reason string
 }
@@ -248,13 +253,10 @@ func (c *call) readQuota(ctx context.Context, ids []int64, budget time.Duration)
 	return r
 }
 
-// filterAvailability is the model availability precheck: it removes the
-// candidates the plugin of their account type says cannot serve the model
-// now (MODEL-AVAILABILITY-PRECHECK-DESIGN §5.1). Only a definite UNAVAILABLE
-// removes an account; a check that cannot be made lets it through, so the
-// precheck answers 429 when every candidate is unavailable and never 503.
-// A client that went away ends it as canceled.
-func (c *call) filterAvailability(ctx context.Context, refs []core.AccountRef) ([]core.AccountRef, *gwError) {
+// judgeAvailability asks the plugins about those of refs whose account type
+// has the check, and records nothing of it on the request; nil when none has.
+// Verdicts are missing once the client went away.
+func (c *call) judgeAvailability(ctx context.Context, refs []core.AccountRef) map[int64]availabilityVerdict {
 	groups := map[string][]core.AccountRef{}
 	var order []string
 	var ids []int64
@@ -270,28 +272,44 @@ func (c *call) filterAvailability(ctx context.Context, refs []core.AccountRef) (
 		ids = append(ids, ref.ID)
 	}
 	if len(ids) == 0 {
-		return refs, nil
+		return nil
 	}
 	read := c.readQuota(ctx, ids, c.g.availabilitySnapshotBudget())
-	if ctx.Err() != nil {
-		return nil, canceledErr()
-	}
 	pctx, cancel := context.WithTimeout(ctx, c.g.availabilityPluginBudget())
 	defer cancel()
 	verdicts := make(map[int64]availabilityVerdict, len(ids))
 	for _, key := range order {
-		for id, v := range c.checkAvailability(ctx, pctx, groups[key], &read) {
-			verdicts[id] = v
-		}
 		if ctx.Err() != nil {
-			return nil, canceledErr()
+			return verdicts
 		}
+		maps.Copy(verdicts, c.checkAvailability(ctx, pctx, groups[key], &read))
+	}
+	return verdicts
+}
+
+// filterAvailability is the model availability precheck: it removes the
+// candidates the plugin of their account type says cannot serve the model
+// now (MODEL-AVAILABILITY-PRECHECK-DESIGN §5.1). Only a definite UNAVAILABLE
+// removes an account; a check that cannot be made lets it through, so the
+// precheck answers 429 when every candidate is unavailable and never 503.
+// A client that went away ends it as canceled.
+func (c *call) filterAvailability(ctx context.Context, refs []core.AccountRef) ([]core.AccountRef, *gwError) {
+	return c.admitJudged(ctx, refs, c.judgeAvailability(ctx, refs))
+}
+
+// admitJudged is refs without the accounts verdicts block, and the 429 when
+// none is left. It records and logs the precheck.
+func (c *call) admitJudged(ctx context.Context, refs []core.AccountRef, verdicts map[int64]availabilityVerdict) ([]core.AccountRef, *gwError) {
+	if verdicts == nil {
+		return refs, nil
+	}
+	if ctx.Err() != nil {
+		return nil, canceledErr()
 	}
 	out := make([]core.AccountRef, 0, len(refs))
 	var entries []availabilityEntry
 	blocked := 0
-	var retryAt int64
-	retryKnown := true
+	c.retryAt, c.retryUnknown = 0, false
 	for _, ref := range refs {
 		v, checked := verdicts[ref.ID]
 		if checked && v.code != "" {
@@ -299,29 +317,41 @@ func (c *call) filterAvailability(ctx context.Context, refs []core.AccountRef) (
 		}
 		if v.blocked {
 			blocked++
-			retryKnown = retryKnown && v.retryAt > 0
-			if retryAt == 0 || v.retryAt < retryAt {
-				retryAt = v.retryAt
-			}
+			c.noteBlockedRetry(v.retryAt)
 			continue
 		}
 		out = append(out, ref)
 	}
-	if !retryKnown {
+	retryAt := c.retryAt
+	if c.retryUnknown {
 		retryAt = 0
 	}
-	c.availabilityChecked, c.availabilityAdmitted = len(ids), len(ids)-blocked
-	tr := buildAvailabilityTrace(entries, len(ids), len(ids)-blocked, retryAt)
+	c.availabilityChecked, c.availabilityAdmitted = len(verdicts), len(verdicts)-blocked
+	tr := buildAvailabilityTrace(entries, len(verdicts), len(verdicts)-blocked, retryAt)
 	c.setAvailabilityTrace(tr)
 	c.logAvailability(ctx, entries, tr, len(out) == 0)
 	if len(out) > 0 {
 		return out, nil
 	}
-	failure := availabilityFailure(true)
-	if now := c.g.now().Unix(); retryAt > now {
-		failure.Headers = http.Header{"Retry-After": {itoa(min(retryAt-now, 3600))}}
+	return out, c.availabilityExhausted()
+}
+
+func (c *call) noteBlockedRetry(retryAt int64) {
+	if retryAt <= 0 {
+		c.retryUnknown = true
+		return
 	}
-	return out, failure
+	if c.retryAt == 0 || retryAt < c.retryAt {
+		c.retryAt = retryAt
+	}
+}
+
+func (c *call) availabilityExhausted() *gwError {
+	failure := availabilityFailure(true)
+	if now := c.g.now().Unix(); !c.retryUnknown && c.retryAt > now {
+		failure.Headers = http.Header{"Retry-After": {itoa(min(c.retryAt-now, 3600))}}
+	}
+	return failure
 }
 
 // checkAvailability asks the plugin of refs (all of one plugin) about them
@@ -331,23 +361,15 @@ func (c *call) filterAvailability(ctx context.Context, refs []core.AccountRef) (
 func (c *call) checkAvailability(ctx, pctx context.Context, refs []core.AccountRef, read *quotaRead) map[int64]availabilityVerdict {
 	plugin := refs[0].PluginKey
 	now := c.g.now()
-	in := &pluginv1.CheckModelAvailabilityRequest{NowUnix: now.Unix()}
+	useCache := len(refs) > 1
 	candidates := make(map[int64][]*pluginv1.ModelAvailabilityCandidate, len(refs))
 	for i := range refs {
-		ref := &refs[i]
-		list := c.availabilityModels(ref)
-		candidates[ref.ID] = list
-		for _, candidate := range list {
-			if q := read.snapshots[ref.ID]; q != nil {
-				candidate.Quota = proto.Clone(q).(*pluginv1.AccountQuotaSnapshot)
-			}
-			in.Candidates = append(in.Candidates, candidate)
-		}
+		candidates[refs[i].ID] = c.availabilityModels(&refs[i])
 	}
-	var seen map[availabilityKey]*pluginv1.ModelAvailability
 	var failure availabilityCallFailure
 	rt := c.route(&refs[0])
 	checker, ok := rt.binding.Client.(core.AccountModelAvailabilityPlugin)
+	var allowed, probe bool
 	switch {
 	case !ok:
 		failure = availabilityCallFailure{code: availReasonPluginError, err: errAvailabilityNoChecker}
@@ -355,18 +377,29 @@ func (c *call) checkAvailability(ctx, pctx context.Context, refs []core.AccountR
 		// Asking again would wait for the same failure on every attempt.
 		failure = availabilityCallFailure{code: availReasonPluginError, err: errAvailabilityFailedOpen}
 	default:
-		allowed, probe := c.g.availabilityBreakers.allow(plugin, now)
+		allowed, probe = c.g.availabilityBreakers.allow(plugin, now)
 		if !allowed {
 			failure = availabilityCallFailure{code: availReasonPluginError, err: errAvailabilityBreakerOpen}
-			break
 		}
-		seen, failure = availabilityResults(pctx, checker, in)
+	}
+	unasked, seen, cachedAccounts := c.g.availabilityCache.filterCandidates(
+		plugin, refs, candidates, read, allowed && useCache && !probe, now)
+	in := &pluginv1.CheckModelAvailabilityRequest{NowUnix: now.Unix(), Candidates: unasked}
+	if allowed && len(in.Candidates) > 0 {
+		var asked map[availabilityKey]*pluginv1.ModelAvailability
+		asked, failure = availabilityResults(pctx, checker, in)
 		if ctx.Err() != nil || failure.unasked {
 			// The client went away, or the budget was spent before the
 			// plugin was asked: no verdict on the plugin.
 			c.g.availabilityBreakers.abandon(plugin, probe)
 		} else {
 			c.g.availabilityBreakers.done(plugin, c.g.now(), failure.code != "", probe)
+		}
+		c.g.availabilityCache.recordLiveResults(plugin, in.Candidates, asked, read, failure, useCache && ctx.Err() == nil, now)
+		if seen == nil {
+			seen = asked
+		} else {
+			maps.Copy(seen, asked)
 		}
 	}
 	if failure.code != "" {
@@ -380,48 +413,19 @@ func (c *call) checkAvailability(ctx, pctx context.Context, refs []core.AccountR
 	}
 	out := make(map[int64]availabilityVerdict, len(refs))
 	for _, ref := range refs {
-		var v availabilityVerdict
-		retryKnown := true
-		unknown := availabilityVerdict{}
-		var models []string
-		for _, candidate := range candidates[ref.ID] {
-			models = append(models, candidate.Model)
-			result := seen[availabilityKey{ref.ID, candidate.Model}]
-			switch {
-			case result == nil:
-				if !v.blocked && v.code == "" {
-					v = availabilityVerdict{code: failure.code, whole: true, err: failure.err}
-				}
-			case result.State == pluginv1.ModelAvailability_AVAILABLE:
-			case result.State == pluginv1.ModelAvailability_UNAVAILABLE:
-				if !v.blocked {
-					v = availabilityVerdict{blocked: true, code: availReasonUnavailable, detail: result.Reason, model: candidate.Model}
-				}
-				retryKnown = retryKnown && result.RetryAtUnix > in.NowUnix
-				v.retryAt = max(v.retryAt, result.RetryAtUnix)
-			default:
-				if unknown.code == "" {
-					unknown = availabilityVerdict{code: availReasonUnknown, detail: result.Reason, model: candidate.Model}
-				}
-			}
-		}
+		v, models := judgeAccountCandidates(candidates[ref.ID], seen, failure, in.NowUnix, read.missing[ref.ID], read.whole, read.err)
 		if v.blocked {
-			if !retryKnown {
-				v.retryAt = 0
-			}
+			delete(c.availability, ref.ID)
 			out[ref.ID] = v
 			continue
 		}
-		// A failed plugin call is why the account went through unchecked;
-		// otherwise a missing snapshot is the likely reason the plugin
-		// could not tell (or told without the facts).
-		if v.code == "" && read.missing[ref.ID] {
-			v = availabilityVerdict{code: availReasonSnapshot, whole: read.whole, err: read.err}
+		admission := availabilityAdmission{
+			models: models,
+			now:    in.NowUnix,
+			stale:  read.stale[ref.ID],
+			cached: cachedAccounts[ref.ID],
+			reason: v.code,
 		}
-		if v.code == "" {
-			v = unknown
-		}
-		admission := availabilityAdmission{models: models, now: in.NowUnix, stale: read.stale[ref.ID], reason: v.code}
 		if q := read.snapshots[ref.ID]; q != nil {
 			admission.quota = proto.Clone(q).(*pluginv1.AccountQuotaSnapshot)
 		}
@@ -429,6 +433,56 @@ func (c *call) checkAvailability(ctx, pctx context.Context, refs []core.AccountR
 		out[ref.ID] = v
 	}
 	return out
+}
+
+func judgeAccountCandidates(
+	list []*pluginv1.ModelAvailabilityCandidate,
+	seen map[availabilityKey]*pluginv1.ModelAvailability,
+	failure availabilityCallFailure,
+	nowUnix int64,
+	missing, whole bool,
+	readErr error,
+) (availabilityVerdict, []string) {
+	var v, unknown availabilityVerdict
+	retryKnown := true
+	models := make([]string, 0, len(list))
+	for _, candidate := range list {
+		models = append(models, candidate.Model)
+		result := seen[availabilityKey{candidate.AccountId, candidate.Model}]
+		switch {
+		case result == nil:
+			if !v.blocked && v.code == "" {
+				v = availabilityVerdict{code: failure.code, whole: true, err: failure.err}
+			}
+		case result.State == pluginv1.ModelAvailability_AVAILABLE:
+		case result.State == pluginv1.ModelAvailability_UNAVAILABLE:
+			if !v.blocked {
+				v = availabilityVerdict{blocked: true, code: availReasonUnavailable, detail: result.Reason, model: candidate.Model}
+			}
+			retryKnown = retryKnown && result.RetryAtUnix > nowUnix
+			v.retryAt = max(v.retryAt, result.RetryAtUnix)
+		default:
+			if unknown.code == "" {
+				unknown = availabilityVerdict{code: availReasonUnknown, detail: result.Reason, model: candidate.Model}
+			}
+		}
+	}
+	if v.blocked {
+		if !retryKnown {
+			v.retryAt = 0
+		}
+		return v, models
+	}
+	// A failed plugin call is why the account went through unchecked;
+	// otherwise a missing snapshot is the likely reason the plugin
+	// could not tell (or told without the facts).
+	if v.code == "" && missing {
+		v = availabilityVerdict{code: availReasonSnapshot, whole: whole, err: readErr}
+	}
+	if v.code == "" {
+		v = unknown
+	}
+	return v, models
 }
 
 // availabilityResults asks checker in bounded batches, one after the other
@@ -499,7 +553,8 @@ func validAvailabilityBatch(batch *pluginv1.CheckModelAvailabilityRequest, out *
 // reads the snapshot without waiting for one the precheck could not read
 // either, blocks a changed identity or model list, and otherwise asks the
 // plugin again - unless the plugin already failed in this request or its
-// breaker is open, which let the account through.
+// breaker is open, which let the account through. A cached admission vouches
+// for nothing: the live answer replaces it (confirmPick).
 func (c *call) guardAvailability(ctx context.Context, ref *core.AccountRef) *gwError {
 	rt := c.route(ref)
 	if rt == nil || !rt.binding.Type.ModelAvailability {
@@ -520,7 +575,7 @@ func (c *call) guardAvailability(ctx context.Context, ref *core.AccountRef) *gwE
 	if c.quotaPinned && !curStale && !sameQuotaGeneration(c.quotaPin, cur.GetGeneration()) {
 		return c.guardBlocked(ctx, ref, availReasonIdentity, "", c.model, 0, availabilityFailure(false))
 	}
-	if admitted {
+	if admitted && !old.cached {
 		// A stale or absent admission snapshot has no trustworthy
 		// generation: the current one is adopted below, not compared.
 		if !old.stale && old.quota != nil && !sameQuotaIdentity(old.quota, cur) {
@@ -547,7 +602,8 @@ func (c *call) guardAvailability(ctx context.Context, ref *core.AccountRef) *gwE
 		return nil
 	}
 	if v.blocked {
-		return c.guardBlocked(ctx, ref, availReasonUnavailable, v.detail, v.model, v.retryAt, availabilityFailure(true))
+		c.noteBlockedRetry(v.retryAt)
+		return c.guardBlocked(ctx, ref, availReasonUnavailable, v.detail, v.model, v.retryAt, c.availabilityExhausted())
 	}
 	// A failure the precheck already recorded for this account (or plugin)
 	// is not recorded again.

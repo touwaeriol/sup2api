@@ -44,8 +44,10 @@ type Deps struct {
 	Auth        core.APIKeyAuthenticator
 	Pricer      core.Pricer
 	Balance     core.BalanceGate
-	Slots       core.Slots
-	Accounts    core.AccountDirectory
+	Slots       core.PickSlots
+	// Queue hands out the accounts' slots (docs/GATEWAY-CONCURRENCY-DESIGN.md §3.6).
+	Queue    core.PickQueue
+	Accounts core.AccountDirectory
 	// NetworkAccess is the administrator's plugin network access (CONTRACTS
 	// §113), which a relay's host must pass as well (allowHost); nil = no
 	// such setting (tests).
@@ -55,7 +57,7 @@ type Deps struct {
 	Tasks         core.AsyncTasks
 	// Limiter enforces per-account rpm/tpm limits (CONTRACTS §18);
 	// nil = no limits.
-	Limiter core.AccountLimiter
+	Limiter core.PickLimiter
 	// KeyWindows counts and caps the API keys' requests and tokens per
 	// minute (CONTRACTS §60); nil = not counted.
 	KeyWindows core.RateWindows
@@ -131,9 +133,12 @@ type Gateway struct {
 	availabilityPluginTimeout        time.Duration
 	availabilityGuardSnapshotTimeout time.Duration
 	// availabilityBreakers stops asking a plugin whose availability calls
-	// fail; availabilityWarns throttles the precheck's logs.
+	// fail; availabilityWarns throttles the precheck's logs;
+	// availabilityCache shares positive multi-account availability checks
+	// across concurrent bursts for 200ms.
 	availabilityBreakers availabilityBreakers
 	availabilityWarns    warnSampler
+	availabilityCache    availabilityCache
 
 	stop chan struct{}
 	// readsAbandoned ends when AbandonReads is called (disconnect.go).

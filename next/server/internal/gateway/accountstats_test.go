@@ -18,7 +18,7 @@ import (
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
 )
 
-type panicStatsLimiter struct{ core.AccountLimiter }
+type panicStatsLimiter struct{ core.PickLimiter }
 
 func (panicStatsLimiter) TryHit(context.Context, core.AccountRef, string, string) (bool, error) {
 	panic("admission panic")

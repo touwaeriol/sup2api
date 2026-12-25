@@ -20,6 +20,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/Sub2API-Devs/sup2api/next/sdk/manifest"
+	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/snapshot"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/store"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/store/model"
@@ -35,7 +36,10 @@ const (
 	onFailureFailover = "failover"
 	onFailureStick    = "stick"
 
-	rulesTTL             = 30 * time.Second
+	rulesTTL = 30 * time.Second
+	// stickyRedisTimeout bounds calls made outside the request's context,
+	// which may have ended. Reading a binding is not one of them: given up
+	// on early, its session would move to another account.
 	stickyRedisTimeout   = 200 * time.Millisecond
 	maxStickyValueBytes  = 4 << 10
 	stickyStatsKeyPrefix = "sticky:stats:"
@@ -295,8 +299,8 @@ type stickySession struct {
 	ttl          time.Duration
 	bound        int64 // account id bound before this request, 0 = none
 	tried        bool  // the bound account was considered
-	refused      bool  // a stick rule found the bound account without room
-	hit          bool  // the bound account served (or is serving) the request
+	refused      bool  // the bound account has no room and the session does not leave it
+	hit          int64 // the bound account while the request is on it, 0 = not
 	keep         bool  // keep bindings of disabled accounts
 	claimed      int64 // the account this request bound the session to
 	released     bool  // this request took the session off a failing account
@@ -304,7 +308,9 @@ type stickySession struct {
 }
 
 // resolveSticky finds the first enabled rule that matches the request and
-// yields a session value, and reads its binding.
+// yields a session value, and reads its binding. A failed read is left in
+// failureState.stickyErr (stickyUnavailable): the session may well be bound,
+// so it is not a new one.
 func (c *call) resolveSticky(ctx context.Context) *stickySession {
 	g := c.g
 	if !c.stickyCfg.Enabled || c.tokenCounting() {
@@ -325,17 +331,25 @@ func (c *call) resolveSticky(ctx context.Context) *stickySession {
 		ttl = c.stickyCfg.DefaultTTLSeconds
 	}
 	s := &stickySession{rule: r, key: key, ttl: time.Duration(ttl) * time.Second, keep: c.stickyCfg.KeepOnAccountDisabled}
-	rctx, cancel := context.WithTimeout(ctx, stickyRedisTimeout)
-	raw, err := g.d.Redis.Get(rctx, s.key).Result()
-	cancel()
+	raw, err := g.d.Redis.Get(ctx, s.key).Result()
 	switch {
 	case err == nil:
 		s.bound = bindingAccount(raw)
 		s.initialBound = s.bound
-	case !errors.Is(err, redis.Nil) && c.failurePolicy != nil:
+	case !errors.Is(err, redis.Nil):
 		c.failureState.stickyErr = err
 	}
 	return s
+}
+
+// stickyUnavailable answers a request whose binding could not be read. ctx is
+// the read's: a client that leaves fails the read too, with whatever error it
+// ended in, and that is no fault of the store.
+func stickyUnavailable(ctx context.Context) *gwError {
+	if ctx.Err() != nil {
+		return canceledErr()
+	}
+	return fromCore(core.ErrUnavailable.WithMessage("sticky store unavailable"), errTypeInternal)
 }
 
 // stickyMatched is a stickyMatch answer and the model and body it was
@@ -454,6 +468,19 @@ func (c *call) dropBinding(ctx context.Context, s *stickySession) {
 	s.bound = 0
 }
 
+// stickyAttempt says an attempt on account id is the binding's. One elsewhere
+// ends the hit.
+func (c *call) stickyAttempt(id int64) bool {
+	s := c.sticky
+	if s == nil {
+		return false
+	}
+	if s.hit != id {
+		s.hit = 0
+	}
+	return s.hit == id
+}
+
 // stampSticky writes the matched rule and whether this attempt went to the
 // bound account into the usage record. A plugin that executes the request
 // commits usage inside the attempt, before finishSticky runs, so the attempt
@@ -461,7 +488,7 @@ func (c *call) dropBinding(ctx context.Context, s *stickySession) {
 func (c *call) stampSticky() {
 	if s := c.sticky; s != nil && c.g.d.Redis != nil {
 		c.rec.StickyRule = s.rule.Name
-		c.rec.StickyHit = s.hit
+		c.rec.StickyHit = s.hit != 0
 	}
 }
 
@@ -484,7 +511,7 @@ func (c *call) finishSticky(ctx context.Context, accountID int64, success bool) 
 	}
 	pipe := c.g.d.Redis.Pipeline()
 	stats := stickyStatsKey(s.rule.Name)
-	if s.hit {
+	if s.hit != 0 {
 		pipe.HIncrBy(rctx, stats, "hits", 1)
 	} else {
 		pipe.HIncrBy(rctx, stats, "misses", 1)

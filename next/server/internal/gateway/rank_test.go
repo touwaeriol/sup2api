@@ -126,8 +126,8 @@ func TestRankCalledOnStickyFailover(t *testing.T) {
 	if res := e.messages(sess); res.status != 200 {
 		t.Fatalf("status %d %s", res.status, res.body)
 	}
-	if rec := e.record(); !rec.StickyHit || rec.Attempts != 2 {
-		t.Fatalf("expected a failed sticky hit then a failover: %+v", rec)
+	if rec := e.record(); rec.StickyHit || rec.Attempts != 2 {
+		t.Fatalf("expected a failover off the bound account, no hit: %+v", rec)
 	}
 	if k := strings.Join(e.up.keys(), ","); k != "acc-1,acc-1,acc-3" {
 		t.Fatalf("upstream order %s, want the bound acc-1 then the ranked acc-3", k)
@@ -174,13 +174,13 @@ func TestRankWeightChangesTheDraw(t *testing.T) {
 	samePriority(e)
 	e.gw.randFloat = func() float64 { return 0.5 }
 
-	// Equal weights: 0.5 of the total lands on the second account.
+	// One random number for all: equal weights tie and keep the input order.
 	if r := e.messages(body(testModel, false)); r.status != 200 {
 		t.Fatalf("status %d %s", r.status, r.body)
 	}
 	e.record()
-	if k := strings.Join(e.up.keys(), ","); k != "acc-2" {
-		t.Fatalf("without ranking: %s, want acc-2", k)
+	if k := strings.Join(e.up.keys(), ","); k != "acc-1" {
+		t.Fatalf("without ranking: %s, want acc-1", k)
 	}
 
 	e.addRanker("guard", manifest.SchedulerRank{}, &fakeRanker{
@@ -459,4 +459,95 @@ func TestRankLoadClamped(t *testing.T) {
 			t.Fatalf("iter %d: status %d %s", i, r.status, r.body)
 		}
 	}
+}
+
+// RankCandidate.Quota is populated by default (omitted IncludeQuota or true) and
+// omitted (without calling AccountQuotaView) when every matched ranker sets
+// IncludeQuota: false.
+func TestRankIncludeQuotaControlsQuotaSnapshotLookup(t *testing.T) {
+	boolPtr := func(v bool) *bool { return &v }
+
+	t.Run("omitted defaults to true and populates Quota", func(t *testing.T) {
+		e := newEnv(t)
+		source := &availabilitySource{snapshots: map[int64]*pluginv1.AccountQuotaSnapshot{
+			1: {Generation: 7, Revision: 3, Windows: []*pluginv1.QuotaWindow{{Key: "5h", Utilization: 42}}},
+		}}
+		e.gw.d.Quota = source
+		matched := e.addRanker("default-ranker", manifest.SchedulerRank{}, &fakeRanker{})
+
+		if r := e.messages(body(testModel, false)); r.status != 200 {
+			t.Fatalf("status %d %s", r.status, r.body)
+		}
+		e.record()
+		if len(source.reads) != 1 || len(source.reads[0]) != 3 {
+			t.Fatalf("AccountQuotaView reads = %v, want 1 read of 3 candidates", source.reads)
+		}
+		in := matched.last()
+		if in == nil || len(in.GetCandidates()) != 3 {
+			t.Fatalf("rank request %+v", in)
+		}
+		if q := in.GetCandidates()[0].GetQuota(); q == nil || q.GetGeneration() != 7 || q.GetRevision() != 3 {
+			t.Fatalf("candidate 1 quota = %+v, want generation 7 revision 3", q)
+		}
+	})
+
+	t.Run("explicit false skips AccountQuotaView and omits Quota", func(t *testing.T) {
+		e := newEnv(t)
+		source := &availabilitySource{snapshots: map[int64]*pluginv1.AccountQuotaSnapshot{
+			1: {Generation: 7, Revision: 3, Windows: []*pluginv1.QuotaWindow{{Key: "5h", Utilization: 42}}},
+		}}
+		e.gw.d.Quota = source
+		// Non-matching ranker with default IncludeQuota (true) must not trigger a read either.
+		e.addRanker("unmatched", manifest.SchedulerRank{
+			Match: manifest.HookMatch{Models: []string{"gpt-*"}},
+		}, &fakeRanker{})
+		matched := e.addRanker("dynweight", manifest.SchedulerRank{IncludeQuota: boolPtr(false)}, &fakeRanker{})
+
+		if r := e.messages(body(testModel, false)); r.status != 200 {
+			t.Fatalf("status %d %s", r.status, r.body)
+		}
+		e.record()
+		if len(source.reads) != 0 {
+			t.Fatalf("AccountQuotaView called %d times when IncludeQuota is false: %v", len(source.reads), source.reads)
+		}
+		in := matched.last()
+		if in == nil || len(in.GetCandidates()) != 3 {
+			t.Fatalf("rank request %+v", in)
+		}
+		for _, rc := range in.GetCandidates() {
+			if rc.GetQuota() != nil {
+				t.Fatalf("candidate %d unexpectedly carried Quota: %+v", rc.GetAccountId(), rc.GetQuota())
+			}
+		}
+	})
+
+	t.Run("mixed false and true matched rankers populates Quota", func(t *testing.T) {
+		e := newEnv(t)
+		source := &availabilitySource{snapshots: map[int64]*pluginv1.AccountQuotaSnapshot{
+			1: {Generation: 7, Revision: 3, Windows: []*pluginv1.QuotaWindow{{Key: "5h", Utilization: 42}}},
+		}}
+		e.gw.d.Quota = source
+		first := e.addRanker("dynweight", manifest.SchedulerRank{Order: 10, IncludeQuota: boolPtr(false)}, &fakeRanker{})
+		second := e.addRanker("quota-ranker", manifest.SchedulerRank{Order: 20, IncludeQuota: boolPtr(true)}, &fakeRanker{})
+
+		if r := e.messages(body(testModel, false)); r.status != 200 {
+			t.Fatalf("status %d %s", r.status, r.body)
+		}
+		e.record()
+		if len(source.reads) != 1 || len(source.reads[0]) != 3 {
+			t.Fatalf("AccountQuotaView reads = %v, want 1 read of 3 candidates", source.reads)
+		}
+		for _, r := range []*fakeRanker{first, second} {
+			in := r.last()
+			if in == nil || len(in.GetCandidates()) != 3 {
+				t.Fatalf("rank request %+v", in)
+			}
+			if q := in.GetCandidates()[0].GetQuota(); q == nil || q.GetGeneration() != 7 || q.GetRevision() != 3 {
+				t.Fatalf("candidate 1 quota = %+v, want generation 7 revision 3", q)
+			}
+			if q := in.GetCandidates()[1].GetQuota(); q != nil {
+				t.Fatalf("candidate 2 quota = %+v, want nil", q)
+			}
+		}
+	})
 }

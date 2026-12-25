@@ -1,6 +1,8 @@
 package ratelimit
 
 import (
+	"context"
+	"os"
 	"testing"
 	"time"
 
@@ -12,19 +14,52 @@ import (
 // 300 s (12:00:00 UTC is a multiple of both since the Unix epoch).
 var base = time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
 
-// newMinute is a scope of a fresh miniredis whose clock at sets.
-func newMinute(t *testing.T, scope string) (*Minute, *miniredis.Miniredis, redis.UniversalClient, func(time.Duration)) {
+// newMinute is a scope of an empty server whose clock at sets: a miniredis
+// told the time, or the server of TEST_REDIS_URL (Valkey or Redis) under the
+// test clock.
+func newMinute(t *testing.T, scope string) (*Minute, redis.UniversalClient, func(time.Duration)) {
 	t.Helper()
-	mr := miniredis.RunT(t)
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = rdb.Close() })
-	at := func(d time.Duration) { mr.SetTime(base.Add(d)) }
+	rdb, mr := testRedis(t)
+	m := NewMinute(rdb, scope)
+	at := func(d time.Duration) {
+		if mr != nil {
+			mr.SetTime(base.Add(d))
+			return
+		}
+		m.Now = func() time.Time { return base.Add(d) }
+	}
 	at(0)
-	return NewMinute(rdb, scope), mr, rdb, at
+	return m, rdb, at
+}
+
+// testRedis is the server of TEST_REDIS_URL without windows, else a
+// miniredis (nil for the former).
+func testRedis(t *testing.T) (*redis.Client, *miniredis.Miniredis) {
+	t.Helper()
+	url := os.Getenv("TEST_REDIS_URL")
+	if url == "" {
+		mr := miniredis.RunT(t)
+		rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+		t.Cleanup(func() { _ = rdb.Close() })
+		return rdb, mr
+	}
+	opts, err := redis.ParseURL(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rdb := redis.NewClient(opts)
+	clean := func() {
+		if keys, _ := rdb.Keys(context.Background(), "rl:*").Result(); len(keys) > 0 {
+			rdb.Del(context.Background(), keys...)
+		}
+	}
+	clean()
+	t.Cleanup(func() { clean(); _ = rdb.Close() })
+	return rdb, nil
 }
 
 func TestMinuteWindows(t *testing.T) {
-	keys, mr, rdb, at := newMinute(t, "apikey")
+	keys, rdb, at := newMinute(t, "apikey")
 	ctx := t.Context()
 	accounts := NewMinute(rdb, "account")
 
@@ -56,7 +91,7 @@ func TestMinuteWindows(t *testing.T) {
 		t.Fatal(u, err)
 	}
 	// Keys live for the window and one segment.
-	if ttl := mr.TTL(Key("apikey", 1, Requests)); ttl != 63*time.Second {
+	if ttl := rdb.TTL(ctx, Key("apikey", 1, Requests)).Val(); ttl != 63*time.Second {
 		t.Fatal("ttl", ttl)
 	}
 	// 59 seconds later both requests still count.
@@ -80,7 +115,7 @@ func TestMinuteWindows(t *testing.T) {
 // a request counts for 60 to 63 seconds and no 60 seconds pass more than the
 // cap, wherever the requests fall.
 func TestStrictWindowBoundary(t *testing.T) {
-	m, _, _, at := newMinute(t, "account")
+	m, _, at := newMinute(t, "account")
 	ctx := t.Context()
 	at(2900 * time.Millisecond) // the end of the first segment
 	if ok, _, _ := m.Admit(ctx, 1, 1, 0); !ok {
@@ -99,7 +134,7 @@ func TestStrictWindowBoundary(t *testing.T) {
 
 // No boundary burst: a cap of one passes one request in any 60 seconds.
 func TestNoBurstAcrossAMinute(t *testing.T) {
-	m, _, _, at := newMinute(t, "account")
+	m, _, at := newMinute(t, "account")
 	ctx := t.Context()
 	at(59900 * time.Millisecond) // segment 19, ends at 60 s
 	if ok, _, _ := m.Admit(ctx, 1, 1, 0); !ok {
@@ -122,7 +157,7 @@ func TestNoBurstAcrossAMinute(t *testing.T) {
 // The segment that frees enough room decides when a refused request can
 // retry, rounded up to the second.
 func TestRetryAfterRequests(t *testing.T) {
-	m, _, _, at := newMinute(t, "account")
+	m, _, at := newMinute(t, "account")
 	ctx := t.Context()
 	m.Admit(ctx, 1, 0, 0)
 	at(20 * time.Second) // segment 6, leaves at 81 s
@@ -137,7 +172,7 @@ func TestRetryAfterRequests(t *testing.T) {
 }
 
 func TestRetryAfterTokens(t *testing.T) {
-	m, _, _, at := newMinute(t, "account")
+	m, _, at := newMinute(t, "account")
 	ctx := t.Context()
 	m.AddTokens(ctx, 1, 50)
 	at(20 * time.Second)
@@ -153,7 +188,7 @@ func TestRetryAfterTokens(t *testing.T) {
 
 // However many requests a window admits, a count is at most 21 segments.
 func TestCountsStaySmall(t *testing.T) {
-	m, _, rdb, at := newMinute(t, "account")
+	m, rdb, at := newMinute(t, "account")
 	ctx := t.Context()
 	for i := range 600 {
 		at(time.Duration(i) * 500 * time.Millisecond)
@@ -179,7 +214,7 @@ func TestCountsStaySmall(t *testing.T) {
 }
 
 func TestAdmitAllSubCounters(t *testing.T) {
-	m, _, _, _ := newMinute(t, "account")
+	m, _, _ := newMinute(t, "account")
 	ctx := t.Context()
 	own, list := Limits{ID: 7, RPM: 3}, Limits{ID: 7, Sub: "m:a", RPM: 1}
 	if ok, _, err := m.AdmitAll(ctx, []Limits{own, list}, Session{}); !ok || err != nil {
@@ -206,7 +241,7 @@ func TestAdmitAllSubCounters(t *testing.T) {
 }
 
 func TestAdmitSessions(t *testing.T) {
-	m, mr, rdb, at := newMinute(t, "account")
+	m, rdb, at := newMinute(t, "account")
 	ctx := t.Context()
 	own := []Limits{{ID: 9, SPM: 2}}
 	admit := func(sets []Limits, session Session) (bool, time.Duration) {
@@ -255,20 +290,20 @@ func TestAdmitSessions(t *testing.T) {
 	if u, err := m.UsageOf(ctx, own); err != nil || u[0].Sessions != 2 || u[0].RPM != 4 {
 		t.Fatal(u, err)
 	}
-	reached, err := m.Reached(ctx, own, Session{Key: "s1"})
+	reached, err := m.ReachedNow(ctx, own, Session{Key: "s1"})
 	if err != nil || reached[9] {
 		t.Fatal("precheck refused a held session", reached, err)
 	}
 	if reached, _ = m.Reached(ctx, own, Session{Key: "s9"}); !reached[9] {
 		t.Fatal("precheck admitted a new session over the cap")
 	}
-	if reached, _ = m.Reached(ctx, own, Session{Key: "s1", Once: true}); !reached[9] {
+	if reached, _ = m.ReachedNow(ctx, own, Session{Key: "s1", Once: true}); !reached[9] {
 		t.Fatal("precheck let a request alone hold a remembered session")
 	}
 	if reached, _ = m.Reached(ctx, own, Session{}); reached[9] {
 		t.Fatal("precheck limited a request without a session")
 	}
-	if ttl := mr.TTL(members); ttl != 63*time.Second {
+	if ttl := rdb.TTL(ctx, members).Val(); ttl != 63*time.Second {
 		t.Fatal("ttl", ttl)
 	}
 	// s2 (segment 3) leaves at 72 s; s1 moved to segment 6.
@@ -292,7 +327,7 @@ func TestAdmitSessions(t *testing.T) {
 // remembered: releasing it takes it off the segment of its hold's time, once
 // that segment is still in the window.
 func TestAdmitOnceSessions(t *testing.T) {
-	m, mr, _, at := newMinute(t, "account")
+	m, rdb, at := newMinute(t, "account")
 	ctx := t.Context()
 	own := []Limits{{ID: 4, SPM: 3}}
 	holds := map[string]time.Time{}
@@ -311,8 +346,8 @@ func TestAdmitOnceSessions(t *testing.T) {
 		t.Fatal(u)
 	}
 	counts, members := SessionKeys("account", 4, "", 60)
-	if !mr.Exists(counts) || mr.Exists(members) {
-		t.Fatal("requests alone remembered", mr.Keys())
+	if rdb.Exists(ctx, counts).Val() != 1 || rdb.Exists(ctx, members).Val() != 0 {
+		t.Fatal("requests alone remembered")
 	}
 	m.ReleaseSession(ctx, own, Session{Key: "req:a", Once: true}, time.Time{})
 	if u, _ := m.UsageOf(ctx, own); u[0].Sessions != 3 {
@@ -321,7 +356,7 @@ func TestAdmitOnceSessions(t *testing.T) {
 	// req:a's second admission (20 s) leaves its segment; the first (0 s)
 	// and req:b (10 s) stay.
 	m.ReleaseSession(ctx, own, Session{Key: "req:a", Once: true}, holds["req:a"])
-	if n, _ := mr.HKeys(counts); len(n) != 2 {
+	if n, _ := rdb.HKeys(ctx, counts).Result(); len(n) != 2 {
 		t.Fatal("segments after the release", n)
 	}
 	if ok, _, _ := m.AdmitAll(ctx, own, Session{Key: "req:c", Once: true}); !ok {
@@ -337,7 +372,7 @@ func TestAdmitOnceSessions(t *testing.T) {
 }
 
 func TestAdmitSessionLevelsAreIndependent(t *testing.T) {
-	m, _, _, _ := newMinute(t, "account")
+	m, _, _ := newMinute(t, "account")
 	ctx := t.Context()
 	own, listA, listB := Limits{ID: 5, SPM: 5}, Limits{ID: 5, Sub: "m:a", SPM: 1}, Limits{ID: 5, Sub: "m:b", SPM: 1}
 	a, c := Session{Key: "a"}, Session{Key: "c"}
@@ -362,7 +397,7 @@ func TestAdmitSessionLevelsAreIndependent(t *testing.T) {
 	if !reached[5] {
 		t.Fatal("precheck ignored the list's cap")
 	}
-	if reached, _ = m.Reached(ctx, []Limits{own, listA}, a); reached[5] {
+	if reached, _ = m.ReachedNow(ctx, []Limits{own, listA}, a); reached[5] {
 		t.Fatal("precheck refused the list's own session")
 	}
 }
@@ -370,7 +405,7 @@ func TestAdmitSessionLevelsAreIndependent(t *testing.T) {
 // A released session frees its slot in every set at once, from the segment
 // it was last seen in; requests stay counted.
 func TestReleaseSession(t *testing.T) {
-	m, _, _, at := newMinute(t, "account")
+	m, _, at := newMinute(t, "account")
 	ctx := t.Context()
 	sets := []Limits{{ID: 3, SPM: 2}, {ID: 3, Sub: "m:a", SPM: 1}}
 	if ok, _, _ := m.AdmitAll(ctx, sets[:1], Session{Key: "stays"}); !ok {
@@ -397,7 +432,7 @@ func TestReleaseSession(t *testing.T) {
 // The window is part of the session keys: changing it counts anew, and a
 // window of 5 minutes holds a session for 5 minutes.
 func TestSessionWindows(t *testing.T) {
-	m, mr, _, at := newMinute(t, "account")
+	m, rdb, at := newMinute(t, "account")
 	ctx := t.Context()
 	minute, five := []Limits{{ID: 2, SPM: 1}}, []Limits{{ID: 2, SPM: 1, SPMWindow: 300}}
 	if ok, _, _ := m.AdmitAll(ctx, minute, Session{Key: "s1"}); !ok {
@@ -410,7 +445,7 @@ func TestSessionWindows(t *testing.T) {
 		t.Fatal("first session of the 5-minute window refused")
 	}
 	counts, members := SessionKeys("account", 2, "", 300)
-	if ttl := mr.TTL(counts); ttl != 315*time.Second || mr.TTL(members) != ttl {
+	if ttl := rdb.TTL(ctx, counts).Val(); ttl != 315*time.Second || rdb.TTL(ctx, members).Val() != ttl {
 		t.Fatal("ttl", ttl)
 	}
 	// Segments are 15 s: s1's first segment leaves at 315 s.
@@ -430,12 +465,15 @@ func TestSessionWindows(t *testing.T) {
 	if ok, retry, _ := m.AdmitAll(ctx, five, Session{Key: "s2"}); ok || retry != 284*time.Second {
 		t.Fatal("s1 seen again at 290 s holds its slot until 600 s", ok, retry)
 	}
-	if r, _ := m.Reached(ctx, five, Session{Key: "s1"}); r[2] {
+	if r, _ := m.ReachedNow(ctx, five, Session{Key: "s1"}); r[2] {
 		t.Fatal("precheck: s1 is held within the 5 minutes")
 	}
 	at(600 * time.Second)
 	if ok, _, _ := m.AdmitAll(ctx, five, Session{Key: "s2"}); !ok {
 		t.Fatal("s1 left the window")
+	}
+	if r, _ := m.ReachedNow(ctx, five, Session{Key: "s1"}); !r[2] {
+		t.Fatal("precheck: s1 left the window")
 	}
 	if u, _ := m.UsageOf(ctx, five); u[0].Sessions != 1 {
 		t.Fatal(u)
@@ -444,7 +482,7 @@ func TestSessionWindows(t *testing.T) {
 
 // Three requests at the end of a minute still show as three 40 seconds later.
 func TestUsageForBurstyTraffic(t *testing.T) {
-	m, _, _, at := newMinute(t, "account")
+	m, _, at := newMinute(t, "account")
 	ctx := t.Context()
 	at(59 * time.Second)
 	for range 3 {
@@ -459,7 +497,7 @@ func TestUsageForBurstyTraffic(t *testing.T) {
 }
 
 func TestReserveAndSettle(t *testing.T) {
-	m, _, _, at := newMinute(t, "account")
+	m, _, at := newMinute(t, "account")
 	ctx := t.Context()
 	tpm := func() int64 {
 		t.Helper()
@@ -514,7 +552,7 @@ func TestReserveAndSettle(t *testing.T) {
 
 // A segment never counts less than nothing, even if a hold settles twice.
 func TestSettleNeverNegative(t *testing.T) {
-	m, _, rdb, _ := newMinute(t, "account")
+	m, rdb, _ := newMinute(t, "account")
 	ctx := t.Context()
 	hold, _, _, _ := m.Reserve(ctx, 1, 0, 100, 60)
 	m.Settle(ctx, hold, 0)
@@ -531,7 +569,7 @@ func TestSettleNeverNegative(t *testing.T) {
 }
 
 func TestSettleAfterTheReservationLeftTheWindow(t *testing.T) {
-	m, _, rdb, at := newMinute(t, "account")
+	m, rdb, at := newMinute(t, "account")
 	ctx := t.Context()
 	over, _, _, _ := m.Reserve(ctx, 1, 0, 1000, 100)
 	under, _, _, _ := m.Reserve(ctx, 1, 0, 1000, 100)
@@ -549,7 +587,7 @@ func TestSettleAfterTheReservationLeftTheWindow(t *testing.T) {
 }
 
 func TestReserveOnlyWhereATPMCapApplies(t *testing.T) {
-	m, _, _, _ := newMinute(t, "account")
+	m, _, _ := newMinute(t, "account")
 	ctx := t.Context()
 	sets := []Limits{{ID: 1}, {ID: 1, Sub: "m:a", TPM: 100}}
 	hold, ok, _, _ := m.ReserveAll(ctx, sets, Session{}, 40)

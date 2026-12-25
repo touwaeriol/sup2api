@@ -30,11 +30,11 @@ const (
 
 	FedRAMPHeaderName = "x-openai-fedramp"
 
-	AccountsCheckCompletedSentinelMs = int64(1) << 60
-	ActiveWriteStepMs                = 20_000
-	ModelsETagRetryBackoffMs         = 30_000
-	MaxPendingTurnIdleMs             = 15 * 60 * 1000
-	MaxRetiredTokenHashes            = 8
+	HTTPFallbackWindowMs     = 5 * 60 * 1000
+	ActiveWriteStepMs        = 20_000
+	ModelsETagRetryBackoffMs = 30_000
+	MaxPendingTurnIdleMs     = 15 * 60 * 1000
+	MaxRetiredTokenHashes    = 8
 
 	DefaultOTLPInterval         = 60 * time.Second
 	DefaultModelsInterval       = 5 * time.Minute
@@ -237,6 +237,13 @@ func personaTelemetryHash(p persona.Persona) string {
 		p.OSVersion, p.Arch, p.Terminal, p.Sandbox, p.ProxyURL,
 	}, "\x00")
 	return codexprim.ShortSHA256Hex(raw, 16)
+}
+
+// needsColdBoot reports whether any cold-boot step is outstanding. The owner tick dispatches on it and
+// WakeOrUpdate wakes on it, so an owner that took over a fully booted account is not woken per request.
+func (st *ClientState) needsColdBoot(nowMs int64) bool {
+	return st.PendingFlushPersona != nil || !st.BootCompleted || nowMs >= st.AccountsCheckDueMs ||
+		st.LastModelsMs == 0 || !st.SettingsFetched || (persona.IsManagedConfigPlan(st.PlanType) && st.LastBundleMs == 0)
 }
 
 func (st *ClientState) resetProcessResidency() {

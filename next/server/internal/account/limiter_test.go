@@ -136,7 +136,7 @@ func TestLimiterSessions(t *testing.T) {
 	if err != nil || !ex[6] {
 		t.Fatal("precheck admitted a new session", ex, err)
 	}
-	if ex, _ = l.Exhausted(ctx, []core.AccountRef{ref}, "opus", "s1"); ex[6] {
+	if ex, _ = l.ExhaustedNow(ctx, []core.AccountRef{ref}, "opus", "s1"); ex[6] {
 		t.Fatal("precheck refused the bound session")
 	}
 	if ex, _ = l.Exhausted(ctx, []core.AccountRef{ref}, "opus", ""); ex[6] {
@@ -187,7 +187,7 @@ func TestLimiterSessionWindows(t *testing.T) {
 	if ok, _ := l.TryHit(ctx, ref, "opus", "s2"); ok {
 		t.Fatal("the list's 10 minutes ignored")
 	}
-	if ex, _ := l.Exhausted(ctx, []core.AccountRef{ref}, "opus", "s1"); ex[3] {
+	if ex, _ := l.ExhaustedNow(ctx, []core.AccountRef{ref}, "opus", "s1"); ex[3] {
 		t.Fatal("s1 is held by the list for 10 minutes")
 	}
 	u, err := l.Usage(ctx, []core.AccountRef{ref})

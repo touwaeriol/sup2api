@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"time"
 
+	"github.com/shopspring/decimal"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
+	"github.com/Sub2API-Devs/sup2api/next/sdk/manifest"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/core"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/tokenizer"
 	"github.com/Sub2API-Devs/sup2api/next/server/internal/usagerules"
@@ -19,7 +22,10 @@ import (
 // pluginPromptBytes caps the prompt text a plugin estimator is given (CONTRACTS
 // §63): an estimate needs no more, and it keeps the EstimateUsage call small. It
 // cuts a derived copy only; the request itself is not refused.
-const pluginPromptBytes = 1 << 20
+const (
+	pluginPromptBytes    = 1 << 20
+	prechargeGateTimeout = 15 * time.Second
+)
 
 // localTokenizerEstimate is the fallback estimate when the plugin does not
 // implement EstimateUsage (or the endpoint has none): the local tokenizer
@@ -32,9 +38,28 @@ func localTokenizerEstimate(ctx context.Context, prompt string, floor int64) (*p
 	return &pluginv1.UsageReport{Tokens: &pluginv1.UsageTokens{InputTokens: max(n, floor)}}, nil
 }
 
+// outputReserve is the output an estimate counts at least. A reserve that
+// cannot be read counts as none and does not refuse the request.
+func (c *call) outputReserve(ctx context.Context, gate core.BalanceGate) int64 {
+	reserve, err := gate.OutputReserveTokens(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "gateway: read output reserve, reserving none", "request_id", c.rid, "err", err)
+		return 0
+	}
+	return max(reserve, 0)
+}
+
+func (c *call) effectiveUsageRules() manifest.UsageRules {
+	if c.ep.Usage != nil {
+		return *c.ep.Usage
+	}
+	return c.pf.Usage
+}
+
 // precharge runs only after billing type admission and before scheduling.
 // The plugin reports units; the core owns the price snapshot and ledger.
-func (c *call) precharge(ctx context.Context) error {
+// balance is what the request was admitted on so far.
+func (c *call) precharge(ctx context.Context, balance decimal.Decimal) error {
 	gate := c.g.d.Balance
 	if gate == nil {
 		return errors.New("billing precharger unavailable")
@@ -43,9 +68,9 @@ func (c *call) precharge(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	fields := usageRequestFields(c.ep.UsageRequestFields, c.body)
 	var report *pluginv1.UsageReport
 	if pb, exists := c.gen.Platform(c.platform); exists && pb.Client != nil {
+		fields := usageRequestFields(c.ep.UsageRequestFields, c.body)
 		// The local tokenizer counts the prompt up to tokenizer.MaxTextBytes.
 		prompt := c.promptText(tokenizer.MaxTextBytes)
 		in := &pluginv1.EstimateUsageRequest{Meta: c.meta(), Fields: fields, PreConsumeTokens: floor, Prompt: truncateUTF8(prompt, pluginPromptBytes)}
@@ -77,12 +102,7 @@ func (c *call) precharge(ctx context.Context) error {
 		if c.ep.TaskSubmit() {
 			return errors.New("task estimator unavailable")
 		}
-		// Built-in platforms count locally; run() may already have done it
-		// off the request path (prompt_count.go).
-		report, err = c.localPromptEstimate(ctx, floor)
-		if err != nil {
-			return err
-		}
+		return c.prechargeLocal(ctx, gate, balance, floor)
 	}
 	if report == nil || report.Reserve != nil {
 		return errors.New("invalid pre-upstream estimate")
@@ -95,14 +115,7 @@ func (c *call) precharge(ctx context.Context) error {
 	}
 
 	// Reserve output tokens to prevent concurrent overdraft (CONTRACTS §25.8)
-	outputReserve := int64(0)
-	if bg, ok := gate.(interface {
-		OutputReserveTokens(context.Context) (int64, error)
-	}); ok {
-		if reserve, err := bg.OutputReserveTokens(ctx); err == nil && reserve > 0 {
-			outputReserve = reserve
-		}
-	}
+	outputReserve := c.outputReserve(ctx, gate)
 
 	rec := *c.rec
 	rec.Tokens = usagerules.Tokens(
@@ -112,10 +125,7 @@ func (c *call) precharge(ctx context.Context) error {
 		t.GetCacheCreationTokens(),
 		t.GetCacheCreation_1HTokens(),
 	)
-	rules := c.pf.Usage
-	if c.ep.Usage != nil {
-		rules = *c.ep.Usage
-	}
+	rules := c.effectiveUsageRules()
 	rec.UsageSemantics = rules.Semantics
 	rec.Additional = c.estimatedAdditional(rec.Tokens, rules.Semantics)
 	rec.Metrics = map[string]any{}
@@ -133,13 +143,64 @@ func (c *call) precharge(ctx context.Context) error {
 		}
 		rec.Metrics[key] = value
 	}
-	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	return c.commitGatePrecharge(ctx, gate, &rec, balance, floor, false)
+}
+
+func (c *call) commitGatePrecharge(ctx context.Context, gate core.BalanceGate, rec *core.UsageRecord, balance decimal.Decimal, floor int64, lazyPrompt bool) error {
+	pctx, cancel := context.WithTimeout(ctx, prechargeGateTimeout)
 	defer cancel()
-	if err := gate.Precharge(pctx, &rec); err != nil {
+	if err := gate.Precharge(pctx, rec, balance); err != nil {
 		return err
 	}
-	c.precharged = &prechargeEstimate{tokens: rec.Tokens, semantics: rec.UsageSemantics, additional: rec.Additional, metrics: rec.Metrics}
+	c.precharged = &prechargeEstimate{
+		tokens:     rec.Tokens,
+		semantics:  rec.UsageSemantics,
+		additional: rec.Additional,
+		metrics:    rec.Metrics,
+		lazyPrompt: lazyPrompt,
+		floor:      floor,
+	}
 	return nil
+}
+
+// prechargeLocal admits a built-in platform request against its byte-length
+// token upper bound first (skipping hot-path BPE tokenization whenever the
+// user's balance covers the upper bound), falling back to exact BPE counting
+// only when the upper-bound quote hits ErrInsufficientBalance.
+func (c *call) prechargeLocal(ctx context.Context, gate core.BalanceGate, balance decimal.Decimal, floor int64) error {
+	outputReserve := c.outputReserve(ctx, gate)
+	rules := c.effectiveUsageRules()
+	upperBytes := c.promptByteUpperBound(tokenizer.MaxTextBytes)
+	upperInput := max(upperBytes, floor)
+	if !core.ValidTokenCount(upperInput) || !core.ValidTokenCount(outputReserve) {
+		return errors.New("invalid estimated token count")
+	}
+	lazy := upperBytes > floor
+
+	rec := *c.rec
+	rec.Tokens = usagerules.Tokens(upperInput, outputReserve, 0, 0, 0)
+	rec.UsageSemantics = rules.Semantics
+	rec.Additional = c.estimatedAdditional(rec.Tokens, rules.Semantics)
+	rec.Metrics = map[string]any{}
+
+	err := c.commitGatePrecharge(ctx, gate, &rec, balance, floor, lazy)
+	if err == nil || !lazy || core.AsError(err).Code != core.ErrInsufficientBalance.Code || c.perRequestOnly() {
+		return err
+	}
+	report, exactErr := localTokenizerEstimate(ctx, c.promptText(tokenizer.MaxTextBytes), floor)
+	if exactErr != nil {
+		return exactErr
+	}
+	exactInput := report.GetTokens().GetInputTokens()
+	if !core.ValidTokenCount(exactInput) {
+		return errors.New("invalid estimated token count")
+	}
+	if exactInput >= upperInput {
+		return err
+	}
+	rec.Tokens = usagerules.Tokens(exactInput, outputReserve, 0, 0, 0)
+	rec.Additional = c.estimatedAdditional(rec.Tokens, rules.Semantics)
+	return c.commitGatePrecharge(ctx, gate, &rec, balance, floor, false)
 }
 
 // prechargeEstimate is the estimate the request was admitted on: the usage a
@@ -150,4 +211,6 @@ type prechargeEstimate struct {
 	semantics  string
 	additional []core.PricedUsage
 	metrics    map[string]any
+	lazyPrompt bool
+	floor      int64
 }

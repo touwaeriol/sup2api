@@ -12,6 +12,8 @@ import (
 // CASOptions configures optional behaviors for CASUpdateJSON.
 type CASOptions[T any] struct {
 	BackendOnly      bool
+	InitialKnown     bool
+	InitialRaw       []byte
 	MaxRetries       int
 	BroadcastEvent   string
 	BroadcastAcctID  int64
@@ -116,7 +118,7 @@ func (r *casJSONRunner[T]) cacheVerified(raw []byte, found bool, expectedSeq uin
 	r.store.mu.Unlock()
 }
 
-// CASUpdateJSON atomically mutates a JSON document at key via ioMu-serialized
+// CASUpdateJSON atomically mutates a JSON document at key via per-key shard-locked
 // KVCompareAndSwap retries (default 24 jittered 1..4ms attempts), NEVER staging
 // CAS keys into dirty. On retry exhaustion or error (!committed), it returns
 // the unmarshaled latest authoritative res.Current from backend (falling back
@@ -152,11 +154,21 @@ func CASUpdateJSON[T any](
 		fallbackTTL = ttl
 	}
 
-	initialRaw, curFound, readErr := s.ReadBackendOnlyWithErr(ctx, key)
+	initialRaw, curFound, readErr := s.resolveCASInitial(ctx, key, opts.InitialKnown, opts.InitialRaw)
 	if readErr != nil {
 		return runner.onOutage(ctx, fallbackTTL, readErr)
 	}
-	return runner.runRetryLoop(ctx, retries, fallbackTTL, initialRaw, curFound, beforeSeq)
+	return runner.runRetryLoop(ctx, retries, fallbackTTL, initialRaw, curFound, !opts.InitialKnown, beforeSeq)
+}
+
+func (s *Store) resolveCASInitial(ctx context.Context, key string, initialKnown bool, initialRaw []byte) ([]byte, bool, error) {
+	if initialKnown {
+		if len(initialRaw) > 0 {
+			return initialRaw, true, nil
+		}
+		return nil, false, nil
+	}
+	return s.ReadBackendOnlyWithErr(ctx, key)
 }
 
 func (r *casJSONRunner[T]) runRetryLoop(
@@ -164,7 +176,7 @@ func (r *casJSONRunner[T]) runRetryLoop(
 	retries int,
 	fallbackTTL time.Duration,
 	initialRaw []byte,
-	curFound bool,
+	curFound, fromBackend bool,
 	beforeSeq uint64,
 ) (T, bool, error) {
 	curRaw := initialRaw
@@ -176,7 +188,9 @@ func (r *casJSONRunner[T]) runRetryLoop(
 			return r.decodeAuth(curRaw, initialRaw), false, merr
 		}
 		if !changed {
-			r.cacheVerified(curRaw, curFound, beforeSeq)
+			if fromBackend {
+				r.cacheVerified(curRaw, curFound, beforeSeq)
+			}
 			return candidate, false, nil
 		}
 		encoded, merr := r.encodeChecked(&candidate)
@@ -207,18 +221,32 @@ func (r *casJSONRunner[T]) runRetryLoop(
 			}
 			return r.decodeAuth(curRaw, initialRaw), false, casErr
 		}
-		beforeSeq, curFound, curRaw = preSeq, res.Found && len(res.Current) > 0, res.Current
+		beforeSeq, curFound, curRaw, fromBackend = preSeq, res.Found && len(res.Current) > 0, res.Current, true
 		if attempt+1 < retries && !sleepWithContext(ctx, jitterBackoff()) {
 			r.cacheVerified(curRaw, curFound, beforeSeq)
 			return r.decodeAuth(curRaw, initialRaw), false, ctx.Err()
 		}
 	}
-	r.cacheVerified(curRaw, curFound, beforeSeq)
+	if fromBackend {
+		r.cacheVerified(curRaw, curFound, beforeSeq)
+	}
 	return r.decodeAuth(curRaw, initialRaw), false, ErrCASExhausted
 }
 
-// ClaimOrUpdateRawCAS executes an ioMu-serialized raw byte Compare-And-Swap loop ([P2] F-13).
+// ClaimOrUpdateRawCAS executes a per-key shard-locked raw byte Compare-And-Swap loop ([P2] F-13).
 func (s *Store) ClaimOrUpdateRawCAS(ctx context.Context, key string, ttl time.Duration, step func(cur []byte) (next []byte, deleteKey, abort bool)) ([]byte, bool, error) {
+	return s.ClaimOrUpdateRawCASWithInitial(ctx, key, ttl, false, nil, step)
+}
+
+// ClaimOrUpdateRawCASWithInitial executes ClaimOrUpdateRawCAS, skipping the initial KV.Get when initialKnown is true.
+func (s *Store) ClaimOrUpdateRawCASWithInitial(
+	ctx context.Context,
+	key string,
+	ttl time.Duration,
+	initialKnown bool,
+	initialRaw []byte,
+	step func(cur []byte) (next []byte, deleteKey, abort bool),
+) ([]byte, bool, error) {
 	if step == nil || key == "" {
 		return nil, false, nil
 	}
@@ -238,7 +266,7 @@ func (s *Store) ClaimOrUpdateRawCAS(ctx context.Context, key string, ttl time.Du
 			return append([]byte(nil), next...), true, nil
 		}
 	}
-	curRaw, curFound, err := s.ReadBackendOnlyWithErr(ctx, key)
+	curRaw, curFound, err := s.resolveCASInitial(ctx, key, initialKnown, initialRaw)
 	if err != nil {
 		return nil, false, err
 	}
@@ -286,7 +314,7 @@ func (s *Store) ClaimOrUpdateRawCAS(ctx context.Context, key string, ttl time.Du
 	return append([]byte(nil), curRaw...), false, ErrCASExhausted
 }
 
-// CASDeleteIf conditionally deletes key under ioMu only when key exists and pred(cur) holds ([P2] F-13).
+// CASDeleteIf conditionally deletes key under its per-key shard lock only when key exists and pred(cur) holds ([P2] F-13).
 func (s *Store) CASDeleteIf(ctx context.Context, key string, pred func(cur []byte) bool) (deleted bool, err error) {
 	if pred == nil {
 		return false, nil
@@ -301,8 +329,8 @@ func (s *Store) CASDeleteIf(ctx context.Context, key string, pred func(cur []byt
 }
 
 func (s *Store) execFencedCAS(ctx context.Context, key string, req pluginsdk.KVCASRequest, rev uint64, backendOnly bool) (pluginsdk.KVCASResult, uint64, error) {
-	s.ioMu.Lock()
-	defer s.ioMu.Unlock()
+	unlock := s.lockKey(key)
+	defer unlock()
 	s.mu.RLock()
 	preSeq := s.keySeq[key]
 	s.mu.RUnlock()

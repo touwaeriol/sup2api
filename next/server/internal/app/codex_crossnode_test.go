@@ -631,10 +631,10 @@ func TestCodexFullStackMultiNodeTelemetryAndWSParity(t *testing.T) {
 			t.Fatalf("step 3 (node 1) X-Codex-Turn-State=%q, want %q", got, codexWireTurnState(step2Idx))
 		}
 
-		// Verify ONE aggregated codex_turn_event (sampling_request_count == 3, shell_command_count == 1,
-		// dynamic_tool_call_count == 0, total_tool_call_count == 1, 80+ keys, codex_turn_source == null,
-		// rpc_transport == "websocket") emitted LAST after codex_command_execution_event,
-		// codex_thread_initialized (is_worktree == null), and ZERO codex_dynamic_tool_call_event!
+		// Verify ONE aggregated codex_turn_event (sampling_request_count == 2 with pure foreign tool step folded,
+		// shell_command_count == 1, dynamic_tool_call_count == 0, total_tool_call_count == 1, total_tokens == 126,
+		// 80+ keys, codex_turn_source == null, rpc_transport == "websocket") emitted LAST after
+		// codex_command_execution_event, codex_thread_initialized (is_worktree == null), and ZERO codex_dynamic_tool_call_event!
 		var matchedTurnEvents []gjson.Result
 		var matchedThreadInit gjson.Result
 		var sawThreadInit, sawCmdBeforeTurn bool
@@ -688,8 +688,9 @@ func TestCodexFullStackMultiNodeTelemetryAndWSParity(t *testing.T) {
 			t.Fatalf("expected codex_thread_initialized is_worktree: null, got %s", matchedThreadInit.Get("is_worktree").Raw)
 		}
 		ep := matchedTurnEvents[0]
-		if ep.Get("sampling_request_count").Int() != 3 {
-			t.Fatalf("expected sampling_request_count=3 across nodes, got %d in %s", ep.Get("sampling_request_count").Int(), ep.Raw)
+		if ep.Get("sampling_request_count").Int() != 2 || ep.Get("total_tokens").Int() != 126 {
+			t.Fatalf("expected folded sampling_request_count=2 and total_tokens=126 across nodes, got count=%d tokens=%d in %s",
+				ep.Get("sampling_request_count").Int(), ep.Get("total_tokens").Int(), ep.Raw)
 		}
 		if ep.Get("shell_command_count").Int() != 1 || ep.Get("dynamic_tool_call_count").Int() != 0 || ep.Get("total_tool_call_count").Int() != 1 {
 			t.Fatalf("expected shell_command_count=1, dynamic_tool_call_count=0, total_tool_call_count=1, got %s", ep.Raw)
@@ -1346,7 +1347,8 @@ func TestCodexFullStackMultiNodeTelemetryAndWSParity(t *testing.T) {
 			}
 		}
 
-		// Verify all 8 upstream probe calls shared ONE deterministic (Session-Id, Thread-Id, turn_id)!
+		// Verify all 8 upstream probe calls read-only borrowed the live (Session-Id, root_turn_id)
+		// with distinct real-time UUIDv7 turn_ids, analytics_enabled=true, and injected Linux <environment_context>!
 		up.mu.Lock()
 		probeCalls := append([]recordedCodexWireCall(nil), up.httpCalls[probeStartIdx:]...)
 		up.mu.Unlock()
@@ -1354,16 +1356,28 @@ func TestCodexFullStackMultiNodeTelemetryAndWSParity(t *testing.T) {
 			t.Fatalf("expected %d upstream probe calls, got %d", nProbes, len(probeCalls))
 		}
 		probeSessionID := probeCalls[0].Headers.Get("Session-Id")
-		probeTurnID := gjson.Get(probeCalls[0].Headers.Get("X-Codex-Turn-Metadata"), "turn_id").String()
+		probeRootTurnID := gjson.Get(probeCalls[0].Headers.Get("X-Codex-Turn-Metadata"), "root_turn_id").String()
+		seenProbeTurns := make(map[string]bool, nProbes)
+		failedProbeTurns := make(map[string]bool, 2)
 		for i, pc := range probeCalls {
 			tm := gjson.Parse(pc.Headers.Get("X-Codex-Turn-Metadata"))
-			if pc.Headers.Get("Session-Id") != probeSessionID ||
-				tm.Get("turn_id").String() != probeTurnID ||
-				tm.Get("root_turn_id").String() != probeTurnID ||
-				tm.Get("parent_turn_id").String() != "" {
-				t.Fatalf("probe call %d non-deterministic lineage: session=%q (want %q), tm=%s",
-					i, pc.Headers.Get("Session-Id"), probeSessionID, tm.Raw)
+			tu := tm.Get("turn_id").String()
+			seenProbeTurns[tu] = true
+			if bytes.Contains(pc.Body, []byte("probe-529")) {
+				failedProbeTurns[tu] = true
 			}
+			if pc.Headers.Get("Session-Id") != probeSessionID ||
+				tm.Get("root_turn_id").String() != probeRootTurnID ||
+				tm.Get("parent_turn_id").String() == "" ||
+				tu == "" || tu == probeRootTurnID ||
+				!tm.Get("analytics_enabled").Bool() ||
+				!bytes.Contains(pc.Body, []byte("<environment_context>")) {
+				t.Fatalf("probe call %d read-only borrow / env_context lineage mismatch: session=%q (want %q), tm=%s body=%s",
+					i, pc.Headers.Get("Session-Id"), probeSessionID, tm.Raw, pc.Body)
+			}
+		}
+		if len(seenProbeTurns) != nProbes {
+			t.Fatalf("expected %d distinct monotonic UUIDv7 probe turn_ids, got %d: %v", nProbes, len(seenProbeTurns), seenProbeTurns)
 		}
 
 		// Verify 0% cli:pool mutation/eviction!
@@ -1399,8 +1413,17 @@ func TestCodexFullStackMultiNodeTelemetryAndWSParity(t *testing.T) {
 			t.Fatalf("529 probe evicted Cloudflare/LB cookies! Cookie=%q", afterCookie)
 		}
 		for _, tc := range tSnap {
-			if tc.Path == "/backend-api/codex/analytics-events/events" && bytes.Contains(tc.Body, []byte(probeTurnID)) {
-				t.Fatalf("ProbeAccountModel leaked telemetry event for probe turn %s: %s", probeTurnID, tc.Body)
+			if tc.Path != "/backend-api/codex/analytics-events/events" {
+				continue
+			}
+			for _, ev := range gjson.GetBytes(tc.Body, "events").Array() {
+				tu := ev.Get("event_params.turn_id").String()
+				if failedProbeTurns[tu] {
+					t.Fatalf("failed 529 ProbeAccountModel must not emit codex_turn_event for turn %s: %s", tu, ev.Raw)
+				}
+				if seenProbeTurns[tu] && ev.Get("event_type").String() == "codex_thread_initialized" {
+					t.Fatalf("ProbeAccountModel must never emit codex_thread_initialized: %s", ev.Raw)
+				}
 			}
 		}
 	})

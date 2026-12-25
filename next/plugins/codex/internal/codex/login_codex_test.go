@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/persona"
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
 )
 
@@ -107,9 +108,10 @@ func TestCodexExchange(t *testing.T) {
 		t.Fatalf("expected UUIDv4 installation_id on authorization, got %+v", out.Credentials)
 	}
 	want := Credentials{AccessToken: "at-1", RefreshToken: "rt-1", IDToken: tok, ExpiresAt: testNow.Unix() + 3600,
-		Email: "me@example.com", PlanType: "plus", ChatGPTAccountID: "acct-1", InstallationID: out.Credentials.InstallationID}
-	if out.Credentials != want {
-		t.Fatalf("credentials = %+v", out.Credentials)
+		Email: "me@example.com", PlanType: "plus", ChatGPTAccountID: "acct-1", InstallationID: out.Credentials.InstallationID,
+		UserAgent: persona.DeterministicLinuxUserAgent(out.Credentials.InstallationID), Originator: Originator}
+	if out.Credentials != want || !isLinuxUserAgent(out.Credentials.UserAgent) {
+		t.Fatalf("credentials = %+v, want %+v", out.Credentials, want)
 	}
 	// The verifier sent is the one behind the challenge.
 	form, _ := url.ParseQuery(iss.lastBody(pathOAuthToken))
@@ -135,8 +137,10 @@ func TestCodexExchange(t *testing.T) {
 	}
 	var outInst CodexExchangeResponse
 	mustData(t, rInst.GetBody(), &outInst)
-	if outInst.Credentials.InstallationID != customInst {
-		t.Fatalf("expected custom installation_id %q to be preserved, got %q", customInst, outInst.Credentials.InstallationID)
+	if outInst.Credentials.InstallationID != customInst ||
+		outInst.Credentials.UserAgent != persona.DeterministicLinuxUserAgent(customInst) ||
+		!isLinuxUserAgent(outInst.Credentials.UserAgent) {
+		t.Fatalf("expected custom installation_id %q and deterministic Linux UA preserved, got %+v", customInst, outInst.Credentials)
 	}
 	if rBadInst := h.Do("POST", "/auth/codex/exchange", nil, map[string]string{
 		"proxy_ticket":    testTicket,

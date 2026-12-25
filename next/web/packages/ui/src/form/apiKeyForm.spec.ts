@@ -227,4 +227,31 @@ describe('createApiKeyForm: the anthropic form', () => {
     }
     expect(verdicts).toEqual([false, true, false, false])
   })
+
+  it('a switch with defaultOn shows an absent key as on, on new and saved accounts, and writes only what the user toggles', async () => {
+    const Form = createApiKeyForm({
+      countTokens: true,
+      extra: [
+        { key: 'on', kind: 'switch', label: () => 'On', defaultOn: true },
+        { key: 'off', kind: 'switch', label: () => 'Off' }
+      ]
+    })
+    const states = (w: ReturnType<typeof editor>['w']) => w.findAll('[role="switch"]').map((s) => s.attributes('aria-checked'))
+    for (const mode of ['create', 'edit'] as const) {
+      const { w, credentials } = editor(Form, { mode, modelValue: { api_key: 'k' } })
+      await flushPromises()
+      expect(w.findAll('label').map((l) => l.text()).filter(Boolean)).toEqual(['API key*', 'Base URL', 'Support count_tokens', 'On', 'Off'])
+      expect(w.text()).toContain('Turn off when the upstream does not implement this endpoint.')
+      expect(states(w)).toEqual(['true', 'true', 'false'])
+      expect(credentials.value).toEqual({ api_key: 'k' })
+      await w.findAll('[role="switch"]')[0].trigger('click')
+      expect(credentials.value).toEqual({ api_key: 'k', count_tokens: false })
+      expect(states(w)).toEqual(['false', 'true', 'false'])
+      await w.findAll('[role="switch"]')[0].trigger('click')
+      expect(credentials.value).toEqual({ api_key: 'k', count_tokens: true })
+    }
+    const stored = editor(Form, { mode: 'edit', modelValue: { api_key: 'k', on: false } })
+    await flushPromises()
+    expect(states(stored.w)).toEqual(['true', 'false', 'false'])
+  })
 })

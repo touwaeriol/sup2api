@@ -190,9 +190,13 @@ func rewriteStringInput(src []byte, input gjson.Result, leadDevs [][]byte, ids T
 	if len(rawStrLiteral) <= 1024 && strings.TrimSpace(input.Str) == "" {
 		return joinJSONArray(leadDevs)
 	}
+	cleanedText := scrubUserText(input.Str, ids.NowMs)
+	if cleanedText != input.Str {
+		rawStrLiteral = marshalJSONNoEscape(cleanedText)
+	}
 	itemTsMs := threadItemTimestampMs(ids, 0)
-	userID := "msg_input_" + SaltedEntityUUIDv7(ids.Salt, ids.ApiKeyID, "msg_input:0:"+bodyDigestSeed(rawStrLiteral), itemTsMs, ids.NowMs)
-	userItem := rawTextMessageItemWithID("user", rawStrLiteral, input.Str, userID, firstTurnID, itemTsMs, responsesLite)
+	userID := "msg_" + SaltedEntityUUIDv7(ids.Salt, ids.ApiKeyID, "msg_user:0:"+bodyDigestSeed(rawStrLiteral), itemTsMs, ids.NowMs)
+	userItem := rawTextMessageItemWithID("user", rawStrLiteral, cleanedText, userID, firstTurnID, itemTsMs, responsesLite)
 	return joinJSONArray(collectNonEmptyItems(append(slices.Clone(leadDevs), userItem)...))
 }
 
@@ -246,7 +250,9 @@ func rewriteArrayInput(
 			elemTurn = perElemTurnID[idx]
 		}
 		editedElem := rewriteOneInputObject(sliceOfResult(src, elem), idx, elemTurn, ids, responsesLite, emulateClient, profile, mappableCallIDs)
-		outItems = append(outItems, editedElem)
+		if len(editedElem) > 0 {
+			outItems = append(outItems, editedElem)
+		}
 		if idx == 0 && insertDevAfterFirstAT {
 			outItems = append(outItems, devPrefix)
 		}

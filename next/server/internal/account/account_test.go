@@ -308,8 +308,9 @@ func (g *fakeGen) Subscriptions() []core.SubscriptionBinding        { return nil
 func (g *fakeGen) ReadAsset(string, string) ([]byte, string, error) { return nil, "", core.ErrNotFound }
 
 type fakeRegistry struct {
-	mu  sync.Mutex
-	gen core.Generation
+	mu        sync.Mutex
+	gen       core.Generation
+	listeners []func(core.Generation)
 }
 
 func (r *fakeRegistry) Current() core.Generation {
@@ -322,7 +323,20 @@ func (r *fakeRegistry) set(g core.Generation) {
 	r.gen = g
 	r.mu.Unlock()
 }
-func (r *fakeRegistry) OnChange(func(core.Generation)) func() { return func() {} }
+func (r *fakeRegistry) OnChange(fn func(core.Generation)) func() {
+	r.mu.Lock()
+	r.listeners = append(r.listeners, fn)
+	r.mu.Unlock()
+	return func() {}
+}
+
+// publish is set followed by the listeners, as a plugin switch does.
+func (r *fakeRegistry) publish(g core.Generation) {
+	r.set(g)
+	for _, fn := range r.listeners {
+		fn(g)
+	}
+}
 
 // dbEvents writes events into the outbox table inside the caller's tx.
 type dbEvents struct{}
@@ -481,18 +495,20 @@ func testGen(plat core.PlatformPlugin) *fakeGen {
 			Plugin: anthropic,
 			Type: manifest.AccountType{ID: "apikey", Label: manifest.LocalizedText{"en": "API Key", "zh": "API Key"},
 				Form: manifest.Form{Mode: "native", Component: "AnthropicKeyForm"}, SensitiveFields: []string{"api_key"},
-				SettingsFields:  []string{"base_url"},
+				SettingsFields:  []string{"base_url", "count_tokens"},
 				GuardedSettings: []manifest.GuardedSetting{{Field: "base_url", Allowed: []string{officialBaseURL}}},
 				UpstreamFields:  []string{"base_url"},
-				Platforms:       []manifest.AccountPlatform{{Platform: "anthropic", Answer: manifest.AnswerPassthrough}}},
+				Platforms: []manifest.AccountPlatform{{Platform: "anthropic", Answer: manifest.AnswerPassthrough,
+					ProtocolSwitches: map[string]string{"anthropic.count_tokens": "count_tokens"}}}},
 			Client: plat,
 		}, {
 			Plugin: relay,
 			Type: manifest.AccountType{ID: "relay_key", Label: manifest.LocalizedText{"en": "Relay key"},
 				Form: manifest.Form{Mode: "native", Component: "RelayKeyForm"}, SensitiveFields: []string{"api_key"},
-				SettingsFields: []string{"base_url"},
+				SettingsFields: []string{"base_url", "forward_counts"},
 				UpstreamFields: []string{"base_url"},
-				Platforms:      []manifest.AccountPlatform{{Platform: "anthropic", Answer: manifest.AnswerPassthrough}, {Platform: "ghost"}}},
+				Platforms: []manifest.AccountPlatform{{Platform: "anthropic", Answer: manifest.AnswerPassthrough,
+					ProtocolSwitches: map[string]string{"anthropic.count_tokens": "forward_counts"}}, {Platform: "ghost"}}},
 			Client: plat,
 		}, {
 			Plugin: video,
@@ -1138,8 +1154,13 @@ func TestAccountLifecycle(t *testing.T) {
 	}
 
 	// Delete.
+	e.mr.Set(cooldownKey(id), "1")
+	keepCooldowns(t, e.svc, id)
 	if code, _ = e.do("DELETE", fmt.Sprintf("/accounts/%d", id), nil); code != 204 {
 		t.Fatalf("delete: %d", code)
+	}
+	if sharedCooldowns(t, e.svc, id)[0] {
+		t.Fatal("the node still shares the cooldown of a deleted account")
 	}
 	if code, _ = e.do("GET", fmt.Sprintf("/accounts/%d", id), nil); code != 404 {
 		t.Fatalf("get deleted: %d", code)

@@ -281,6 +281,9 @@ func (m credMap) agentError() (k, code, msg string) {
 		if !paramoverride.ValidHeaderValue(v) {
 			return k, "pattern", k + " must not contain control characters / " + k + " 不能包含控制字符"
 		}
+		if k == "user_agent" && persona.ExplicitUserAgent(v) != "" && !codexprim.IsLinuxUserAgent(v) {
+			return k, "linux_only", persona.LinuxOnlyUserAgentMessage
+		}
 	}
 	return "", "", ""
 }

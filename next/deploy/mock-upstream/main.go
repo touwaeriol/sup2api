@@ -69,7 +69,10 @@
 //  1. request headers x-mock-status / x-mock-delay-ms / x-mock-usage
 //  2. a /__control rule for the request's API key (optionally limited to N uses)
 //  3. markers inside the API key itself: "...-status-429", "...-delay-500"
-//  4. body metadata.mock_status / metadata.mock_delay_ms
+//  4. body metadata.mock_status / metadata.mock_delay_ms / metadata.mock_chunk_delay_ms (pause
+//     between SSE events) / metadata.mock_chunks (words of the text, one delta each)
+//
+// GET /__inflight reports the running and peak requests per upstream key (inflight.go).
 //
 // Errors use the format of the endpoint's API (Anthropic, OpenAI or Google).
 // The core only forwards whitelisted client headers to the upstream, so tests
@@ -182,6 +185,8 @@ type server struct {
 	tunnels *tunnelListener
 	// flood is the progress of the last flood of POST /lines (lines.go).
 	flood linesProgress
+	// inflight counts running requests per upstream key (inflight.go).
+	inflight *inflight
 }
 
 func main() {
@@ -205,7 +210,7 @@ func main() {
 }
 
 func newServer() *server {
-	return &server{rules: map[string]*controlRule{}, devicePolled: map[string]bool{}}
+	return &server{rules: map[string]*controlRule{}, devicePolled: map[string]bool{}, inflight: newInflight()}
 }
 
 func (s *server) handler() http.Handler {
@@ -237,16 +242,19 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /__control", s.listRules)
 	mux.HandleFunc("POST /__control", s.setRule)
 	mux.HandleFunc("DELETE /__control", s.clearRules)
+	mux.HandleFunc("GET /__inflight", s.inflight.get)
+	mux.HandleFunc("DELETE /__inflight", s.inflight.reset)
 	mux.HandleFunc("/__webhook/", s.webhook)
 	s.openAIAuthRoutes(mux)
 	s.codexRoutes(mux)
 	s.codexWhamRoutes(mux)
+	api := s.inflight.track(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodConnect {
 			s.connect(w, r)
 			return
 		}
-		mux.ServeHTTP(w, r)
+		api.ServeHTTP(w, r)
 	})
 }
 
@@ -400,6 +408,12 @@ func applyBodyMeta(meta map[string]any, b *behaviour) {
 	}
 	if v, ok := meta["mock_delay_ms"].(float64); ok {
 		b.delay = time.Duration(v) * time.Millisecond
+	}
+	if v, ok := meta["mock_chunk_delay_ms"].(float64); ok {
+		b.chunkDelay = time.Duration(v) * time.Millisecond
+	}
+	if v, ok := meta["mock_chunks"].(float64); ok && v > 0 && v <= 10000 {
+		b.text = strings.TrimSpace(strings.Repeat("word ", int(v)))
 	}
 }
 

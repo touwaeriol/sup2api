@@ -140,7 +140,7 @@ func TestF04SoftRefreshBatchPrefetchesMetaAndReasoningInSingleRPC(t *testing.T) 
 	// BackfillReasoningContext now hits refreshed L1 with ZERO extra KV Get RPC!
 	getsBeforeBackfill := ckv.getCalls.Load()
 	body := []byte(`{"model":"gpt-5","input":[{"type":"function_call","call_id":"call_peer_1","name":"shell","arguments":"{}"}]}`)
-	patched := mgrA.BackfillReasoningContext(ctx, body, acctID, thr, []string{"call_peer_1"}, nil)
+	patched := mgrA.BackfillReasoningContext(ctx, body, acctID, thr, false, []string{"call_peer_1"}, nil)
 	if ckv.getCalls.Load() != getsBeforeBackfill {
 		t.Fatalf("expected 0 extra KV Get calls during BackfillReasoningContext after F-04 prefetch")
 	}

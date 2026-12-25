@@ -258,6 +258,48 @@ func statsPrefix(namespace string, id int64) string {
 
 func statsMeta(namespace, field string) string { return "stats:observation:" + field + ":" + namespace }
 
+// statsWrite is a sample and the second it counts in.
+type statsWrite struct {
+	sample core.ObservationMetricSample
+	at     int64
+}
+
+func (w statsWrite) queue(ctx context.Context, p redis.Pipeliner) *redis.Cmd {
+	v := w.sample
+	prefix := statsPrefix(v.Namespace, v.AccountID)
+	digest := sha256.Sum256([]byte(v.ID))
+	raw, _ := json.Marshal(v.Metrics)
+	return applyStats.EvalSha(ctx, p, []string{prefix + "event:" + hex.EncodeToString(digest[:]), prefix + "minute:" + strconv.FormatInt(w.at/60, 10)}, w.at, v.Revision, string(raw), statsMaxWindow)
+}
+
+// apply runs applyStats for each write, by digest. A pipeline cannot fall
+// back to EVAL by itself, so when Redis lost the script (a restart, SCRIPT
+// FLUSH) it is loaded and only the writes that did not run are sent again.
+func (s *Stats) apply(ctx context.Context, writes []statsWrite) ([]*redis.Cmd, error) {
+	cmds := make([]*redis.Cmd, len(writes))
+	send := func() error {
+		_, err := s.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+			for i, w := range writes {
+				if cmds[i] == nil || scriptMissing(cmds[i].Err()) {
+					cmds[i] = w.queue(ctx, p)
+				}
+			}
+			return nil
+		})
+		return err
+	}
+	err := send()
+	if !scriptMissing(err) {
+		return cmds, err
+	}
+	if err := applyStats.Load(ctx, s.rdb).Err(); err != nil {
+		return nil, err
+	}
+	return cmds, send()
+}
+
+func scriptMissing(err error) bool { return redis.HasErrorPrefix(err, "NOSCRIPT") }
+
 func (s *Stats) flush(ctx context.Context, samples []core.ObservationMetricSample) error {
 	if s.rdb == nil {
 		return nil
@@ -291,11 +333,7 @@ func (s *Stats) flush(ctx context.Context, samples []core.ObservationMetricSampl
 		}
 		return err
 	}
-	type pendingWrite struct {
-		sample core.ObservationMetricSample
-		at     int64
-	}
-	pending := make([]pendingWrite, 0, len(samples))
+	pending := make([]statsWrite, 0, len(samples))
 	for _, v := range samples {
 		if !validStatsSample(v) {
 			s.MarkObservationGap(v.Namespace)
@@ -311,24 +349,14 @@ func (s *Stats) flush(ctx context.Context, samples []core.ObservationMetricSampl
 		if v.At.IsZero() {
 			at = clock.Unix()
 		}
-		pending = append(pending, pendingWrite{v, min(at, clock.Unix())})
+		pending = append(pending, statsWrite{v, min(at, clock.Unix())})
 	}
 	for pass := 0; len(pending) > 0 && pass < 2; pass++ {
-		cmds := make([]*redis.Cmd, len(pending))
-		_, err = s.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
-			for i, item := range pending {
-				v := item.sample
-				prefix := statsPrefix(v.Namespace, v.AccountID)
-				digest := sha256.Sum256([]byte(v.ID))
-				raw, _ := json.Marshal(v.Metrics)
-				cmds[i] = applyStats.Eval(ctx, p, []string{prefix + "event:" + hex.EncodeToString(digest[:]), prefix + "minute:" + strconv.FormatInt(item.at/60, 10)}, item.at, v.Revision, string(raw), statsMaxWindow)
-			}
-			return nil
-		})
+		cmds, err := s.apply(ctx, pending)
 		if err != nil {
 			return err
 		}
-		retry := make([]pendingWrite, 0)
+		retry := make([]statsWrite, 0)
 		for i, cmd := range cmds {
 			result, err := cmd.Int64Slice()
 			if err != nil {
@@ -338,7 +366,7 @@ func (s *Stats) flush(ctx context.Context, samples []core.ObservationMetricSampl
 				return errors.New("invalid observation statistics result")
 			}
 			if result[0] == -1 {
-				retry = append(retry, pendingWrite{pending[i].sample, result[1]})
+				retry = append(retry, statsWrite{pending[i].sample, result[1]})
 			}
 			if result[0] == -2 {
 				s.MarkObservationGap(pending[i].sample.Namespace)

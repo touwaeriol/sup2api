@@ -204,7 +204,7 @@ func (b *ShardBuffer) FlushLocalShardsAndDirty(ctx context.Context) error {
 }
 
 // ClaimOrUpdateExportedShard conditionally deletes key or writes back any late SubtractExported delta
-// atomically under ioMu via kvstore.ClaimOrUpdateRawCAS ([P2] F-13).
+// atomically under its per-key shard lock via kvstore.ClaimOrUpdateRawCAS ([P2] F-13).
 func (b *ShardBuffer) ClaimOrUpdateExportedShard(ctx context.Context, key string, exported *OtelMinuteShard) {
 	if key == "" || exported == nil {
 		return

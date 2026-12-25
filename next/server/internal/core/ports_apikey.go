@@ -95,10 +95,6 @@ type GroupModelLister interface {
 // KeySlots is the Slots kind of the API keys' requests in flight.
 const KeySlots = "apikey"
 
-// AccountWaitSlots is the Slots kind of the requests queueing for an account
-// (docs/GATEWAY-CONCURRENCY-DESIGN.md §3).
-const AccountWaitSlots = "account-wait"
-
 // RateHold is one admitted request in the rate windows: what it reserved in
 // each set of counters of its subject, until Settle replaces that by what the
 // request really used. At is the Redis time it was admitted at: the
@@ -111,10 +107,11 @@ type RateHold struct {
 }
 
 // RateHoldItem is what a hold reserved in the counters Sub ("" = the
-// subject's own).
+// subject's own), whose sessions are counted over SPMWindow seconds.
 type RateHoldItem struct {
-	Sub    string
-	Tokens int64
+	Sub       string
+	SPMWindow int
+	Tokens    int64
 }
 
 // RateWindows counts requests and tokens of one kind of subject (API keys)

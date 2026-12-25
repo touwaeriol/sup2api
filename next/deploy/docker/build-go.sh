@@ -19,7 +19,7 @@ set -eu
 SRC=$1
 OUT=$2
 KEYS=$3
-VERSION=${VERSION:-0.3.25}
+VERSION=${VERSION:-0.3.30}
 KEY_ID=${SUB2API_DEV_KEY_ID:-sub2api-dev}
 if [ -n "${BUILD_MAX_PROCS:-}" ]; then
   case "$BUILD_MAX_PROCS" in

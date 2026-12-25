@@ -18,6 +18,7 @@
 |---|---|---|
 | 站点地址（`base_url`） | 是 | 站点根地址，如 `https://your-sub2api.example.com`；按填写的保存。地址已以 `/v1` 或 `/v1beta` 结尾时不再重复添加：请求时先去掉这一段（只去一段），再拼各协议和余额查询的完整路径，所以站点本身在 `/v1` 之下时填 `…/v1/v1`；`%2F` 等转义原样保存、原样发出 |
 | API Key（`api_key`） | 是 | 站点的 Key，任意非空字符串（保存时去掉首尾空白）；加密保存 |
+| 支持 count_tokens（`count_tokens`） | 否 | 默认开启。站点没有 `/v1/messages/count_tokens` 时关闭：计数请求改由组内其他账号服务，没有时返回 404；不影响 Messages 和 Gemini `countTokens`（CONTRACTS §176） |
 
 - 地址由运营方填，插件不声明 `guardedSettings`、`externalServices`：转发和余额请求只能发往账号自己的 `base_url` 主机（§112.17）。这是"可自定义上游"的类型：**只有 own 级权限的用户**新建或改地址时需要 `account:relay`（CONTRACTS §21.3.1，与 relay 插件相同）。
 - 默认模型：不写。用"拉取模型"读站点的 `GET /v1/models`（Bearer，取 `data[].id`；旧版对 Claude 分组返回 Anthropic 形状的 `data[]`，同样取得到 id）。旧版对 Gemini 分组的 Key 返回什么形状未核实，拉不到时手填。
@@ -32,7 +33,7 @@
 | gemini | 全部：`generateContent`、`streamGenerateContent`、`countTokens` |
 
 - **上游 Key 能用哪些协议取决于它在站点上所属的分组**，插件看不出来。旧版的规则：Messages / Chat / Responses 对多数分组开放（站内转换）；Embeddings 只给 openai 分组；生图只给 openai、grok 分组（其它 404）；Gemini 原生接口只给 gemini 分组（其它回 400）。
-- 所以按分组收窄：账号编辑器"协议与模型"卡片一选"指定"，只勾这个 Key 真正能用的协议。例：anthropic 分组的 Key 只勾 Messages（计数跟随）；同一站点 gemini 分组的 Key 另建一个账号只勾 Gemini。被绑定排除的协议调度时就不会选到这个账号（§110.4）。
+- 所以按分组收窄：账号编辑器"协议与模型"卡片一选"指定"，只勾这个 Key 真正能用的协议。例：anthropic 分组的 Key 只勾 Messages（计数跟随，站点没有计数接口时在账号上关掉“支持 count_tokens”开关）；同一站点 gemini 分组的 Key 另建一个账号只勾 Gemini。被绑定排除的协议调度时就不会选到这个账号（§110.4）。
 - 上游不支持某个协议时，后果按该协议预设的失败分类（D20）：400 / 404 原样返回客户端、账号不受影响；5xx 换号并短暂冷却；401 / 403 停用账号。
 
 ## 4. 余额

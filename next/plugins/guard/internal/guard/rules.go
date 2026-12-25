@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"regexp/syntax"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"gorm.io/gorm"
@@ -27,9 +29,10 @@ const (
 )
 
 const (
-	maxRules      = 500
-	maxPatternLen = 1000
-	maxNameLen    = 100
+	maxRules        = 500
+	maxPatternLen   = 1000
+	maxNameLen      = 100
+	maxFastLiterals = 16
 )
 
 // Rule is one blocking rule as stored in plg_guard__rules.
@@ -45,24 +48,48 @@ type Rule struct {
 // compiledRule is a rule ready for matching.
 type compiledRule struct {
 	Rule
-	lower string         // keyword, lower-cased
-	re    *regexp.Regexp // regex
+	lower         string         // keyword, lower-cased
+	re            *regexp.Regexp // exact RE2 fallback
+	lowerLiterals []string       // fast path for (?i) ASCII literal / alternation on asciiFoldSafe text
+	lowerRe       *regexp.Regexp // fast path for general (?i) ASCII regex on asciiFoldSafe text
 }
 
 // match returns the byte offset of the first match or -1.
-func (r *compiledRule) match(text, lowerText string) int {
-	if r.re != nil {
-		if loc := r.re.FindStringIndex(text); loc != nil {
-			return loc[0]
-		}
-		return -1
+func (r *compiledRule) match(text, lowerText string, foldSafe bool) int {
+	if r.re == nil {
+		return strings.Index(lowerText, r.lower)
 	}
-	return strings.Index(lowerText, r.lower)
+	if foldSafe && len(r.lowerLiterals) > 0 {
+		return indexFirstLiteral(lowerText, r.lowerLiterals)
+	}
+	re, target := r.re, text
+	if foldSafe && r.lowerRe != nil {
+		re, target = r.lowerRe, lowerText
+	}
+	if loc := re.FindStringIndex(target); loc != nil {
+		return loc[0]
+	}
+	return -1
+}
+
+func indexFirstLiteral(s string, lits []string) int {
+	best := -1
+	for _, lit := range lits {
+		off := strings.Index(s, lit)
+		if off >= 0 && (best < 0 || off < best) {
+			best = off
+		}
+		if best == 0 {
+			return 0
+		}
+	}
+	return best
 }
 
 // ruleSet is an immutable snapshot of the enabled rules.
 type ruleSet struct {
-	rules []*compiledRule
+	rules        []*compiledRule
+	hasFastRegex bool
 }
 
 func compile(rules []Rule) (*ruleSet, error) {
@@ -74,17 +101,347 @@ func compile(rules []Rule) (*ruleSet, error) {
 		cr := &compiledRule{Rule: r}
 		switch r.Kind {
 		case KindRegex:
-			re, err := regexp.Compile(r.Pattern)
-			if err != nil {
+			if err := compileRegex(cr); err != nil {
 				return nil, fmt.Errorf("rule %d: %w", r.ID, err)
 			}
-			cr.re = re
+			if len(cr.lowerLiterals) > 0 || cr.lowerRe != nil {
+				rs.hasFastRegex = true
+			}
 		default:
 			cr.lower = strings.ToLower(r.Pattern)
 		}
 		rs.rules = append(rs.rules, cr)
 	}
 	return rs, nil
+}
+
+// compileRegex compiles cr.re as the exact fallback and, when cr.Pattern is
+// case-insensitive on ASCII letters, prepares cr.lowerLiterals or cr.lowerRe
+// for matching against strings.ToLower(text) when asciiFoldSafe(text) holds.
+func compileRegex(cr *compiledRule) error {
+	re, err := regexp.Compile(cr.Pattern)
+	if err != nil {
+		return err
+	}
+	cr.re = re
+	ast, err := syntax.Parse(cr.Pattern, syntax.Perl)
+	if err != nil || !canLowerASCII(ast) || !hasFoldedASCII(ast) {
+		return nil
+	}
+	if lits, ok := extractLowerLiterals(ast); ok && len(lits) > 0 {
+		cr.lowerLiterals = lits
+		return nil
+	}
+	if lowerRe, err := regexp.Compile(toLowerAST(ast).String()); err == nil {
+		cr.lowerRe = lowerRe
+	}
+	return nil
+}
+
+// asciiFoldSafe reports whether strings.ToLower(text) preserves every byte
+// offset and changes only ASCII 'A'..'Z' (no invalid UTF-8 and no non-ASCII
+// rune that participates in case folding, such as U+017F 'ſ', U+0130 'İ' or
+// U+212A 'K'). Plain ASCII and caseless scripts such as CJK return true.
+func asciiFoldSafe(text string) bool {
+	for i := 0; i < len(text); {
+		if text[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, width := utf8.DecodeRuneInString(text[i:])
+		if r == utf8.RuneError && width == 1 {
+			return false
+		}
+		if unicode.SimpleFold(r) != r || unicode.ToLower(r) != r {
+			return false
+		}
+		i += width
+	}
+	return true
+}
+
+func isASCIILetter(r rune) bool {
+	return ('A' <= r && r <= 'Z') || ('a' <= r && r <= 'z')
+}
+
+func toLowerASCII(r rune) rune {
+	if 'A' <= r && r <= 'Z' {
+		return r + ('a' - 'A')
+	}
+	return r
+}
+
+func isUnreachableInLower(r rune) bool {
+	return ('A' <= r && r <= 'Z') || r == '\u017f' || r == '\u212a'
+}
+
+func inCharClass(r rune, pairs []rune) bool {
+	for i := 0; i+1 < len(pairs); i += 2 {
+		if r < pairs[i] {
+			return false
+		}
+		if r <= pairs[i+1] {
+			return true
+		}
+	}
+	return false
+}
+
+// canLowerASCII reports whether every ASCII letter in re matches
+// case-insensitively and no non-ASCII literal relies on FoldCase.
+func canLowerASCII(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpLiteral:
+		fold := re.Flags&syntax.FoldCase != 0
+		for _, r := range re.Rune {
+			if isASCIILetter(r) && !fold {
+				return false
+			}
+			if r >= utf8.RuneSelf && fold && unicode.SimpleFold(r) != r {
+				return false
+			}
+		}
+		return true
+	case syntax.OpCharClass:
+		for c := rune('a'); c <= 'z'; c++ {
+			if inCharClass(c, re.Rune) != inCharClass(c-('a'-'A'), re.Rune) {
+				return false
+			}
+		}
+		return true
+	default:
+		for _, sub := range re.Sub {
+			if !canLowerASCII(sub) {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+func hasFoldedASCII(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpLiteral:
+		if re.Flags&syntax.FoldCase == 0 {
+			return false
+		}
+		for _, r := range re.Rune {
+			if isASCIILetter(r) {
+				return true
+			}
+		}
+		return false
+	case syntax.OpCharClass:
+		for c := rune('A'); c <= 'Z'; c++ {
+			if inCharClass(c, re.Rune) {
+				return true
+			}
+		}
+		return false
+	default:
+		for _, sub := range re.Sub {
+			if hasFoldedASCII(sub) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// extractLowerLiterals extracts the exact set of lowercased literal strings
+// matched by re when re is an unanchored literal or finite alternation/concat
+// of literals (up to maxFastLiterals).
+func extractLowerLiterals(re *syntax.Regexp) ([]string, bool) {
+	switch re.Op {
+	case syntax.OpLiteral:
+		return extractLiteral(re.Rune)
+	case syntax.OpCapture:
+		return extractLowerLiterals(re.Sub[0])
+	case syntax.OpCharClass:
+		return extractCharClassLiterals(re.Rune)
+	case syntax.OpAlternate:
+		return extractAlternateLiterals(re.Sub)
+	case syntax.OpConcat:
+		return extractConcatLiterals(re.Sub)
+	default:
+		return nil, false
+	}
+}
+
+func extractLiteral(runes []rune) ([]string, bool) {
+	if len(runes) == 0 {
+		return nil, false
+	}
+	var b strings.Builder
+	b.Grow(len(runes))
+	for _, r := range runes {
+		if !utf8.ValidRune(r) {
+			return nil, false
+		}
+		b.WriteRune(toLowerASCII(r))
+	}
+	return []string{b.String()}, true
+}
+
+func extractCharClassLiterals(pairs []rune) ([]string, bool) {
+	var out []string
+	for i := 0; i+1 < len(pairs); i += 2 {
+		var ok bool
+		out, ok = appendClassRangeLiterals(out, pairs[i], pairs[i+1])
+		if !ok {
+			return nil, false
+		}
+	}
+	return out, len(out) > 0
+}
+
+func appendClassRangeLiterals(out []string, lo, hi rune) ([]string, bool) {
+	for r := lo; r <= hi; r++ {
+		if !utf8.ValidRune(r) {
+			return nil, false
+		}
+		if isUnreachableInLower(r) {
+			continue
+		}
+		if len(out) >= maxFastLiterals {
+			return nil, false
+		}
+		out = append(out, string(r))
+	}
+	return out, true
+}
+
+func extractAlternateLiterals(subs []*syntax.Regexp) ([]string, bool) {
+	if len(subs) == 0 {
+		return nil, false
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, sub := range subs {
+		lits, ok := extractLowerLiterals(sub)
+		if !ok {
+			return nil, false
+		}
+		out, ok = appendUniqueLiterals(out, seen, lits, "")
+		if !ok {
+			return nil, false
+		}
+	}
+	return out, len(out) > 0
+}
+
+func extractConcatLiterals(subs []*syntax.Regexp) ([]string, bool) {
+	if len(subs) == 0 {
+		return nil, false
+	}
+	acc := []string{""}
+	for _, sub := range subs {
+		lits, ok := extractLowerLiterals(sub)
+		if !ok || len(acc)*len(lits) > maxFastLiterals {
+			return nil, false
+		}
+		next := make([]string, 0, len(acc)*len(lits))
+		seen := make(map[string]bool, len(acc)*len(lits))
+		for _, prefix := range acc {
+			next, _ = appendUniqueLiterals(next, seen, lits, prefix)
+		}
+		acc = next
+	}
+	return acc, len(acc) > 0
+}
+
+func appendUniqueLiterals(out []string, seen map[string]bool, lits []string, prefix string) ([]string, bool) {
+	for _, lit := range lits {
+		v := prefix + lit
+		if seen[v] {
+			continue
+		}
+		if len(out) >= maxFastLiterals {
+			return nil, false
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out, true
+}
+
+func toLowerAST(re *syntax.Regexp) *syntax.Regexp {
+	out := new(syntax.Regexp)
+	*out = *re
+	out.Flags = re.Flags &^ syntax.FoldCase
+	switch re.Op {
+	case syntax.OpLiteral:
+		out.Rune = make([]rune, len(re.Rune))
+		for i, r := range re.Rune {
+			out.Rune[i] = toLowerASCII(r)
+		}
+	case syntax.OpCharClass:
+		out.Rune = simplifyLowerCharClass(re.Rune)
+	}
+	if len(re.Sub) > 0 {
+		out.Sub = make([]*syntax.Regexp, len(re.Sub))
+		for i, sub := range re.Sub {
+			out.Sub[i] = toLowerAST(sub)
+		}
+	}
+	return out
+}
+
+func simplifyLowerCharClass(pairs []rune) []rune {
+	if len(pairs) >= 2 && pairs[0] == 0 && pairs[len(pairs)-1] == unicode.MaxRune {
+		out := addRange(pairs, 'A', 'Z')
+		out = addRange(out, '\u017f', '\u017f')
+		out = addRange(out, '\u212a', '\u212a')
+		return out
+	}
+	out := subtractRange(pairs, 'A', 'Z')
+	out = subtractRange(out, '\u017f', '\u017f')
+	out = subtractRange(out, '\u212a', '\u212a')
+	return out
+}
+
+func subtractRange(pairs []rune, dLo, dHi rune) []rune {
+	out := make([]rune, 0, len(pairs))
+	for i := 0; i+1 < len(pairs); i += 2 {
+		lo, hi := pairs[i], pairs[i+1]
+		if hi < dLo || lo > dHi {
+			out = append(out, lo, hi)
+			continue
+		}
+		if lo < dLo {
+			out = append(out, lo, dLo-1)
+		}
+		if hi > dHi {
+			out = append(out, dHi+1, hi)
+		}
+	}
+	return out
+}
+
+func addRange(pairs []rune, aLo, aHi rune) []rune {
+	out := make([]rune, 0, len(pairs)+2)
+	inserted := false
+	appendPair := func(lo, hi rune) {
+		if n := len(out); n >= 2 && lo <= out[n-1]+1 {
+			if hi > out[n-1] {
+				out[n-1] = hi
+			}
+			return
+		}
+		out = append(out, lo, hi)
+	}
+	for i := 0; i+1 < len(pairs); i += 2 {
+		lo, hi := pairs[i], pairs[i+1]
+		if !inserted && aLo <= lo {
+			appendPair(aLo, aHi)
+			inserted = true
+		}
+		appendPair(lo, hi)
+	}
+	if !inserted {
+		appendPair(aLo, aHi)
+	}
+	return out
 }
 
 // ruleInput accepts "type" as an alias of "kind" and an optional name.

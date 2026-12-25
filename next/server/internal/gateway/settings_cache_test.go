@@ -53,7 +53,7 @@ func TestSettingsCacheOneReadStaleWhileRevalidate(t *testing.T) {
 	require.Equal(t, 4, c.get(ctx).gateway.MaxAttempts)
 	require.EqualValues(t, 1, reads.Load(), "one statement for all rows")
 
-	c.snap.SetTTL(time.Nanosecond)
+	c.snap.SetTTL(0)
 	setGatewayRow(t, db, `{"max_attempts": 6}`)
 	require.Equal(t, 4, c.get(ctx).gateway.MaxAttempts, "stale: the old snapshot without waiting")
 	require.Eventually(t, func() bool {
@@ -73,7 +73,7 @@ func TestSettingsCacheInvalidationReadsAtOnce(t *testing.T) {
 	c.invalidate()
 	require.Equal(t, 7, c.get(ctx).gateway.MaxAttempts)
 
-	c.snap.SetTTL(time.Nanosecond)
+	c.snap.SetTTL(0)
 	setGatewayRow(t, db, `{"max_attempts": 8}`)
 	c.invalidate()
 	require.Equal(t, 8, c.get(ctx).gateway.MaxAttempts, "no stale answer after an invalidation")
@@ -99,7 +99,7 @@ func TestSettingsCacheReadFailure(t *testing.T) {
 	require.NoError(t, s.failurePolicyErr)
 	require.Equal(t, 5, s.gateway.MaxAttempts)
 
-	c.snap.SetTTL(time.Nanosecond)
+	c.snap.SetTTL(0)
 	_, err = db.SQL.ExecContext(ctx, `ALTER TABLE settings RENAME TO settings_off`)
 	require.NoError(t, err)
 	t.Cleanup(func() { _, _ = db.SQL.ExecContext(ctx, `ALTER TABLE settings_off RENAME TO settings`) })

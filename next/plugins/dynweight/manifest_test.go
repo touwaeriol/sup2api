@@ -47,6 +47,9 @@ func TestManifestShape(t *testing.T) {
 	if m.Key != "dynweight" || m.Database == nil || model.Prefix != manifest.TablePrefix(m.Key) {
 		t.Fatalf("identity = %s %+v", m.Key, m.Database)
 	}
+	if m.Scheduler == nil || m.Scheduler.Rank == nil || m.Scheduler.Rank.IncludesQuota() {
+		t.Fatalf("scheduler.rank should disable includeQuota: %+v", m.Scheduler)
+	}
 	for _, hp := range m.HostPermissions {
 		if hp.Reason["en"] == "" || hp.Reason["zh"] == "" {
 			t.Errorf("host permission %s needs an en and zh reason", hp.ID)

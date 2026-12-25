@@ -19,7 +19,7 @@
 #     every platform built (pack --all-platforms; PLATFORMS below): these are
 #     the built-in packages too (deploy/docker/build-go.sh), not store
 #     packages, which carry one platform each (.github/plugin-release),
-#   <outdir>/anthropic-0.6.3-test.s2plugin, dynweight-0.9.3-test.s2plugin
+#   <outdir>/anthropic-0.6.5-test.s2plugin, dynweight-0.9.4-test.s2plugin
 #     (upgrade test fixtures),
 #   <outdir>/index.json  index v2 of the packages above, built from a
 #     temporary registry (publisher trust official, relative package urls),

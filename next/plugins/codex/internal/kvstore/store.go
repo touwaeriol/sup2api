@@ -1,6 +1,6 @@
 // Package kvstore implements a generic distributed two-tier KV cache (bounded
 // in-memory L1 + Host.KV batch I/O), monotonic sequence-fenced writes,
-// ioMu-serialized Compare-And-Swap primitives, revision-guarded cluster
+// 64-shard per-key serialized Compare-And-Swap primitives, revision-guarded cluster
 // broadcasts, and distributed locks with offline unit-test fallbacks.
 package kvstore
 
@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"math/bits"
 	"slices"
 	"strings"
 	"sync"
@@ -83,7 +84,8 @@ type localLockEntry struct {
 
 // Store coordinates bounded L1 caching, batched backend KV operations,
 // monotonic CAS updates, cluster broadcasts, and distributed locks.
-// Lock hierarchy is strictly: ioMu (outer) -> mu (inner). Never acquire ioMu while holding mu.
+// Lock hierarchy is strictly: keyLocks[0..63] (outer, ascending shard order) -> mu (inner).
+// Never acquire keyLocks while holding mu.
 type Store struct {
 	host           pluginsdk.Host
 	clock          func() time.Time
@@ -92,7 +94,7 @@ type Store struct {
 	nodeID         string
 	fallbackTTL    time.Duration
 
-	ioMu sync.Mutex
+	keyLocks [64]sync.Mutex
 
 	mu              sync.RWMutex
 	seq             uint64
@@ -158,6 +160,46 @@ func (s *Store) SetAcceptBroadcast(fn AcceptBroadcastFunc) {
 	s.mu.Lock()
 	s.acceptBroadcast = fn
 	s.mu.Unlock()
+}
+
+func keyShard(key string) uint {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(key); i++ {
+		h ^= uint64(key[i])
+		h *= prime64
+	}
+	return uint(h & 63)
+}
+
+func (s *Store) lockKey(key string) func() {
+	idx := keyShard(key)
+	s.keyLocks[idx].Lock()
+	return s.keyLocks[idx].Unlock
+}
+
+func (s *Store) lockShardMask(mask uint64) func() {
+	for m := mask; m != 0; m &= m - 1 {
+		s.keyLocks[bits.TrailingZeros64(m)].Lock()
+	}
+	return func() {
+		for m := mask; m != 0; m &= m - 1 {
+			s.keyLocks[bits.TrailingZeros64(m)].Unlock()
+		}
+	}
+}
+
+func (s *Store) lockKeys(keys []string) func() {
+	var mask uint64
+	for _, k := range keys {
+		if k != "" {
+			mask |= uint64(1) << keyShard(k)
+		}
+	}
+	return s.lockShardMask(mask)
 }
 
 // SafeKeySegment returns a printable non-whitespace key segment bounded to maxBytes,

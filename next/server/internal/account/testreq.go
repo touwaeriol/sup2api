@@ -84,9 +84,11 @@ type TestUsage struct {
 }
 
 const (
-	// maxTestBody is read from the upstream test response, maxTestBodyOut is
-	// reported back (the whole prefix is used for usage extraction).
-	maxTestBody    = 8 << 10
+	// maxTestBody is read from the upstream test response so short streaming
+	// SSE test replies (up to 64 KiB) drain cleanly through `data: [DONE]`
+	// without abruptly closing the socket mid-stream, while maxTestBodyOut is
+	// reported back (the whole read prefix is used for usage extraction).
+	maxTestBody    = 64 << 10
 	maxTestBodyOut = 4 << 10
 	// classifyTimeout bounds the ClassifyError call of a failed test; it
 	// ends with the test when the caller leaves.

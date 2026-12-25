@@ -40,7 +40,14 @@ func (p *IngestPool) applyObsModelsETag(ctx context.Context, obs BridgeWireObser
 }
 
 func (p *IngestPool) syncThreadMetaObsCAS(ctx context.Context, accountID int64, metaThreadID string, obs BridgeWireObservation, failed, rollbackFirst bool, nowMs int64) simstate.ThreadMeta {
-	meta, _, _ := p.stateMgr.UpdateThreadMetaCAS(ctx, accountID, metaThreadID, nowMs, nil, func(cur *simstate.ThreadMeta, _ bool) bool {
+	return p.syncThreadMetaObsCASWithInitial(ctx, accountID, metaThreadID, obs, failed, rollbackFirst, false, nil, nowMs)
+}
+
+func (p *IngestPool) syncThreadMetaObsCASWithInitial(
+	ctx context.Context, accountID int64, metaThreadID string, obs BridgeWireObservation,
+	failed, rollbackFirst, initialKnown bool, initialRaw []byte, nowMs int64,
+) simstate.ThreadMeta {
+	meta, _, _ := p.stateMgr.UpdateThreadMetaCASWithInitial(ctx, accountID, metaThreadID, nowMs, initialKnown, initialRaw, nil, func(cur *simstate.ThreadMeta, _ bool) bool {
 		return simstate.ApplyObsFieldsToMeta(cur, obs.TurnState, obs.ResponseID, failed, rollbackFirst)
 	})
 	return meta
@@ -88,7 +95,7 @@ func (p *IngestPool) ingestTurnStarted(ctx context.Context, obs BridgeWireObserv
 	if isChatGPT && len(obs.SetCookies) > 0 {
 		p.stateMgr.ApplyCookieUpdatesForURL(ctx, obs.AccountID, proxyFP, obs.URL, obs.SetCookies, now)
 	}
-	if isProbeOrTestRequestKind(obs.RequestKind) {
+	if isTestRequestKind(obs.RequestKind) {
 		return
 	}
 	p.applyObsModelsETag(ctx, obs, isChatGPT, now)
@@ -128,7 +135,7 @@ func (p *IngestPool) ingestHeaders(ctx context.Context, obs BridgeWireObservatio
 	threadID, turnID := strings.TrimSpace(obs.ThreadID), strings.TrimSpace(obs.TurnID)
 	obsLogicalID := cmp.Or(strings.TrimSpace(obs.LogicalThreadID), threadID)
 	var rec *activeTurnRecord
-	if !isProbeOrTestRequestKind(obs.RequestKind) {
+	if !isTestRequestKind(obs.RequestKind) {
 		rec = p.turns.Lookup(obs.AccountID, obsLogicalID, threadID, turnID, false, failed)
 	}
 	metaThreadID := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.LogicalThreadID }), obsLogicalID)
@@ -144,10 +151,11 @@ func (p *IngestPool) ingestHeaders(ctx context.Context, obs BridgeWireObservatio
 	if isChatGPT && len(obs.SetCookies) > 0 {
 		p.stateMgr.ApplyCookieUpdatesForURL(ctx, obs.AccountID, proxyFP, obs.URL, obs.SetCookies, now)
 	}
-	if isProbeOrTestRequestKind(obs.RequestKind) {
+	if isTestRequestKind(obs.RequestKind) {
 		return
 	}
 	p.applyObsModelsETag(ctx, obs, isChatGPT, now)
+	p.maybeRecordWSFallbackToHTTP(obs, rec, metaThreadID, now)
 	if obs.IsWSUpgradeRequired() {
 		return
 	}
@@ -161,7 +169,18 @@ func (p *IngestPool) ingestHeaders(ctx context.Context, obs BridgeWireObservatio
 	}
 	var meta simstate.ThreadMeta
 	if metaThreadID != "" {
-		meta = p.syncThreadMetaObsCAS(ctx, obs.AccountID, metaThreadID, obs, failed, false, nowMs)
+		if !failed && strings.TrimSpace(obs.TurnState) == "" && strings.TrimSpace(obs.ResponseID) == "" {
+			kMeta := simstate.KeyThreadMeta(obs.AccountID, metaThreadID)
+			rawMeta, okMeta := p.store.PeekL1(kMeta)
+			if !okMeta && rec == nil {
+				rawMeta, okMeta = p.store.ReadBackendOnly(ctx, kMeta)
+			}
+			if okMeta && len(rawMeta) > 0 {
+				_ = json.Unmarshal(rawMeta, &meta)
+			}
+		} else {
+			meta = p.syncThreadMetaObsCAS(ctx, obs.AccountID, metaThreadID, obs, failed, false, nowMs)
+		}
 	}
 	if !failed && (obs.Status == http.StatusSwitchingProtocols || (obs.Status >= 200 && obs.Status < 300)) {
 		p.maybeTriggerThreadInitFromObs(ctx, obs.AccountID, obs, rec, meta, false, now)
@@ -179,7 +198,7 @@ func (p *IngestPool) ingestTurnDone(ctx context.Context, obs BridgeWireObservati
 	threadID, turnID := strings.TrimSpace(obs.ThreadID), strings.TrimSpace(obs.TurnID)
 	obsLogicalID := cmp.Or(strings.TrimSpace(obs.LogicalThreadID), threadID)
 	var rec *activeTurnRecord
-	if !isProbeOrTestRequestKind(obs.RequestKind) {
+	if !isTestRequestKind(obs.RequestKind) {
 		rec = p.turns.Lookup(obs.AccountID, obsLogicalID, threadID, turnID, true, failed)
 		if rec != nil {
 			defer rec.zeroAll()
@@ -197,10 +216,11 @@ func (p *IngestPool) ingestTurnDone(ctx context.Context, obs BridgeWireObservati
 	if isChatGPT && len(obs.SetCookies) > 0 {
 		p.stateMgr.ApplyCookieUpdatesForURL(ctx, obs.AccountID, proxyFP, obs.URL, obs.SetCookies, now)
 	}
-	if isProbeOrTestRequestKind(obs.RequestKind) {
+	if isTestRequestKind(obs.RequestKind) {
 		return
 	}
 	p.applyObsModelsETag(ctx, obs, isChatGPT, now)
+	p.maybeRecordWSFallbackToHTTP(obs, rec, metaThreadID, now)
 	if obs.IsWSUpgradeRequired() {
 		return
 	}
@@ -224,10 +244,20 @@ func (p *IngestPool) ingestTurnDone(ctx context.Context, obs BridgeWireObservati
 	}
 
 	var meta simstate.ThreadMeta
+	var rawMeta []byte
+	var metaKnown bool
 	hasMeta := !isAux && metaThreadID != ""
 	if hasMeta {
-		if raw, ok := p.store.GetFresh(ctx, simstate.KeyThreadMeta(obs.AccountID, metaThreadID), simstate.TTLThreadMeta); ok && len(raw) > 0 {
-			_ = json.Unmarshal(raw, &meta)
+		kMeta := simstate.KeyThreadMeta(obs.AccountID, metaThreadID)
+		raw, found, err := p.store.ReadBackendOnlyWithErr(ctx, kMeta)
+		if err == nil {
+			metaKnown = true
+			if found && len(raw) > 0 {
+				rawMeta = raw
+				_ = json.Unmarshal(raw, &meta)
+			}
+		} else if l1Raw, okL1 := p.store.PeekL1(kMeta); okL1 && len(l1Raw) > 0 {
+			_ = json.Unmarshal(l1Raw, &meta)
 		}
 	}
 	isAux = p.isAuxObservation(obs, rec, meta.LastThreadSource)
@@ -246,9 +276,9 @@ func (p *IngestPool) ingestTurnDone(ctx context.Context, obs BridgeWireObservati
 	}
 	if obs.Status == 0 && strings.TrimSpace(obs.ResponseID) == "" && obs.Usage == nil {
 		if hasMeta {
-			_ = p.syncThreadMetaObsCAS(ctx, obs.AccountID, metaThreadID, obs, true, rollbackFirst, nowMs)
+			_ = p.syncThreadMetaObsCASWithInitial(ctx, obs.AccountID, metaThreadID, obs, true, rollbackFirst, metaKnown, rawMeta, nowMs)
 		}
 		return
 	}
-	p.completeTurnTelemetry(ctx, obs, rec, meta, hasMeta, isAux, metaThreadID, effectiveThreadID, turnID, failed, rollbackFirst, now, nowMs)
+	p.completeTurnTelemetry(ctx, obs, rec, meta, hasMeta, metaKnown, rawMeta, isAux, metaThreadID, effectiveThreadID, turnID, failed, rollbackFirst, now, nowMs)
 }

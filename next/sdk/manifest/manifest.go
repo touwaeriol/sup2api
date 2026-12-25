@@ -647,6 +647,15 @@ type AccountPlatform struct {
 	// endpoint of Platform the type serves, with response.stream "sse" and a
 	// request.streamPath.
 	StreamOnly []string `json:"streamOnly,omitempty"`
+	// ProtocolSwitches lets a setting of an account turn a protocol off:
+	// protocol -> the name of a boolean field of SettingsFields. Absent or
+	// true the account serves the protocol, only an explicit false makes the
+	// scheduler skip it (CONTRACTS §176). Each key is a token counting
+	// protocol of an endpoint of Platform the type serves: every other
+	// protocol is opened and closed per account by the administrator
+	// (protocols, CONTRACTS §110), and one with two switches could not say
+	// which decides. Protocols may share a field.
+	ProtocolSwitches map[string]string `json:"protocolSwitches,omitempty"`
 	// Answer says who is answerable for the answers of the protocols the
 	// type declares on Platform; required. AnswerPassthrough: the
 	// upstream's answer is, byte for byte, the declared protocol, and the
@@ -966,6 +975,19 @@ type SchedulerRank struct {
 	Match HookMatch `json:"match,omitempty"`
 	// TimeoutMs bounds one call; 0 uses the host default.
 	TimeoutMs int `json:"timeoutMs,omitempty"`
+	// IncludeQuota controls whether the host attaches each candidate's
+	// AccountQuotaSnapshot to RankCandidate.Quota. When nil (omitted) or true,
+	// the host populates RankCandidate.Quota to preserve the ProtocolVersion 4
+	// contract; plugins that do not rank by quota windows set
+	// "includeQuota": false to skip snapshot lookup and protobuf serialization
+	// overhead.
+	IncludeQuota *bool `json:"includeQuota,omitempty"`
+}
+
+// IncludesQuota reports whether the ranker expects RankCandidate.Quota to be
+// populated (true when IncludeQuota is omitted or true).
+func (r SchedulerRank) IncludesQuota() bool {
+	return r.IncludeQuota == nil || *r.IncludeQuota
 }
 
 type Events struct {

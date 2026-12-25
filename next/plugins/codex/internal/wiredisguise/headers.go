@@ -28,8 +28,11 @@ const (
 	WSMaxConnsHeader    = "x-sub2api-codex-ws-max-conns"
 	ObsCtxHeader        = "x-sub2api-codex-obs-ctx"
 	WSObsCtxMetadataKey = "__sub2api_obs_ctx"
-	CookieHeader        = "cookie"
-	FedRAMPHeader       = "x-openai-fedramp"
+	// RectifyEncryptedHeader set to "1" lets the bridge strip undecryptable
+	// encrypted content and resend; the bridge removes it before the upstream.
+	RectifyEncryptedHeader = "x-sub2api-codex-rectify-encrypted"
+	CookieHeader           = "cookie"
+	FedRAMPHeader          = "x-openai-fedramp"
 )
 
 // PassHeaders lists manifest passHeaders cleared when omitted so raw client headers never leak.
@@ -128,6 +131,9 @@ func BuildResponsesHeaders(auth HeaderAuthInput, agent persona.Agent, ids TurnId
 	}
 	setValidHeader(h, CookieHeader, info.CookieHeader)
 	setValidHeader(h, ObsCtxHeader, info.ObsCtxHeader)
+	if info.RectifyEncrypted {
+		h[RectifyEncryptedHeader] = "1"
+	}
 	return h
 }
 
@@ -142,7 +148,7 @@ func BuildWSHandshakeHeaders(
 	wsMaxConns int,
 ) map[string]string {
 	h := BuildResponsesHeaders(auth, agent, ids, info)
-	for _, k := range []string{"accept", "content-type", "x-codex-turn-state", "x-openai-internal-codex-responses-lite"} {
+	for _, k := range []string{"accept", "content-type", "x-codex-turn-state", "x-openai-internal-codex-responses-lite", RectifyEncryptedHeader} {
 		delete(h, k)
 	}
 	h["openai-beta"] = WebSocketBeta

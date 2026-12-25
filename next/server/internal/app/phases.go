@@ -250,11 +250,12 @@ func (b *boot) buildGateway() {
 	observations := observer.New(b.reg, b.stats, observer.Consumer{Namespace: observation.CoreNamespace, AllAccounts: true,
 		Phases: []string{observation.UsageFinalized, observation.AttemptFinished}, Metrics: observation.CoreMetrics, Client: account.StatsConsumer{}})
 	b.stopper.add("observations", observations.Close)
+	slots := b.cl.Slots.Shared()
 	b.gw = gateway.New(gateway.Deps{
 		DB: b.db, Redis: b.rdb, Bus: b.cl.Bus, Node: b.cl.Registry, Registry: b.reg, Events: b.events,
-		Auth: b.keys, Pricer: b.bill, Balance: b.bill, Slots: b.cl.Slots,
+		Auth: b.keys, Pricer: b.bill, Balance: b.bill, Slots: slots, Queue: b.cl.Queue.Shared(slots),
 		Environment: b.env,
-		Accounts:    b.acc, NetworkAccess: b.egress, Settler: b.settler, Observations: observations, Tasks: b.settler, Limiter: b.limiter, KeyWindows: b.keys.Windows, KeyUsage: b.keys, Models: b.grp, Quota: b.acc, Recovery: b.acc, Config: b.cfg, Converters: b.convChoices,
+		Accounts:    b.acc, NetworkAccess: b.egress, Settler: b.settler, Observations: observations, Tasks: b.settler, Limiter: b.limiter.Shared(), KeyWindows: b.keys.Windows, KeyUsage: b.keys, Models: b.grp, Quota: b.acc, Recovery: b.acc, Config: b.cfg, Converters: b.convChoices,
 		Draining: b.gate.isDraining,
 	})
 	// The plugins' converters are given the time the gateway's settings say.

@@ -59,25 +59,25 @@ func TestBreakerOpensAndClosesOnEveryNode(t *testing.T) {
 			return nil
 		}
 	}
-	require.NoError(t, a.CheckBalance(ctx, uid, nil))
-	require.NoError(t, b.CheckBalance(ctx, uid, nil))
+	require.NoError(t, checkBalance(ctx, a, uid, nil))
+	require.NoError(t, checkBalance(ctx, b, uid, nil))
 
 	failBilling(t, a, 2)
-	require.NoError(t, a.CheckBalance(ctx, uid, nil), "two failures are not enough")
+	require.NoError(t, checkBalance(ctx, a, uid, nil), "two failures are not enough")
 	failBilling(t, a, 1)
-	require.True(t, billingRefused(a.CheckBalance(ctx, uid, nil)), "the node that failed")
+	require.True(t, billingRefused(checkBalance(ctx, a, uid, nil)), "the node that failed")
 	require.True(t, e.mr.Exists(breakerKey))
-	require.Eventually(t, func() bool { return billingRefused(b.CheckBalance(ctx, uid, nil)) }, 5*time.Second, 20*time.Millisecond,
+	require.Eventually(t, func() bool { return billingRefused(checkBalance(ctx, b, uid, nil)) }, 5*time.Second, 20*time.Millisecond,
 		"the other node adopts the opening")
 	// The probes keep failing: still open, after several of them.
 	time.Sleep(300 * time.Millisecond)
-	require.True(t, billingRefused(a.Precharge(ctx, &core.UsageRecord{UserID: uid, Price: &core.PriceRule{Expression: "flat(1)"}, RateMultiplier: decimal.NewFromInt(1)})))
-	require.True(t, billingRefused(b.CheckBalance(ctx, uid, nil)))
+	require.True(t, billingRefused(precharge(ctx, a, &core.UsageRecord{UserID: uid, Price: &core.PriceRule{Expression: "flat(1)"}, RateMultiplier: decimal.NewFromInt(1)})))
+	require.True(t, billingRefused(checkBalance(ctx, b, uid, nil)))
 
 	down.Store(false)
-	require.Eventually(t, func() bool { return a.CheckBalance(ctx, uid, nil) == nil }, 5*time.Second, 20*time.Millisecond)
+	require.Eventually(t, func() bool { return checkBalance(ctx, a, uid, nil) == nil }, 5*time.Second, 20*time.Millisecond)
 	require.False(t, e.mr.Exists(breakerKey))
-	require.Eventually(t, func() bool { return b.CheckBalance(ctx, uid, nil) == nil }, 5*time.Second, 20*time.Millisecond,
+	require.Eventually(t, func() bool { return checkBalance(ctx, b, uid, nil) == nil }, 5*time.Second, 20*time.Millisecond,
 		"the other node sees it closed")
 }
 
@@ -98,11 +98,11 @@ func TestBreakerCountsOnlyTheDatabasesFailures(t *testing.T) {
 	failBilling(t, s, 2)
 	s.breaker.observe(ctx, nil)
 	failBilling(t, s, 2)
-	require.NoError(t, s.CheckBalance(ctx, uid, nil))
+	require.NoError(t, checkBalance(ctx, s, uid, nil))
 
 	failBilling(t, s, 1)
-	require.True(t, billingRefused(s.CheckBalance(ctx, uid, nil)))
+	require.True(t, billingRefused(checkBalance(ctx, s, uid, nil)))
 	s.breaker.observe(ctx, nil) // a row billed
-	require.NoError(t, s.CheckBalance(ctx, uid, nil))
+	require.NoError(t, checkBalance(ctx, s, uid, nil))
 	require.False(t, e.mr.Exists(breakerKey))
 }

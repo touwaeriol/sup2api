@@ -81,12 +81,13 @@ type Options struct {
 	OS, Arch string
 }
 
-// Cluster bundles the four cluster services that share one Redis client.
+// Cluster bundles the cluster services that share one Redis client.
 type Cluster struct {
 	Registry *Registry
 	Locker   *Locker
 	Bus      *Bus
 	Slots    *Slots
+	Queue    *AccountQueue // over Slots
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -114,11 +115,13 @@ func New(rdb redis.UniversalClient, db *store.DB, opts Options) *Cluster {
 	if opts.Managed {
 		reg.opts.BootID = opts.CoreBootID
 	}
+	slots := NewSlots(rdb, reg, SlotOptions{Logger: opts.Logger})
 	return &Cluster{
 		Registry: reg,
 		Locker:   NewLocker(rdb, opts.Logger),
 		Bus:      NewBus(rdb, opts.Logger),
-		Slots:    NewSlots(rdb, reg, SlotOptions{Logger: opts.Logger}),
+		Slots:    slots,
+		Queue:    NewAccountQueue(slots),
 	}
 }
 

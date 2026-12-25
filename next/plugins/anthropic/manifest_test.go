@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -25,7 +26,7 @@ import (
 // upgrade fixture.
 func TestManifest(t *testing.T) {
 	m := load(t)
-	if m.Key != "anthropic" || m.Version != "0.6.2" || m.APIVersion != manifest.APIVersion {
+	if m.Key != "anthropic" || m.Version != "0.6.4" || m.APIVersion != manifest.APIVersion {
 		t.Fatalf("key/version = %s %s", m.Key, m.Version)
 	}
 	// The plugin keeps no data and serves no console API.
@@ -54,8 +55,8 @@ func TestManifest(t *testing.T) {
 	}
 	// Model mapping is a core account field (CONTRACTS §18), not a
 	// settings field.
-	if slices.Contains(at.SettingsFields, "model_mapping") {
-		t.Fatal("model_mapping must not be a settings field")
+	if !slices.Equal(at.SettingsFields, []string{"base_url", "count_tokens"}) {
+		t.Fatalf("settingsFields = %v, want [base_url count_tokens]", at.SettingsFields)
 	}
 	// The form is the native AnthropicKeyForm (ui/native/src/forms.ts).
 	if at.Form.Mode != "native" || at.Form.Component != "AnthropicKeyForm" {
@@ -184,4 +185,18 @@ func mustJSONFile(t *testing.T, p string) []byte {
 		t.Fatalf("%s is not valid JSON", p)
 	}
 	return b
+}
+
+// The count_tokens setting turns off the Anthropic count and nothing else
+// (CONTRACTS §176).
+func TestProtocolSwitches(t *testing.T) {
+	for _, ap := range load(t).AccountTypes[0].Platforms {
+		want := map[string]string(nil)
+		if ap.Platform == manifest.PlatformAnthropic {
+			want = map[string]string{"anthropic.count_tokens": "count_tokens"}
+		}
+		if !maps.Equal(ap.ProtocolSwitches, want) {
+			t.Errorf("%s: protocolSwitches = %v, want %v", ap.Platform, ap.ProtocolSwitches, want)
+		}
+	}
 }

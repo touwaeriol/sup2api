@@ -210,7 +210,7 @@ func TestBalance(t *testing.T) {
 		"not a number":        {`{"remaining":"plenty","unit":"USD"}`, &pluginv1.BalanceResult{ErrorType: transient, ErrorMessage: `amount "\"plenty\"" is not a number in range / 余额不是可读的数字`}},
 	} {
 		var seen []*pluginv1.BalanceRequest
-		got, err := h.Balance(context.Background(), account(`{"base_url":"`+site+`/v1"}`), func(r *pluginv1.BalanceRequest) *pluginv1.BalanceAnswer {
+		got, err := h.Balance(context.Background(), account(`{"base_url":"`+site+`/v1","count_tokens":false}`), func(r *pluginv1.BalanceRequest) *pluginv1.BalanceAnswer {
 			seen = append(seen, r)
 			return &pluginv1.BalanceAnswer{Status: 200, Body: []byte(c.body)}
 		})

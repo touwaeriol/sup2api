@@ -2,7 +2,7 @@
 // The codex plugin settings (manifest ui.settings.component), shown in the
 // plugin's settings tab: the default upstream identity (`user_agent` and
 // `originator`) of accounts that follow global settings, plus session/turn
-// pools, WebSocket and telemetry controls (GET / PUT /plugins/codex/settings).
+// pools, WebSocket, telemetry and encrypted content controls (GET / PUT /plugins/codex/settings).
 import { computed, onScopeDispose, watch } from 'vue'
 import {
   SHint,
@@ -16,7 +16,7 @@ import {
   type SelectOption
 } from '@sub2api/ui'
 import { useCodexHost, type ThresholdDir } from './host'
-import { DEFAULT_AUTOMATION, SETTINGS_DEFAULTS, SETTINGS_RULES, type CodexSettingsValue } from './settings'
+import { DEFAULT_AUTOMATION, linuxUserAgentRule, SETTINGS_DEFAULTS, SETTINGS_RULES, type CodexSettingsValue } from './settings'
 import { formatDays, invalidateAutomation, setAutomationDefaults } from './automation'
 import { CLI_ORIGINATOR, CODEX_CLI_VERSION, type PresetIdentity } from './presets/catalog'
 import { defaultPresetIdentity } from './presets/selector'
@@ -27,7 +27,10 @@ const t = host.t
 const settings = usePluginSettings<CodexSettingsValue>({
   pluginKey: host.plugin.key,
   api: host.api,
-  rules: SETTINGS_RULES,
+  rules: {
+    ...SETTINGS_RULES,
+    user_agent: linuxUserAgentRule(() => t('agent.invalid'), () => t('agent.notLinux'))
+  },
   defaults: SETTINGS_DEFAULTS
 })
 const releaseOrig = settings.claim('originator', () => t('settings.upstreamIdentity'))
@@ -198,6 +201,9 @@ function onSelectIdentityMode(raw: SelectOption['value']) {
       </SSettingRow>
       <SSettingRow prop="telemetry_enabled" :label="t('settings.telemetryEnabled')" :description="t('settings.telemetryEnabledHint')">
         <SSwitch v-bind="settings.bind('telemetry_enabled')" data-testid="codex-settings-telemetry-enabled" />
+      </SSettingRow>
+      <SSettingRow prop="encrypted_rectify_enabled" :label="t('settings.encryptedRectifyEnabled')" :description="t('settings.encryptedRectifyEnabledHint')">
+        <SSwitch v-bind="settings.bind('encrypted_rectify_enabled')" data-testid="codex-settings-encrypted-rectify-enabled" />
       </SSettingRow>
     </SSettingsGroup>
 

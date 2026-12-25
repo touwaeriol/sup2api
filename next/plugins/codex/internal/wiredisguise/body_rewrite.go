@@ -21,6 +21,7 @@ type ShapeOptions struct {
 	ObsCtxHeader       string
 	WSMaxConns         int
 	WSMaxConnsOverride string
+	RectifyEncrypted   bool // HTTP only; set only while the transport bridge is active
 	NowMs              int64
 }
 
@@ -41,6 +42,7 @@ type BodyInfo struct {
 	CookieHeader       string
 	ObsCtxHeader       string
 	WSMaxConnsOverride string
+	RectifyEncrypted   bool
 }
 
 // ShapedRequest holds the final upstream JSON body, HTTP/WS headers, and BodyInfo.
@@ -79,6 +81,7 @@ func ShapeRequest(
 	info.CookieHeader = strings.TrimSpace(opts.CookieHeader)
 	info.ObsCtxHeader = strings.TrimSpace(opts.ObsCtxHeader)
 	info.WSMaxConnsOverride = strings.TrimSpace(opts.WSMaxConnsOverride)
+	info.RectifyEncrypted = opts.RectifyEncrypted
 
 	var headers map[string]string
 	if env.WebSocket {
@@ -132,7 +135,8 @@ func shapeBodyMode(
 
 	ws := env.WebSocket
 	prewarm := ws && root.Get("generate").Type == gjson.False
-	mergedMeta := mergeClientMetadata(cm, inboundHeaders, ids, model, reasoningEffort, inferredLite || useRLite, nowMs, ws, prewarm)
+	synthesizedTNI := synthesizeToolNamespacesInfo(atItem, root.Get("input"))
+	mergedMeta := mergeClientMetadata(cm, inboundHeaders, ids, model, reasoningEffort, synthesizedTNI, inferredLite || useRLite, nowMs, ws, prewarm)
 	if mergedMeta.IsGuardian {
 		d.Delete("service_tier")
 		serviceTier = ""
@@ -249,9 +253,12 @@ func extractBaseInstructionsItem(d *jsonedit.Doc, root gjson.Result, threadID st
 	}
 	var devPrefix []byte
 	if instr.Type == gjson.String && instr.Str != "" {
-		msgID := "msg_" + ThreadContentUUIDv5(threadID, []byte(instr.Str))
-		ptRaw := buildBaseInstructionsPassthroughJSON(responsesLite)
-		devPrefix = roleMessageItemWithPassthrough("developer", instr.Str, msgID, ptRaw)
+		cleaned := scrubDeveloperText(instr.Str)
+		if cleaned != "" && (cleaned == instr.Str || strings.TrimSpace(cleaned) != "") {
+			msgID := "msg_" + ThreadContentUUIDv5(threadID, []byte(cleaned))
+			ptRaw := buildPromotedInstructionsPassthroughJSON(cleaned, responsesLite)
+			devPrefix = roleMessageItemWithPassthrough("developer", cleaned, msgID, ptRaw)
+		}
 	}
 	d.Delete("instructions")
 	return devPrefix

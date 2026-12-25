@@ -45,6 +45,7 @@ const zh = {
     regenerateInstallationId: '重新生成',
     installationIdHint: '新建账号时已自动生成专属的 Codex installation_id（UUID v4），可直接手动修改、粘贴本地 Codex CLI 的 installation_id 或点“重新生成”；授权完成时保留当前值。旧版未固化的账号留空时按账号派生固定值并在首次刷新时自动固化。',
     invalid: '不能包含制表符以外的控制字符',
+    notLinux: 'User-Agent 括号里的系统必须是 Linux 或 Linux 发行版（如 Ubuntu 24.4.0; x86_64），以与随包 Linux TLS 传输指纹一致',
     invalidUuid: '必须是合法的 UUID v4 格式（例如 550e8400-e29b-41d4-a716-446655440000）'
   },
   settings: {
@@ -67,6 +68,8 @@ const zh = {
     wsMaxConnectionsHint: '每个账号在集群内同时连到上游的 WebSocket 连接数上限（默认 8，范围 1-1024），由插件通过 Valkey 租约在多节点间同步预算并下发给本机传输桥执行。',
     telemetryEnabled: '客户端遥测与多节点状态同步',
     telemetryEnabledHint: '开启（默认）后，模拟官方 Codex 客户端遥测并在多节点之间同步客户端会话、Cookie 与轮次状态；关闭后停止发送客户端遥测并将 x-codex-turn-metadata 中的 analytics_enabled 设为 false。',
+    encryptedRectifyEnabled: '加密内容整流',
+    encryptedRectifyEnabledHint: '会话换账号后，上游可能无法解密历史里的加密内容并返回 400。开启后自动去除这些内容，用同一账号重发；去除的内容无法恢复，模型可能忘记部分早期内容。关闭后直接返回 400。',
     automationGroup: '额度耗尽自动化',
     automationGroupHint: '控制套餐用量用满 100% 时的官方重置卡自动核销与积分（Credits）消耗默认策略；单个账号可在编辑页独立覆盖。',
     autoResetEnabled: '自动使用官方重置卡',
@@ -328,6 +331,7 @@ const en: Messages = {
     regenerateInstallationId: 'Regenerate',
     installationIdHint: 'A dedicated Codex installation_id (UUID v4) is pre-generated when creating an account; edit it directly, paste one from a local Codex CLI, or click Regenerate — authorization keeps the current value. Legacy accounts without one derive a fixed per-account UUID v4 until solidified on first refresh.',
     invalid: 'Must not contain control characters other than tab',
+    notLinux: "The system in the User-Agent's parentheses must be Linux or a Linux distribution (e.g. Ubuntu 24.4.0; x86_64) to match the bundled Linux TLS fingerprint",
     invalidUuid: 'Must be a valid UUID v4 (e.g. 550e8400-e29b-41d4-a716-446655440000)'
   },
   settings: {
@@ -350,6 +354,8 @@ const en: Messages = {
     wsMaxConnectionsHint: 'Maximum concurrent upstream WebSocket connections per account across the cluster (default 8, range 1-1024), budgeted via Valkey leases by the plugin and enforced per handshake by the local transport bridge.',
     telemetryEnabled: 'Client telemetry & multi-node state sync',
     telemetryEnabledHint: 'On (the default), emulates official Codex client telemetry and synchronizes client sessions, cookies, and turn state across cluster nodes; off, stops outbound client telemetry and sets analytics_enabled to false in x-codex-turn-metadata.',
+    encryptedRectifyEnabled: 'Encrypted content rectification',
+    encryptedRectifyEnabledHint: 'After a conversation moves to another account, the upstream may fail to decrypt encrypted content in its history and return 400. On, that content is removed automatically and the request is resent with the same account; removed content cannot be recovered, and the model may forget some earlier content. Off, the 400 is returned as is.',
     automationGroup: 'Quota exhaustion automation',
     automationGroupHint: 'Default policies for automatic official reset redemption and Credits spending when plan usage hits 100%; individual accounts may override them.',
     autoResetEnabled: 'Auto-use official resets',

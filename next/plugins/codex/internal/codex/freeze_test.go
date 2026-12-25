@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/persona"
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
 )
 
@@ -46,20 +47,31 @@ func TestSavedUserAgentAcceptsOfficialDesktopAndCLIPresets(t *testing.T) {
 	iss := newFakeIssuer(t)
 	h := startPlugin(t, newTestPlugin(testEndpoints(iss.srv.URL)))
 	const inst = `,"installation_id":"550e8400-e29b-41d4-a716-446655440000"`
-	for _, ua := range []string{
+	accepted := append([]string{
 		"",
-		"Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)",
-		"codex-tui/0.179.0 (Mac OS 15.7.1; arm64) Apple_Terminal/455 (codex-tui; 0.179.0)",
 		"Codex Desktop/0.179.0 (Ubuntu 24.4.0; x86_64) unknown (Codex Desktop; 26.1215.22330)",
 		"codex-tui/0.179.0 (Debian 13.0.0; x86_64) xterm-256color (codex-tui; 0.179.0)",
-		"Codex Desktop/0.179.0 (Windows 10.0.26100; x86_64) unknown (Codex Desktop; 26.1215.22330)",
-		"codex-tui/0.179.0 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.179.0)",
-	} {
+		"codex_cli_rs/0.179.0 (Fedora 41.0.0; x86_64) kitty",
+	}, persona.NewAccountLinuxUserAgents()...)
+	for _, ua := range accepted {
 		r, err := h.Platform.ValidateCredentials(context.Background(), &pluginv1.ValidateCredentialsRequest{
 			AccountType: TypeDevice, CredentialsJson: `{"access_token":"x","user_agent":"` + ua + `"` + inst + `}`,
 		})
 		if err != nil || len(r.GetErrors()) != 0 {
-			t.Errorf("%q: err=%v errors=%v", ua, err, r.GetErrors())
+			t.Errorf("accepted %q: err=%v errors=%v", ua, err, r.GetErrors())
+		}
+	}
+	for _, nonLinux := range []string{
+		"Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)",
+		"codex-tui/0.179.0 (Mac OS 15.7.1; arm64) Apple_Terminal/455 (codex-tui; 0.179.0)",
+		"Codex Desktop/0.179.0 (Windows 10.0.26100; x86_64) unknown (Codex Desktop; 26.1215.22330)",
+		"codex-tui/0.179.0 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.179.0)",
+	} {
+		r, err := h.Platform.ValidateCredentials(context.Background(), &pluginv1.ValidateCredentialsRequest{
+			AccountType: TypeDevice, CredentialsJson: `{"access_token":"x","user_agent":"` + nonLinux + `"` + inst + `}`,
+		})
+		if err != nil || len(r.GetErrors()) != 1 || r.GetErrors()[0].GetField() != "user_agent" || r.GetErrors()[0].GetCode() != "linux_only" {
+			t.Errorf("non-Linux %q must be rejected with linux_only, got err=%v errors=%v", nonLinux, err, r.GetErrors())
 		}
 	}
 }

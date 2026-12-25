@@ -79,14 +79,19 @@ func isRuneStart(b byte) bool { return b&0xC0 != 0x80 }
 // OnGatewayRequest implements pluginsdk.Hook.
 func (p *Plugin) OnGatewayRequest(_ context.Context, in *pluginv1.GatewayRequestHookRequest) (*pluginv1.GatewayRequestHookResponse, error) {
 	p.stats.checked.Add(1)
-	text := fieldString(in.GetFields()["prompt_text"])
 	allow := &pluginv1.GatewayRequestHookResponse{Decision: pluginv1.GatewayRequestHookResponse_DECISION_ALLOW}
+	rs := p.rules.Load()
+	if len(rs.rules) == 0 {
+		return allow, nil
+	}
+	text := fieldString(in.GetFields()["prompt_text"])
 	if text == "" {
 		return allow, nil
 	}
 	lower := strings.ToLower(text)
-	for _, r := range p.rules.Load().rules {
-		off := r.match(text, lower)
+	foldSafe := rs.hasFastRegex && asciiFoldSafe(text)
+	for _, r := range rs.rules {
+		off := r.match(text, lower, foldSafe)
 		if off < 0 {
 			continue
 		}
@@ -139,35 +144,20 @@ func (p *Plugin) writeBlocks(ctx context.Context, evs []blockEvent) error {
 		return err
 	}
 	logs := make([]model.BlockLog, len(evs))
-	// One counter row per minute, group and model (an INSERT cannot update
-	// a row twice), in the order the events first touch them: the order the
-	// one statement per event this replaces locked them in.
-	type key struct {
-		minute, group int64
-		model         string
-	}
-	var counts []model.StatsMinutely
-	index := map[key]int{}
+	var counts statsBatch
 	for i, ev := range evs {
 		logs[i] = model.BlockLog{OccurredAt: ev.At, RuleID: ev.RuleID, RuleName: ev.RuleName, RequestID: ev.RequestID,
 			UserID: ev.UserID, GroupID: ev.GroupID, Model: ev.Model}
 		if ev.Snippet != "" {
 			logs[i].Snippet = &ev.Snippet
 		}
-		minute := minuteOf(ev.At)
-		k := key{minute.Unix(), ev.GroupID, ev.Model}
-		j, ok := index[k]
-		if !ok {
-			j, index[k] = len(counts), len(counts)
-			counts = append(counts, model.StatsMinutely{Minute: minute, GroupID: ev.GroupID, Model: ev.Model})
-		}
-		counts[j].Blocked++
+		counts.add(ev.At, ev.GroupID, ev.Model, 0, 1)
 	}
 	return db.Transaction(func(tx *gorm.DB) error {
 		if err := pgdb.Insert(tx, logs); err != nil {
 			return err
 		}
-		return addStats(tx, counts)
+		return addStats(tx, counts.rows)
 	})
 }
 

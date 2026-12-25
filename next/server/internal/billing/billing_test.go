@@ -167,19 +167,19 @@ func TestBalanceGate(t *testing.T) {
 	uid := e.user("gate@example.com")
 
 	// No balance row: 0 is not above the default minimum of 0.
-	if err := e.svc.CheckBalance(ctx, uid, nil); !errors.Is(err, core.ErrInsufficientBalance) && core.AsError(err).Code != "insufficient_balance" {
+	if err := checkBalance(ctx, e.svc, uid, nil); !errors.Is(err, core.ErrInsufficientBalance) && core.AsError(err).Code != "insufficient_balance" {
 		t.Fatalf("empty balance: %v", err)
 	}
 	e.mr.FlushAll()
 	if _, err := e.svc.Apply(ctx, core.LedgerChange{UserID: uid, Amount: decimal.NewFromInt(5), Credit: true, Kind: core.LedgerKindAdminAdjust, IdempotencyKey: "g1"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.svc.CheckBalance(ctx, uid, nil); err != nil {
+	if err := checkBalance(ctx, e.svc, uid, nil); err != nil {
 		t.Fatalf("funded: %v", err)
 	}
 	// Cache miss falls back to PostgreSQL and repopulates the cache.
 	e.mr.FlushAll()
-	if err := e.svc.CheckBalance(ctx, uid, nil); err != nil {
+	if err := checkBalance(ctx, e.svc, uid, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !e.mr.Exists("balance:" + itoa(uid)) {
@@ -188,7 +188,7 @@ func TestBalanceGate(t *testing.T) {
 	// min_balance from settings.
 	e.exec(`INSERT INTO settings (key, value) VALUES ('billing', '{"min_balance":"10"}')`)
 	_ = e.bus.Publish(ctx, core.ChannelConfigChanged, []byte(`{}`))
-	if err := e.svc.CheckBalance(ctx, uid, nil); core.AsError(err).Code != "insufficient_balance" {
+	if err := checkBalance(ctx, e.svc, uid, nil); core.AsError(err).Code != "insufficient_balance" {
 		t.Fatalf("below minimum: %v", err)
 	}
 	// Overdraft through usage makes the next request fail.
@@ -197,12 +197,12 @@ func TestBalanceGate(t *testing.T) {
 	if _, err := e.svc.Apply(ctx, core.LedgerChange{UserID: uid, Amount: decimal.NewFromInt(6), Kind: core.LedgerKindUsage, IdempotencyKey: "usage:x"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.svc.CheckBalance(ctx, uid, nil); core.AsError(err).Code != "insufficient_balance" {
+	if err := checkBalance(ctx, e.svc, uid, nil); core.AsError(err).Code != "insufficient_balance" {
 		t.Fatalf("negative balance: %v", err)
 	}
 	// Redis outage: the gate still answers from PostgreSQL.
 	e.mr.Close()
-	if err := e.svc.CheckBalance(ctx, uid, nil); core.AsError(err).Code != "insufficient_balance" {
+	if err := checkBalance(ctx, e.svc, uid, nil); core.AsError(err).Code != "insufficient_balance" {
 		t.Fatalf("redis down: %v", err)
 	}
 }

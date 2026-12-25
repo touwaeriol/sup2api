@@ -20,6 +20,10 @@
 // fails them for no one), bounded by LoadTimeout (a hung connection does
 // not keep them forever); a reader that waits can still leave with its
 // context.
+//
+// Shared is for live state in Redis, which readers take no older than a
+// moment: it reads a batch of keys at once, and past their age readers wait
+// for the new values instead of getting the old ones.
 package snapshot
 
 import (

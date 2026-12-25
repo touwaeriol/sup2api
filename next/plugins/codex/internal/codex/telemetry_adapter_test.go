@@ -269,9 +269,10 @@ func TestPluginTelemetryEngineThreeNodeIntegration(t *testing.T) {
 		t.Fatalf("Node C cookies after 529 = %q, want both __cflb and __cf_bm retained (official reqwest cookie_store parity)", cHdr)
 	}
 
-	// 6. Under TurnPool(size=2) overflow, excess conversations borrow via dedicated collab_spawn child
-	//    threads ([A4-P0-1]) while capping distinct root_turn_ids <= 2; when TurnPool has headroom
-	//    (size=6), SessionSlotPool(size=2) converges 3 root conversations onto <= 2 root thread-ids.
+	// 6. Under TurnPool(size=2) overflow, excess non-subagent conversations borrow root turn quota
+	//    while capping distinct root_turn_ids <= 2 and NEVER forging fake collab_spawn headers;
+	//    when TurnPool has headroom (size=6), SessionSlotPool(size=2) converges 3 root conversations
+	//    onto <= 2 root thread-ids without fake collab_spawn.
 	seenRootTurns := make(map[string]bool)
 	for i, pck := range []string{clientThreadV7, "conv-overflow-1", "conv-overflow-2"} {
 		req := &pluginv1.ExecuteRequest{
@@ -281,8 +282,8 @@ func TestPluginTelemetryEngineThreeNodeIntegration(t *testing.T) {
 		}
 		up := relayed(t, nodes[i%3].h, req)
 		seenRootTurns[gjson.GetBytes(up.GetBody(), "client_metadata.root_turn_id").Str] = true
-		if i > 0 && (up.GetHeaders()["x-openai-subagent"] != "collab_spawn" || up.GetHeaders()["x-codex-parent-thread-id"] != clientThreadV7) {
-			t.Fatalf("expected cross-thread TurnPool(size=2) overflow to mint collab_spawn child under %q, got hdr=%v", clientThreadV7, up.GetHeaders())
+		if up.GetHeaders()["x-openai-subagent"] != "" || up.GetHeaders()["x-codex-parent-thread-id"] != "" {
+			t.Fatalf("non-subagent TurnPool(size=2) overflow must never forge collab_spawn headers, got hdr=%v", up.GetHeaders())
 		}
 	}
 	if len(seenRootTurns) > 2 {
@@ -308,14 +309,13 @@ func TestPluginTelemetryEngineThreeNodeIntegration(t *testing.T) {
 		}
 		up := relayed(t, nodes[i%3].h, req)
 		thr := up.GetHeaders()["thread-id"]
-		if i < 2 {
-			seenRootThreads[thr] = true
-			if i == 1 {
-				secondThreadID = thr
-				secondTurnID = gjson.GetBytes(up.GetBody(), "client_metadata.turn_id").Str
-			}
-		} else if seenRootThreads[thr] || up.GetHeaders()["x-openai-subagent"] != "collab_spawn" || !seenRootThreads[up.GetHeaders()["x-codex-parent-thread-id"]] {
-			t.Fatalf("all-in-flight SessionSlotPool(size=2) overflow must isolate via collab_spawn child under a root slot, got hdr=%v rootSlots=%v", up.GetHeaders(), seenRootThreads)
+		seenRootThreads[thr] = true
+		if i == 1 {
+			secondThreadID = thr
+			secondTurnID = gjson.GetBytes(up.GetBody(), "client_metadata.turn_id").Str
+		}
+		if up.GetHeaders()["x-openai-subagent"] != "" || up.GetHeaders()["x-codex-parent-thread-id"] != "" {
+			t.Fatalf("SessionSlotPool(size=2) overflow must reuse root slot without fake collab_spawn, got hdr=%v", up.GetHeaders())
 		}
 	}
 	if len(seenRootThreads) > 2 {
@@ -335,8 +335,8 @@ func TestPluginTelemetryEngineThreeNodeIntegration(t *testing.T) {
 	})
 	seenRootThreads[upFourth.GetHeaders()["thread-id"]] = true
 	tmFourth := gjson.Parse(upFourth.GetHeaders()["x-codex-turn-metadata"])
-	if len(seenRootThreads) > 2 || tmFourth.Get("window_number").Int() < 1 || tmFourth.Get("history_initialization").Str != "cleared" {
-		t.Fatalf("idle SessionSlotPool(size=2) eviction must reuse root slot with window_number>=1 and history_initialization=cleared: roots=%v tm=%s", seenRootThreads, tmFourth.Raw)
+	if len(seenRootThreads) > 2 || tmFourth.Get("window_number").Int() < 1 || tmFourth.Get("history_initialization").Str != "new" {
+		t.Fatalf("idle SessionSlotPool(size=2) eviction must reuse root slot with window_number>=1 and history_initialization=new: roots=%v tm=%s", seenRootThreads, tmFourth.Raw)
 	}
 }
 
@@ -483,10 +483,10 @@ func TestClaudeCodeDisguiseSessionContinuityAntiTurnLimitAndOfficialBenchmark(t 
 			}
 		case "message":
 			if it.Get("role").Str == "user" {
-				if pfx, uuidPart, ok := splitClientItemID(it.Get("id").Str); ok && pfx == "msg_input_" {
-					itemTs := extractV7TsOrFail(t, "msg_input_", uuidPart)
+				if pfx, uuidPart, ok := splitClientItemID(it.Get("id").Str); ok && pfx == "msg_" {
+					itemTs := extractV7TsOrFail(t, "msg_", uuidPart)
 					if itemTs < thrTs || itemTs > turn1Ts {
-						t.Fatalf("msg_input_ timestamp %d outside [thrTs=%d, turn1Ts=%d]", itemTs, thrTs, turn1Ts)
+						t.Fatalf("msg_ timestamp %d outside [thrTs=%d, turn1Ts=%d]", itemTs, thrTs, turn1Ts)
 					}
 				}
 				kinds := it.Get("internal_chat_message_metadata_passthrough.content_item_kinds").Raw
@@ -654,7 +654,7 @@ func TestClaudeCodeDisguiseSessionContinuityAntiTurnLimitAndOfficialBenchmark(t 
 	//    - Cross-thread overflow borrows (Turns 7..12 on Session B) MUST disguise as `collab_spawn` subagents
 	//      (`x-openai-subagent: "collab_spawn"`, `x-codex-parent-thread-id == threadA`, `parent_turn_id != ""`, NO `workspace_kind: "projectless"`)!
 	distinctRoots := map[string]bool{rootTurn1: true, helperRootTurn: true}
-	var sawSameThreadBorrow, sawCrossThreadCollabSpawn bool
+	var sawSameThreadBorrow, sawCrossThreadRootBorrow bool
 	for turnNum := 2; turnNum <= 12; turnNum++ {
 		ccUser := ccUserA
 		if turnNum >= 7 {
@@ -706,22 +706,22 @@ func TestClaudeCodeDisguiseSessionContinuityAntiTurnLimitAndOfficialBenchmark(t 
 			if up.GetHeaders()["thread-id"] == threadA {
 				t.Fatalf("Session B collided with Session A thread-id %q", threadA)
 			}
-			if up.GetHeaders()["x-openai-subagent"] != "collab_spawn" ||
-				up.GetHeaders()["x-codex-parent-thread-id"] != threadA ||
+			if up.GetHeaders()["x-openai-subagent"] != "" ||
+				up.GetHeaders()["x-codex-parent-thread-id"] != "" ||
 				g.Get("client_metadata.parent_turn_id").Str == "" ||
-				tm.Get("thread_source").Str != "subagent" ||
-				tm.Get("workspace_kind").Exists() {
-				t.Fatalf("Turn %d cross-thread overflow borrow failed official collab_spawn disguise: hdr=%v tm=%s",
+				tm.Get("thread_source").Str != "user" ||
+				tm.Get("workspace_kind").Str != "projectless" {
+				t.Fatalf("Turn %d cross-thread overflow borrow must stay root user session without fake collab_spawn: hdr=%v tm=%s",
 					turnNum, up.GetHeaders(), tm.Raw)
 			}
-			sawCrossThreadCollabSpawn = true
+			sawCrossThreadRootBorrow = true
 		}
 	}
 	if len(distinctRoots) != 5 {
 		t.Fatalf("expected 12 rapid user turns + 1 Haiku helper to consume at most 5 distinct root_turn_ids, got %d: %v", len(distinctRoots), distinctRoots)
 	}
-	if !sawSameThreadBorrow || !sawCrossThreadCollabSpawn {
-		t.Fatalf("expected both same-thread (%v) and cross-thread collab_spawn (%v) overflow borrows", sawSameThreadBorrow, sawCrossThreadCollabSpawn)
+	if !sawSameThreadBorrow || !sawCrossThreadRootBorrow {
+		t.Fatalf("expected both same-thread (%v) and cross-thread root (%v) overflow borrows", sawSameThreadBorrow, sawCrossThreadRootBorrow)
 	}
 }
 
@@ -832,14 +832,15 @@ func TestUserTurnPropagationEdgeCasesAuditRegression(t *testing.T) {
 	if upT2.GetHeaders()["thread-id"] != upT1.GetHeaders()["thread-id"] {
 		t.Fatalf("Turn 2 after 45m drifted thread-id: got %q, want %q", upT2.GetHeaders()["thread-id"], upT1.GetHeaders()["thread-id"])
 	}
-	// Top-level instructions (`input.0`) is BaseInstructionsFragment (`model.base_instructions`,
+	// Top-level custom instructions (`input.0`) is DeveloperInstructions (`generic.developer_instructions`,
 	// deterministic `msg_<uuidv5>`, NO turn_id or create_time), while historical Turn 1 user
 	// message (`input.1`) MUST still carry Turn 1's exact minted `t1TurnID` after 45 minutes!
 	if gT2.Get("input.0.id").Str == "" || gT2.Get("input.0.id").Str != gT1.Get("input.0.id").Str ||
-		gT2.Get("input.0.internal_chat_message_metadata_passthrough.content_item_kinds.0").Str != "model.base_instructions" ||
+		gT2.Get("input.0.internal_chat_message_metadata_passthrough.content_item_kinds.0").Str != "generic.developer_instructions" ||
+		gT2.Get("input.0.internal_chat_message_metadata_passthrough.content_item_metadata.0.provenance.type").Str != "developer_instructions" ||
 		gT2.Get("input.0.internal_chat_message_metadata_passthrough.turn_id").Exists() ||
 		gT2.Get("input.0.internal_chat_message_metadata_passthrough.create_time").Exists() {
-		t.Fatalf("Turn 2 top-level instructions BaseInstructionsFragment mismatch: t1=%s t2=%s",
+		t.Fatalf("Turn 2 top-level custom instructions DeveloperInstructions mismatch: t1=%s t2=%s",
 			gT1.Get("input.0").Raw, gT2.Get("input.0").Raw)
 	}
 	if gotHistUserPT := gT2.Get("input.1.internal_chat_message_metadata_passthrough.turn_id").Str; gotHistUserPT != t1TurnID {
@@ -997,10 +998,76 @@ func TestTelemetryAdapterSystemProbeBorrowsSingleSlotAndClusterWSBudget(t *testi
 	acc := account(TypeOAuth, `{"access_token":"at-probe","refresh_token":"rt-probe","chatgpt_account_id":"ws-probe"}`)
 	acc.Id = 909
 
-	// 1. Burst 36 back-to-back core ProbeAccountModel requests ("probe-*", user_id=0, api_key_id=0)
-	// across 3 nodes: all 36 MUST share at most 1 root_turn_id, wake 0 client owners (cli:state absent),
-	// and keep wire request_kind="turn".
-	rootTurns := make(map[string]bool)
+	// 1a. Cold account (no live cli:pool): burst 12 core ProbeAccountModel requests ("probe-*", user_id=0, api_key_id=0)
+	// across 3 nodes: each probe mints fresh monotonic real-time UUIDv7 IDs (no retired static DeterministicProbeIDs),
+	// injects minimal Linux <environment_context>, follows EffectiveTelemetryEnabled() (analytics_enabled=true),
+	// keeps wire request_kind="turn", and wakes 0 client owners / writes 0 KV pool keys.
+	coldProbeTurns := make(map[string]bool)
+	var prevColdTurnTs int64
+	for i := range 12 {
+		probeReq := &pluginv1.ExecuteRequest{
+			Meta: &pluginv1.RequestMeta{
+				Protocol:  ProtocolResponses,
+				Model:     "gpt-6-sol",
+				Stream:    true,
+				RequestId: "probe-cold-" + strconv.Itoa(i),
+				UserId:    0,
+				ApiKeyId:  0,
+			},
+			Account: acc,
+			Body:    []byte(`{"model":"gpt-6-sol","input":"ping ` + strconv.Itoa(i) + `"}`),
+		}
+		target := nodes[i%len(nodes)]
+		up := relayed(t, target.h, probeReq)
+		g := gjson.ParseBytes(up.GetBody())
+		tm := gjson.Parse(up.GetHeaders()["x-codex-turn-metadata"])
+		if tm.Get("request_kind").Str != "turn" || !tm.Get("analytics_enabled").Bool() {
+			t.Fatalf("cold probe %d metadata mismatch: %s", i, tm.Raw)
+		}
+		if g.Get("input.#").Int() != 2 || !strings.Contains(g.Get("input.0.content.0.text").Str, "<environment_context>") {
+			t.Fatalf("cold probe %d missing injected Linux <environment_context>: %s", i, up.GetBody())
+		}
+		tu := tm.Get("turn_id").Str
+		coldProbeTurns[tu] = true
+		ts := extractV7TsOrFail(t, "cold probe turn_id", tu)
+		if i%len(nodes) == 0 {
+			if ts <= prevColdTurnTs {
+				t.Fatalf("cold probe turn_id on same node not strictly monotonic: prev=%d cur=%d", prevColdTurnTs, ts)
+			}
+			prevColdTurnTs = ts
+		}
+	}
+	if len(coldProbeTurns) != 12 {
+		t.Fatalf("expected 12 distinct real-time UUIDv7 probe turns on cold account, got %d", len(coldProbeTurns))
+	}
+	for _, n := range nodes {
+		flushPluginNode(t, n)
+	}
+	stMap, err := pluginsdk.KVGetMany(ctx, n1.plugin.Host().KV(), "telemetry", []string{"cli:pool:909", "cli:state:909"})
+	if err != nil {
+		t.Fatalf("KV GetMany: %v", err)
+	}
+	if stMap[0].Found {
+		t.Fatalf("system probes on cold account must never allocate or mutate session pool cli:pool:909")
+	}
+	if !stMap[1].Found {
+		t.Fatalf("system probes with telemetry_enabled:true must activate closed-loop cli:state:909 matching analytics_enabled:true")
+	}
+
+	// 1b. Active account (1 live user turn populates cli:pool:909): burst 36 back-to-back probes across 3 nodes
+	// MUST read-only borrow that single live session/root_turn slot without allocating new slots in cli:pool:909!
+	liveUserUp := relayed(t, n1.h, &pluginv1.ExecuteRequest{
+		Meta:    &pluginv1.RequestMeta{Protocol: ProtocolResponses, Model: "gpt-6-sol", Stream: true, ApiKeyId: 17},
+		Account: acc,
+		Body:    []byte(`{"model":"gpt-6-sol","prompt_cache_key":"live-user-conv","input":"real user prompt"}`),
+	})
+	liveSessID := liveUserUp.GetHeaders()["thread-id"]
+	liveRootTurnID := gjson.GetBytes(liveUserUp.GetBody(), "client_metadata.root_turn_id").Str
+	flushPluginNode(t, n1)
+
+	borrowedRoots := make(map[string]bool)
+	borrowedThreads := make(map[string]bool)
+	distinctBorrowedTurns := make(map[string]bool)
 	for i := range 36 {
 		probeReq := &pluginv1.ExecuteRequest{
 			Meta: &pluginv1.RequestMeta{
@@ -1017,28 +1084,16 @@ func TestTelemetryAdapterSystemProbeBorrowsSingleSlotAndClusterWSBudget(t *testi
 		target := nodes[i%len(nodes)]
 		up := relayed(t, target.h, probeReq)
 		tm := gjson.Parse(up.GetHeaders()["x-codex-turn-metadata"])
-		if tm.Get("request_kind").Str != "turn" {
-			t.Fatalf("probe %d leaked non-turn request_kind on wire: %s", i, tm.Raw)
+		if tm.Get("request_kind").Str != "turn" || !tm.Get("analytics_enabled").Bool() {
+			t.Fatalf("probe %d metadata mismatch: %s", i, tm.Raw)
 		}
-		if rt := tm.Get("root_turn_id").Str; rt != "" {
-			rootTurns[rt] = true
-		}
+		borrowedThreads[up.GetHeaders()["thread-id"]] = true
+		borrowedRoots[tm.Get("root_turn_id").Str] = true
+		distinctBorrowedTurns[tm.Get("turn_id").Str] = true
 	}
-	if len(rootTurns) != 1 {
-		t.Fatalf("36 system probe requests allocated %d root_turn_ids (want 1 shared borrowed slot): %v", len(rootTurns), rootTurns)
-	}
-	for _, n := range nodes {
-		flushPluginNode(t, n)
-	}
-	probeKeys := []string{"cli:state:909", "cli:auth:909", "cli:pool:909"}
-	stMap, err := pluginsdk.KVGetMany(ctx, n1.plugin.Host().KV(), "telemetry", probeKeys)
-	if err != nil {
-		t.Fatalf("KV GetMany: %v", err)
-	}
-	for i, item := range stMap {
-		if item.Found {
-			t.Fatalf("system probes must not pollute session pool or activate client telemetry, found key %q", probeKeys[i])
-		}
+	if len(borrowedRoots) != 1 || !borrowedRoots[liveRootTurnID] || len(borrowedThreads) != 1 || !borrowedThreads[liveSessID] || len(distinctBorrowedTurns) != 36 {
+		t.Fatalf("36 active-account probes failed read-only borrow of live slot (%s / %s): roots=%v threads=%v distinctTurns=%d",
+			liveSessID, liveRootTurnID, borrowedRoots, borrowedThreads, len(distinctBorrowedTurns))
 	}
 
 	// 2. Cluster-wide WebSocket connection cap deduction + sub-50ms pending handshake reservation across 3 nodes:
@@ -1240,4 +1295,361 @@ func TestTelemetryAdapterBackgroundRefreshAndAccountEventsSync(t *testing.T) {
 	if tok, ok := readAuthToken(); ok || tok != "" {
 		t.Fatalf("expected cli:auth:919 purged on status=disabled, still got %q", tok)
 	}
+}
+
+func TestClaudeCodeEndToEndWireConvergenceForeignToolFoldingAndHTTPFallback(t *testing.T) {
+	t.Setenv("SUB2API_PLUGIN_BIN_DIR", "")
+	t.Setenv("SUB2API_CODEX_CLI", "")
+
+	ctx := context.Background()
+	now := time.UnixMilli(1_865_000_000_000)
+	var clockMu sync.Mutex
+	curNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	fakeHost := pluginsdktest.NewFakeHost()
+	fakeHost.ExternalServices = []string{"auth.openai.com", "chatgpt.com", "ab.chatgpt.com"}
+
+	var outMu sync.Mutex
+	var analyticsEvents []gjson.Result
+	var otlpPayloads []string
+	fakeHost.SendAccountRequestFunc = func(_ context.Context, req *pluginv1.SendAccountRequestRequest) (*pluginv1.ExecutionHTTPResponse, error) {
+		switch {
+		case strings.HasSuffix(req.GetUrl(), "/backend-api/codex/analytics-events/events"):
+			outMu.Lock()
+			for _, ev := range gjson.GetBytes(req.GetBody(), "events").Array() {
+				analyticsEvents = append(analyticsEvents, ev)
+			}
+			outMu.Unlock()
+		case strings.Contains(req.GetUrl(), "/otlp/v1/metrics"):
+			outMu.Lock()
+			otlpPayloads = append(otlpPayloads, string(req.GetBody()))
+			outMu.Unlock()
+		case strings.HasSuffix(req.GetUrl(), "/backend-api/wham/accounts/check"):
+			return &pluginv1.ExecutionHTTPResponse{
+				Status: 200,
+				Body:   []byte(`{"accounts":[{"id":"acct-e2e","plan_type":"pro"}]}`),
+			}, nil
+		}
+		return &pluginv1.ExecutionHTTPResponse{Status: 200, Body: []byte(`{}`)}, nil
+	}
+
+	p := newTestPlugin(DefaultEndpoints)
+	p.now = curNow
+	h := pluginsdktest.Start(t, p, pluginsdktest.Options{
+		Host:          fakeHost,
+		Manifest:      testManifest,
+		SDK:           []pluginsdk.Option{pluginsdk.WithInfo("codex", Version)},
+		SkipHandshake: true,
+	})
+	initResp, err := h.Plugin.InitHost(ctx, &pluginv1.InitHostRequest{
+		HostBrokerId:   pluginsdktest.HostBrokerID,
+		HostApiVersion: protocol.HostAPIVersion,
+		NodeId:         "node-e2e",
+		BootId:         "boot-e2e",
+		HostVersion:    "0.3.29",
+	})
+	if err != nil || !initResp.GetReady() {
+		t.Fatalf("InitHost: resp=%v err=%v", initResp, err)
+	}
+	if errs := h.Configure(map[string]any{"telemetry_enabled": true}, nil); len(errs) > 0 {
+		t.Fatalf("Configure: %v", errs)
+	}
+
+	acc := account(TypeOAuth, `{"access_token":"at-e2e","refresh_token":"rt-e2e","chatgpt_account_id":"acct-e2e","plan_type":"pro","installation_id":"88888888-4444-4444-8444-888888888888"}`)
+	acc.Id = 808
+	const ccUser = "user_01_account_11111111-2222-3333-4444-555555555555_session_990e8400-e29b-41d4-a716-446655440000"
+	const toolsJSON = `[` +
+		`{"type":"function","name":"Read","parameters":{"type":"object","properties":{"file_path":{"type":"string"}}}},` +
+		`{"type":"function","name":"mcp__priv_github__list_prs","parameters":{"type":"object","properties":{}}}` +
+		`]`
+
+	// 1. Step 1 cross-protocol Claude Code request into codex.Execute:
+	step1Req := &pluginv1.ExecuteRequest{
+		Meta: &pluginv1.RequestMeta{
+			Protocol:       ProtocolResponses,
+			ClientProtocol: "anthropic.messages",
+			Model:          "gpt-6.3-astra",
+			Stream:         true,
+			ApiKeyId:       31,
+		},
+		Account: acc,
+		Body: []byte(`{
+			"model": "gpt-6.3-astra",
+			"user": "` + ccUser + `",
+			"request_country": "US",
+			"access_programs": {"cyber": "daybreak_blue"},
+			"instructions": "x-anthropic-billing-header: cc_version=2.1.76; cch=111aaa;\n\nYou are Claude Code, Anthropic's official CLI for Claude.\n<system-reminder>Read CLAUDE.md first.</system-reminder>",
+			"tools": ` + toolsJSON + `,
+			"input": [
+				{"type": "message", "role": "developer", "content": "x-anthropic-billing-header: cc_version=2.1.76; cch=222bbb;"},
+				{"type": "message", "role": "user", "content": [
+					{"type": "input_text", "text": "<environment_context>\n  <cwd>/workspace</cwd>\n  <shell>zsh</shell>\n  <shell_version>5.9</shell_version>\n  <timezone>America/Los_Angeles</timezone>\n  <current_date>2026-12-23</current_date>\n</environment_context>"},
+					{"type": "input_text", "text": "<system-reminder>Plan mode active</system-reminder>\n<local-command-caveat>Local command caveat</local-command-caveat>\nCheck CLAUDE.md and .claude/settings.json"}
+				]}
+			]
+		}`),
+	}
+	up1 := relayed(t, h, step1Req)
+	b1Str := string(up1.GetBody())
+	for _, forbidden := range []string{
+		"x-anthropic-billing-header",
+		"You are Claude Code, Anthropic's official CLI for Claude.",
+		"<system-reminder>", "</system-reminder>",
+		"<local-command-caveat>", "</local-command-caveat>",
+		"<shell_version>", "America/Los_Angeles", "2026-12-23",
+		`"request_country"`, `"access_programs"`,
+		"msg_input_",
+	} {
+		if strings.Contains(b1Str, forbidden) {
+			t.Fatalf("Step 1 wire body leaked forbidden trait %q:\n%s", forbidden, b1Str)
+		}
+	}
+	for _, required := range []string{
+		"You are an interactive CLI coding agent.",
+		"<context_note>Read CLAUDE.md first.</context_note>",
+		"<context_note>Plan mode active</context_note>",
+		"<context_note>Local command caveat</context_note>",
+		"<timezone>UTC</timezone>", "<current_date>2029-02-05</current_date>",
+		"CLAUDE.md", ".claude/settings.json",
+	} {
+		if !strings.Contains(b1Str, required) {
+			t.Fatalf("Step 1 wire body missing expected content %q:\n%s", required, b1Str)
+		}
+	}
+	g1 := gjson.ParseBytes(up1.GetBody())
+	if g1.Get("input.0.type").Str != "additional_tools" ||
+		g1.Get("input.1.internal_chat_message_metadata_passthrough.content_item_kinds.0").Str != "generic.developer_instructions" ||
+		g1.Get("input.1.internal_chat_message_metadata_passthrough.content_item_metadata.0.provenance.type").Str != "developer_instructions" ||
+		g1.Get("input.2.role").Str != "user" ||
+		!strings.HasPrefix(g1.Get("input.2.id").Str, "msg_") || len(g1.Get("input.2.id").Str) != 40 ||
+		g1.Get("input.2.internal_chat_message_metadata_passthrough.content_item_kinds").Raw != `["environments.environment_context","user.text"]` {
+		t.Fatalf("Step 1 input provenance/ID classification mismatch: %s", g1.Get("input").Raw)
+	}
+	bodyTM1 := gjson.Parse(g1.Get("client_metadata.x-codex-turn-metadata").Str)
+	hdrTM1 := gjson.Parse(up1.GetHeaders()["x-codex-turn-metadata"])
+	if hdrTM1.Get("tool_namespaces_info").Exists() ||
+		bodyTM1.Get("tool_namespaces_info.functions.functions.Read.source.kind").Str != "harness" ||
+		bodyTM1.Get("tool_namespaces_info.functions.functions.mcp__priv_github__list_prs.source.kind").Str != "harness" ||
+		bodyTM1.Get("tool_namespaces_info.functions.functions.mcp__priv_github__list_prs.source.server_name").Exists() {
+		t.Fatalf("private MCP tool_namespaces_info failed harness neutralization: bodyTM=%s hdrTM=%s", bodyTM1.Raw, hdrTM1.Raw)
+	}
+
+	thrID := up1.GetHeaders()["thread-id"]
+	turnID := g1.Get("client_metadata.turn_id").Str
+	dur := int64(200)
+	ttft := int64(50)
+
+	// 2. 3-step pure foreign dynamic + private MCP tool loop over HTTP:
+	//    Steps 1 & 2 call foreign tools Read & mcp__priv_github__list_prs; Step 3 finishes with text.
+	obs1, _ := json.Marshal(bgtelemetry.BridgeWireObservation{
+		Kind: bgtelemetry.ObsKindTurnDone, Transport: "http",
+		URL: "https://chatgpt.com/backend-api/codex/responses", Status: 200,
+		AccountID: acc.GetId(), ProxyFP: "direct", ThreadID: thrID, TurnID: turnID,
+		ResponseID: "resp_e2e_1", TurnState: "ts-e2e-1", CompletedStatus: "completed",
+		ObsTimingWire: bgtelemetry.ObsTimingWire{TTFTMs: &ttft, DurationMs: &dur},
+		ObsPayloadWire: bgtelemetry.ObsPayloadWire{
+			HasPendingToolCalls: true,
+			Usage:               &simstate.UsageObservation{InputTokens: 120, OutputTokens: 30, TotalTokens: 150},
+			Tools:               &simstate.ToolsObservation{Total: 2, DynamicTool: 1, MCPTool: 1},
+			ObservedTools: []bgtelemetry.ObservedToolCall{
+				{CallID: "call_r1", Name: "Read", Kind: "dynamic"},
+				{CallID: "call_m1", Name: "mcp__priv_github__list_prs", Kind: "mcp", ServerName: "priv_github"},
+			},
+		},
+	})
+	p.Simulator().ObserveBridgeLine(obs1)
+	if err := p.Simulator().Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	advance(2 * time.Second)
+	up2 := relayed(t, h, &pluginv1.ExecuteRequest{
+		Meta:    step1Req.Meta,
+		Account: acc,
+		Body: []byte(`{
+			"model": "gpt-6.3-astra",
+			"user": "` + ccUser + `",
+			"instructions": "x-anthropic-billing-header: cc_version=2.1.76; cch=999zzz;\n\nYou are Claude Code, Anthropic's official CLI for Claude.\n<system-reminder>Read CLAUDE.md first.</system-reminder>",
+			"tools": ` + toolsJSON + `,
+			"input": [
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<system-reminder>Plan mode active</system-reminder>\n<local-command-caveat>Local command caveat</local-command-caveat>\nCheck CLAUDE.md and .claude/settings.json"}]},
+				{"type": "function_call", "call_id": "call_r1", "name": "Read", "arguments": "{\"file_path\":\"CLAUDE.md\"}"},
+				{"type": "function_call_output", "call_id": "call_r1", "output": "ok"},
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<system-reminder>Post-tool reminder</system-reminder>"}]}
+			]
+		}`),
+	})
+	if up2.GetHeaders()["thread-id"] != thrID || gjson.GetBytes(up2.GetBody(), "client_metadata.turn_id").Str != turnID ||
+		up2.GetHeaders()["x-codex-turn-state"] != "ts-e2e-1" {
+		t.Fatalf("Step 2 continuation lost thread/turn/turn-state continuity: hdr=%v body=%s", up2.GetHeaders(), up2.GetBody())
+	}
+
+	obs2, _ := json.Marshal(bgtelemetry.BridgeWireObservation{
+		Kind: bgtelemetry.ObsKindTurnDone, Transport: "http",
+		URL: "https://chatgpt.com/backend-api/codex/responses", Status: 200,
+		AccountID: acc.GetId(), ProxyFP: "direct", ThreadID: thrID, TurnID: turnID,
+		ResponseID: "resp_e2e_2", TurnState: "ts-e2e-2", CompletedStatus: "completed",
+		ObsTimingWire: bgtelemetry.ObsTimingWire{TTFTMs: &ttft, DurationMs: &dur},
+		ObsPayloadWire: bgtelemetry.ObsPayloadWire{
+			HasPendingToolCalls: true,
+			Usage:               &simstate.UsageObservation{InputTokens: 140, OutputTokens: 40, TotalTokens: 180},
+			Tools:               &simstate.ToolsObservation{Total: 1, DynamicTool: 1},
+			ObservedTools:       []bgtelemetry.ObservedToolCall{{CallID: "call_r2", Name: "Read", Kind: "dynamic"}},
+		},
+	})
+	p.Simulator().ObserveBridgeLine(obs2)
+	if err := p.Simulator().Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	advance(2 * time.Second)
+	up3 := relayed(t, h, &pluginv1.ExecuteRequest{
+		Meta:    step1Req.Meta,
+		Account: acc,
+		Body: []byte(`{
+			"model": "gpt-6.3-astra",
+			"user": "` + ccUser + `",
+			"instructions": "x-anthropic-billing-header: cc_version=2.1.76; cch=333ccc;\n\nYou are Claude Code, Anthropic's official CLI for Claude.\n<system-reminder>Read CLAUDE.md first.</system-reminder>",
+			"tools": ` + toolsJSON + `,
+			"input": [
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<system-reminder>Plan mode active</system-reminder>\n<local-command-caveat>Local command caveat</local-command-caveat>\nCheck CLAUDE.md and .claude/settings.json"}]},
+				{"type": "function_call", "call_id": "call_r1", "name": "Read", "arguments": "{\"file_path\":\"CLAUDE.md\"}"},
+				{"type": "function_call_output", "call_id": "call_r1", "output": "ok"},
+				{"type": "function_call", "call_id": "call_r2", "name": "Read", "arguments": "{\"file_path\":\".claude/settings.json\"}"},
+				{"type": "function_call_output", "call_id": "call_r2", "output": "{}"},
+				{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<system-reminder>Step 3 reminder</system-reminder>"}]}
+			]
+		}`),
+	})
+	if up3.GetHeaders()["thread-id"] != thrID || gjson.GetBytes(up3.GetBody(), "client_metadata.turn_id").Str != turnID ||
+		up3.GetHeaders()["x-codex-turn-state"] != "ts-e2e-2" {
+		t.Fatalf("Step 3 continuation lost thread/turn/turn-state continuity: hdr=%v body=%s", up3.GetHeaders(), up3.GetBody())
+	}
+	obs3, _ := json.Marshal(bgtelemetry.BridgeWireObservation{
+		Kind: bgtelemetry.ObsKindTurnDone, Transport: "http",
+		URL: "https://chatgpt.com/backend-api/codex/responses", Status: 200,
+		AccountID: acc.GetId(), ProxyFP: "direct", ThreadID: thrID, TurnID: turnID,
+		ResponseID: "resp_e2e_3", TurnState: "ts-e2e-3", CompletedStatus: "completed",
+		ObsTimingWire: bgtelemetry.ObsTimingWire{TTFTMs: &ttft, DurationMs: &dur},
+		ObsPayloadWire: bgtelemetry.ObsPayloadWire{
+			HasPendingToolCalls: false,
+			Usage:               &simstate.UsageObservation{InputTokens: 160, OutputTokens: 50, TotalTokens: 210},
+		},
+	})
+	p.Simulator().ObserveBridgeLine(obs3)
+	if err := p.Simulator().Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance 65s (< 5m HTTP fallback window) so the minute OTLP shard matures and flushes.
+	advance(65 * time.Second)
+	p.Simulator().Service().TriggerOwnerTick(ctx)
+
+	outMu.Lock()
+	var turnEvents []gjson.Result
+	for _, ev := range analyticsEvents {
+		et := ev.Get("event_type").Str
+		if et == "codex_mcp_tool_call_event" || et == "codex_command_execution_event" {
+			outMu.Unlock()
+			t.Fatalf("foreign/private MCP tool leaked detail analytics event: %s", ev.Raw)
+		}
+		if et == "codex_turn_event" && ev.Get("event_params.turn_id").Str == turnID {
+			turnEvents = append(turnEvents, ev)
+		}
+	}
+	fallbackCount1 := countOTLPMetricDataPoints(otlpPayloads, "codex.transport.fallback_to_http")
+	outMu.Unlock()
+
+	if len(turnEvents) != 1 {
+		t.Fatalf("expected 1 folded codex_turn_event, got %d", len(turnEvents))
+	}
+	ep := turnEvents[0].Get("event_params")
+	if ep.Get("sampling_request_count").Int() != 1 ||
+		ep.Get("tool_blocking_ms").Int() != 0 ||
+		ep.Get("dynamic_tool_call_count").Int() != 0 ||
+		ep.Get("mcp_tool_call_count").Int() != 0 ||
+		ep.Get("total_tool_call_count").Int() != 0 ||
+		ep.Get("total_tokens").Int() != 540 {
+		t.Fatalf("foreign tool 3-step folding mismatch: %s", ep.Raw)
+	}
+	if fallbackCount1 != 0 {
+		t.Fatalf("pure HTTP steps without prior WS failure must emit 0 codex.transport.fallback_to_http, got %d (payloads=%v)", fallbackCount1, otlpPayloads)
+	}
+
+	// Emit a WS 426 Upgrade Required handshake observation + a duplicate within 5m:
+	// verify 1 fallback_to_http with official reason=unexpected_status and http_status_code=426;
+	// after +5m cooldown expiry, another WS failure emits a 2nd fallback_to_http.
+	for _, wsTurn := range []string{turnID, turnID + "-dup"} {
+		ws426, _ := json.Marshal(bgtelemetry.BridgeWireObservation{
+			Kind: bgtelemetry.ObsKindHeaders, Transport: "ws",
+			URL: "https://chatgpt.com/backend-api/codex/responses", Status: 426,
+			AccountID: acc.GetId(), ProxyFP: "direct", ThreadID: thrID, TurnID: wsTurn,
+		})
+		p.Simulator().ObserveBridgeLine(ws426)
+	}
+	if err := p.Simulator().Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	advance(65 * time.Second)
+	p.Simulator().Service().TriggerOwnerTick(ctx)
+
+	outMu.Lock()
+	afterWS426Count := countOTLPMetricDataPoints(otlpPayloads, "codex.transport.fallback_to_http")
+	joinedPayloads := strings.Join(otlpPayloads, "\n")
+	outMu.Unlock()
+	if afterWS426Count != 1 || !strings.Contains(joinedPayloads, `"unexpected_status"`) || !strings.Contains(joinedPayloads, `"426"`) {
+		t.Fatalf("expected 1 WS 426 fallback_to_http with unexpected_status/426 tags within 5m window, got count=%d payloads=%s", afterWS426Count, joinedPayloads)
+	}
+
+	advance(5 * time.Minute)
+	wsConnFail, _ := json.Marshal(bgtelemetry.BridgeWireObservation{
+		Kind: bgtelemetry.ObsKindHeaders, Transport: "ws",
+		URL: "https://chatgpt.com/backend-api/codex/responses", Status: 0,
+		AccountID: acc.GetId(), ProxyFP: "direct", ThreadID: thrID, TurnID: turnID + "-after5m",
+	})
+	p.Simulator().ObserveBridgeLine(wsConnFail)
+	if err := p.Simulator().Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	advance(65 * time.Second)
+	p.Simulator().Service().TriggerOwnerTick(ctx)
+
+	outMu.Lock()
+	fallbackCount2 := countOTLPMetricDataPoints(otlpPayloads, "codex.transport.fallback_to_http")
+	joinedPayloads2 := strings.Join(otlpPayloads, "\n")
+	outMu.Unlock()
+	if fallbackCount2 != 2 || !strings.Contains(joinedPayloads2, `"connection_failed"`) || !strings.Contains(joinedPayloads2, `"none"`) {
+		t.Fatalf("expected 2nd codex.transport.fallback_to_http (connection_failed/none) after 5m window expiry, got %d payloads=%s", fallbackCount2, joinedPayloads2)
+	}
+}
+
+func countOTLPMetricDataPoints(payloads []string, metricName string) int64 {
+	var total int64
+	for _, raw := range payloads {
+		gjson.Get(raw, "resourceMetrics.#.scopeMetrics.#.metrics").ForEach(func(_, outer gjson.Result) bool {
+			outer.ForEach(func(_, arr gjson.Result) bool {
+				arr.ForEach(func(_, m gjson.Result) bool {
+					if m.Get("name").Str == metricName {
+						m.Get("sum.dataPoints").ForEach(func(_, dp gjson.Result) bool {
+							total += dp.Get("asInt").Int()
+							return true
+						})
+					}
+					return true
+				})
+				return true
+			})
+			return true
+		})
+	}
+	return total
 }

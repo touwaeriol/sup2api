@@ -11,7 +11,8 @@ export function forms(t: (key: string) => string): Record<string, Component> {
   return {
     AnthropicKeyForm: createApiKeyForm({
       apiKey: { placeholder: () => 'sk-ant-...', help: () => t('apiKey.help') },
-      baseUrl: { presets: ['https://api.anthropic.com'], placeholder: () => t('baseUrl.placeholder'), help: () => t('baseUrl.help') }
+      baseUrl: { presets: ['https://api.anthropic.com'], placeholder: () => t('baseUrl.placeholder'), help: () => t('baseUrl.help') },
+      countTokens: true
     })
   }
 }

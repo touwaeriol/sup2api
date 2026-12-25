@@ -357,6 +357,9 @@
 | `rl:account:{id}:spms:{秒}`、`rl:account:{id}:m:{key}:spms:{秒}`、`rl:account:{id}:md:{model}:spms:{秒}` | ZSET 同一周期内出现过的粘性会话：member = 粘性会话键（WebSocket 连接没有粘性键时为 `conn:{首轮请求 ID}`，§71.2），score = 最后出现的段号；每次写入删除 score < 当前段 − 20 的成员，TTL 同上。`req:{请求 ID}` 不写入。周期是 key 名的一部分，改周期即换新计数。2026-11-11 前是 ZSET `…:spm`（score = 毫秒时间），不再读写 | A |
 | `rl:apikey:{id}:rpmb`、`rl:apikey:{id}:tpmb` | HASH API Key 近 60 秒窗口的分段计数，格式同账号（§60.3、§68.3）；API Key 没有会话上限 | A |
 | `slot:account-model:{key}:{id}` | ZSET 账号某个模型列表的并发槽位，格式同 `slot:{kind}:{id}`（§68.2） | D |
+| `queue:account:{id}` | HASH 账号的排队者：field = `{boot_id}:{请求 ID}:{随机}`（与它拿到的槽位成员相同），value = JSON `{num, seen, caps}`（号、最近来问的 Redis 毫秒时间、它模型的有上限槽位键和上限）；只由占位脚本写入（入队和占位是同一步），3 秒没来问的行作废，键在最后一次写入 3 秒后过期（§78.5） | D |
+| `queue:accounts` | ZSET 有人排队的账号：member = 账号 id，score = 最近有排队者来问的 Redis 毫秒时间；每次写入和读取时删掉 3 秒前的，最后一人离队时移除，键在最后一次写入 3 秒后过期（§78.5） | D |
+| ~~`slot:account-wait:{id}`~~ | 已删除（2026-12-22）：排队人数改为数 `queue:account:{id}`；旧版本节点留下的成员随槽位 TTL 过期 | D |
 
 广播频道：`plugin:events`、`authz:changed`、`account:changed`、`config:changed`、`apikey:changed`（`core/ports_cluster.go`；`apikey:changed` 的 payload 是 `core.APIKeyChange`，§168）。权限版本以 PG `authz_meta` 为准，Redis 不存。`authz:changed` payload：JSON `{"v":授权版本,"p":策略版本?,"u":[用户 id]?}`（0.1.290）：`u` 是只改了这些用户的角色或状态的写入，`p` 是策略写入后的策略版本（§99.4）；不是这个格式的 payload 不当作变化，节点改为读一次版本。`config:changed` payload：代理 `{"type":"proxy","id":N}`，插件配置 `{"type":"config","plugin_key":k}`，系统设置 `{"key":"settings.<分组>"}`（插件可读的分组同时通知各节点的插件进程，§107.3），其余核心缓存 `{"key":k}`（如 `prices`、`price_rules`、`sticky_rules`）。`account:changed` payload：账号变更 `{"account_id":N,"group_ids":[变更后所在的分组]}`（0.3.14 起；读不到分组时 `group_ids` 为 `null`），额度写入 `{"account_id":N,"kind":"quota"}`，批量变更不带 `account_id`（如 `{"reason":"group_deleted"}`），见 §167。`plugin:events` payload：`{"type":"rollout"|"config","plugin_key","rollout_id"?}`。
 
@@ -730,6 +733,8 @@ POST `/me/api-keys/:id/rotate` 强制匹配当前登录用户 ID，不设管理�
 
 ### 15.5 粘性会话（`gateway/sticky_api.go`、`gateway/sticky.go`、`gateway/settings.go`）
 
+**绑定读不到不当成新会话**（2026-12-23，讨论串 #104）：请求读绑定没有自己的时限，只随客户端离开结束，等多久由核心 Redis 客户端的超时和重试决定（§112.16）。仍失败时，不论有没有失败策略，请求都返回 503 `unavailable`（`sticky store unavailable`），不选账号、不发上游，绑定不变；此前读绑定限 200 毫秒，没有失败策略时读失败按新会话处理，会换号。读的过程中客户端离开，按客户端取消记录（499 `client_canceled`），不算 503。HTTP 与 WebSocket 新建上游连接的那一轮相同。绑定的写入、释放和统计的时限不变；没有配置 Redis 时的行为不变。
+
 **插件不参与粘性会话**（2026-10-10，审查 2026-10-09 P2-1 随之关闭）：规则只有核心随内置平台带的默认规则（`builtin`）和管理员规则（`admin`），会话值只从请求本身取（请求体字段、请求头、API Key、用户）。插件 manifest 声明 `platforms[].stickyRules` → 校验错误 `sticky_not_for_plugins`（字段 `platforms[i].stickyRules`）；能力 `scheduler.affinity.v1` 与宿主权限 `scheduler.affinity` 已删除，manifest 仍声明时同样报 `sticky_not_for_plugins`；`SchedulerService.ResolveAffinityKey` 已从 proto 与 SDK 删除（同一服务的 `RankAccounts` 保留，它不碰粘性）。迁移 `0048_sticky_rules_core_only.sql` 删除插件来源规则与引用插件取值的规则，并加约束 `sticky_rules_core_only`：`source IN ('builtin','admin')`、`plugin_key IS NULL`、`key_sources` 不含 `{"type":"plugin"}`（`plugin_key` 列保留到下一次迁移，供滚动升级中的旧核心读取，只能为 NULL）。
 
 规则对象：
@@ -749,7 +754,7 @@ POST `/me/api-keys/:id/rotate` 强制匹配当前登录用户 ID，不设管理�
 | `customized` | 只读；`builtin` 规则的定义被管理员改过为 `true`（迁移 0071），启动同步不再覆盖它，直到恢复默认；`admin` 规则总是 `false` |
 | `updated_by`、`updated_at` | |
 
-内置规则只按协议匹配，`match.models` 一律留空（不限模型，2026-11-10 用户要求）：`claude-code-session` 匹配 `anthropic.messages`，`openai-prompt-cache-key` 匹配 `openai.chat`、`openai.responses`、`openai.responses_ws`。`claude-code-session` 原先带 `models:["claude-*"]`，改动无迁移：未改过的内置规则（`customized=false`）由核心启动时的同步（`SyncBuiltinDefaults`）改写为新定义，管理员改过的规则保持原样，点“恢复默认”后同样变为不限模型。控制台规则编辑框的模型、User-Agent 输入框为空时占位文字是“任意”，有值后退回“输入后按回车”（原先固定是 `claude-*`、`claude-cli` 示例，空字段看着像已填值）。
+内置规则只按协议匹配，`match.models` 一律留空（不限模型，2026-11-10 用户要求），且 `key_includes` 均为 `["group", "rule"]`（2026-12-24 讨论串 #112 去掉 `"model"`，使同一会话内的主模型与标题/分类等轻量辅助模型命中同一粘性绑定键 `sticky:{name}:{group}:_:{sha256}`、不断粘性）：`claude-code-session` 匹配 `anthropic.messages`（键源 `body:metadata.user_id`、`header:x-session-id`），`openai-prompt-cache-key` 匹配 `openai.chat`、`openai.responses`、`openai.responses_ws`（键源依次为会话粒度的 `body:prompt_cache_key`、`header:session_id`、`header:conversation_id`、`header:x-session-id`，不含用户粒度的 `body:user`）。改动无迁移：未改过的内置规则（`customized=false`）由核心启动时的同步（`SyncBuiltinDefaults`）改写为新定义，管理员改过的规则保持原样，点“恢复默认”后同样变为新默认定义。控制台规则编辑框的模型、User-Agent 输入框为空时占位文字是“任意”，有值后退回“输入后按回车”（原先固定是 `claude-*`、`claude-cli` 示例，空字段看着像已填值）。
 
 | 方法 路径 | 权限 | 请求 / 响应 | 约定 |
 |---|---|---|---|
@@ -1007,14 +1012,26 @@ POST `/accounts/:id/test`（`account:test` / `account:own:test`）：
 | `rate_usage` | 只读：`{rpm, tpm, sessions, models}`（§68.4、§71.1） | 近 60 秒窗口（20 段严格口径，§68.3）的请求数和 token 数，`sessions` 按该层会话周期（§71.1）（列表与详情都有；Redis 不可用时都为 0） |
 
 - token 数口径（2026-11-04 起，参照 new-api）：**非缓存输入 + 输出**（`core.UsageTokens.Throughput`），缓存读写都不计。`inclusive` 平台（OpenAI、Gemini）的 input 含缓存，先减去。设了 TPM 上限时，准入时按估算预占，响应结束后换成实际用量（§78.3）。
-- 判断和展示都按近 60 秒的 20 段严格窗口（§68.3），时间取 Redis `TIME`。
-- 候选筛选只是预检查；拿到账号并发槽后必须调用 Redis Lua `TryHit`，在一次原子操作中检查并占用 RPM，同时预占 TPM（§78.3）。共享时间取 Redis `TIME`，Redis 出错则拒绝这次准入。
-- 达到任一上限的账号在本窗口内不再参与调度（和冷却一样从候选中剔除，不改状态、不发事件）。候选账号都因限流或并发满而不可用时，网关返回 429 `rate_limited`（message：`all accounts are busy or rate limited, please retry later`）；候选为空仍是 503 `no_available_account`。
-- 粘性会话绑定的账号达到限流上限时，视同"没有空闲并发槽位"：`on_failure=failover` 的规则改选别的账号，**绑定不变**，`stick` 的规则返回 429。绑定在选中账号时写入（原子操作，同一会话的并发请求跟随先到的那个），命中只续期，溢出不改写；账号失败时只解除指向该账号的绑定，会话已被别的请求绑到新账号时跟随新账号；绑定账号已不在候选里（禁用、额度用完等）时解除绑定，`keep_on_account_disabled` 开启时保留；正有请求排队的账号不接受新会话（全部都在排队时才排）（2026-11-04，用户决定，[排查记录](audits/2026-11-04-sticky-load-tier.md)）。绑定账号只是并发满时先排队（§78.5）。
+- 判断和展示都按近 60 秒的 20 段严格窗口（§68.3），时间由脚本自己取 Redis `TIME`。
+- 候选筛选只是预检查；拿到账号并发槽后必须调用 Redis Lua `TryHit`，在一次原子操作中检查并占用 RPM，同时预占 TPM（§78.3）。共享时间由脚本自己取 Redis `TIME`，不另占一次往返；Redis 出错时这次准入没有结果，请求按 503 结束（见下）。
+- 达到任一上限的账号在本窗口内不再参与调度（和冷却一样从候选中剔除，不改状态、不发事件）。候选账号都因限流或并发满而不可用时，网关返回 429 `rate_limited`（message：`all accounts are busy or rate limited, please retry later`）；候选为空仍是 503 `no_available_account`。这个 429 只用于还没有任何尝试失败的请求：已有账号尝试失败、换到的账号又在准入时拒绝，且没有别的账号可用时，结果是那次尝试的失败，与那个账号在预检时就被剔除、或并发满时相同：可以转给客户端的错误（上游错误、模型额度用尽、请求无效）原样返回，插件或账号自身的失败是 503 `no_available_account`（Anthropic 格式 529）（2026-12-24，HTTP 与 WebSocket 握手一致，此前会被 429 盖掉）。
+- 粘性会话绑定的账号达到限流上限时，视同"没有空闲并发槽位"：`on_failure=failover` 的规则改选别的账号，**绑定不变**，`stick` 的规则返回 429；预检显示有空位、准入脚本才拒绝的（共用用量最多旧 200 毫秒，§18.2）也一样。准入出错（读不到限流状态）不算拒绝，也不换号：HTTP（含桥接的 WebSocket）和原生 WebSocket 首轮立即返回 503 `account limits unavailable`；已建立连接的后续轮次照常等待，等满仍出错才返回 503；原有绑定不变（2026-12-23，此前原生 WebSocket 会换号，都不行时返回 429）。选号期间客户端已离开的，不论此时得到什么错误都记为 499（2026-12-24，HTTP 与 WebSocket 相同，此前准入期间离开记成 503，原生 WebSocket 还会记成 429）。绑定在账号准入本请求之后、发往上游之前写入（原子操作，同一会话的并发请求跟随先到的那个），命中只续期，溢出不改写。选号一处完成“占槽 → 可用性复核（§44.7）→ 限流准入 → 写绑定”（`gateway` `pickAttempt`，HTTP 与原生 WebSocket 首轮共用，2026-12-24；此前先写绑定再准入，被拒后撤回，撤回前跟随过来的并发请求会失去绑定，或在 `stick` 规则下误得 429）：准入拒绝或出错的账号从未被绑定，由实际服务的账号绑定，原来就有的绑定不动，不计入 `rebinds`。写绑定时发现会话已被并发请求绑到别的账号，本请求退回槽位、TPM 预占和会话名额，跟随对方的账号；已计的 1 次 RPM 退不回来，所以这样的请求在原账号上多计 1 次，跟随不成又回到原账号时在那里共计 2 次。跟过去之后与会话本来就绑在那里一样处理：对方的账号没有位置时，`stick` 规则返回 429，并发满时先排队（§78.5），`failover` 规则可以再选别的账号；都不行时返回 429。对方的账号若是本请求已经排除的，或本请求正在同号重试，不跟过去，保留本次准入，绑定不变。账号失败时只解除指向该账号的绑定，会话已被别的请求绑到新账号时跟随新账号；`sticky_hit` 只在请求最后由绑定账号处理时为真，绑定账号失败后换到别的账号，或在尝试之前就拒绝了它，都不算命中（2026-12-23，此前失败换号后仍记为命中）；绑定账号已不在候选里（禁用、额度用完等）时解除绑定，`keep_on_account_disabled` 开启时保留；正有请求排队的账号不接受新会话（全部都在排队时才排）（2026-11-04，用户决定，[排查记录](audits/2026-11-04-sticky-load-tier.md)；2026-12-22 起改为读一次有人排队的账号名单 `queue:accounts`，只对没有绑定的请求，名单里的账号排在别的账号之后再试，由占位脚本把关，§78.5）。绑定账号并发满时先排队（§78.5）；排队已满、等满 `queue_sticky_wait_seconds` 或等待中节点开始排空时返回 429，不论 `on_failure`，绑定不变（2026-12-22，用户决定）；等待中账号进入冷却、被停用、不再参与调度或被删除时，这次请求排除该账号，按原规则换号。
 
 ### 18.2 调度顺序（ARCHITECTURE 6.2 更新）
 
-候选账号 = 分组内 `active` 且 `schedulable` 的账号 ∩ 账号类型能服务该端点（原生或经转换） ∩ 账号在该入站协议下提供请求的模型（§110：转换默认关闭，在账号上对全部模型或按模型开放；声明协议可按账号、按模型关闭） ∩ `models` 为空或含请求模型 ∩ 未冷却 ∩ 未达 rpm/tpm/spm 上限（含模型列表，§68.2、§71.3）。粘性绑定的账号仍然优先；其余按 `priority` 降序（数值大的先用），同优先级按 `weight` 加权随机；逐个获取并发槽位，失败切换时跳过已试过的账号。
+候选账号 = 分组内 `active` 且 `schedulable` 的账号 ∩ 账号类型能服务该端点（原生或经转换） ∩ 账号在该入站协议下提供请求的模型（§110：转换默认关闭，在账号上对全部模型或按模型开放；声明协议可按账号、按模型关闭） ∩ `models` 为空或含请求模型 ∩ 未冷却 ∩ 未达 rpm/tpm/spm 上限（含模型列表，§68.2、§71.3）。粘性绑定的账号仍然优先；其余按 `priority` 降序（数值大的先用），同优先级按 `weight` 加权随机；按这个顺序获取并发槽位，失败切换时跳过已试过的账号。
+
+**满号跳过（2026-12-23，讨论串 #104）**：第一次占位就成功的请求不读在用数。第一次被拒后读一次候选的在用数（同节点请求共用，最多旧 200 毫秒，§167.7），之后已知满的账号（账号并发上限，或请求模型所在列表的上限）不再去占位，调度记录仍是 `concurrency_full`。一轮没拿到、又有跳过的账号时，用调用之后才读的在用数（`core.PickSlots.InUseNow`）对跳过的账号再来一轮，仍拿不到才算忙（429，或去兜底排队），所以旧数据不会造成误报。在用数读不到时退回逐个占位。能不能用始终由占位脚本决定；有人排队的账号仍排在最后。
+
+选号读的冷却、rpm/tpm/会话用量、在用数和排队名单由同一节点的请求共用，最多是 200 毫秒前的状态（`snapshot.LiveAge`，§167.7）。它们只用来决定先试哪个账号；能不能用仍由 Redis 脚本实时判断，不会超上限。因为账号满、限流而返回 429，或解除会话绑定之前，先按最新状态（调用之后才开始读，同时来确认的请求合用一次）再判一次：
+
+- **限流已满**：绑定账号（以及 WebSocket 桥接的上一轮账号）仍满才算满；其余账号都没选到时，被判限流的账号按最新用量（`core.PickLimiter.ExhaustedNow`）重判，不再满的按同样的顺序规则再试一轮，还不行才是忙。所以 TPM 预占结算成小用量后，下一个请求立即可用。读不到最新用量时，绑定账号由准入脚本决定，其余账号仍按已满处理。
+- **兜底排队的目标**：在用数仍用共用的，排队人数按最新名单（`core.PickQueue.WaitingNow`）算，只在真要排队时读；队伍还有位置的账号优先于已排满的，只有一个账号可选时两者都不读。所以别的节点刚把某个账号排满时，请求去排别的账号，不会误报 429。
+- **绑定账号不在候选里**：`IsCoolingDown` 读最新的冷却；已不在冷却的，再问一次候选，重新出现并通过模型可用性预检的，就由它服务、绑定不变；仍不在（停用、删除、移出分组等）或预检不通过的才解除绑定。这次预检一律现查插件，不沿用本请求早先对它的结论：预检之后它可能已恢复，会话也可能刚被并发请求绑过去。
+- **模型可用性来自节点缓存的账号**（§44.7）：选中并占到槽位后先对它现查一次，再过限流准入、写会话绑定、计入尝试次数。不可用就释放槽位、本请求不再用它、接着选；它若是会话的绑定账号，两种 `on_failure` 都解除绑定（`keep_on_account_disabled` 开启时保留）。
+- **冷却**：共用的是冷却结束的时刻，自然到期立即生效；本节点设置或解除的也立即生效。别的节点设置的冷却最多晚 200 毫秒知道，可能多撞一次上游错误，再照常换号；别的节点提前解除的，没有绑定的请求最多晚 200 毫秒才会选到它，组内其余账号都不能服务时，这期间可能返回 503；候选全都显示在冷却时，`Candidates` 先读一次最新的冷却再判断。
+
+请求间隔超过 200 毫秒时每次都读到最新状态。
 
 排序用的 `priority` / `weight` **可能已被插件为本次请求改写**（§24：粘性绑定不服务的挑选（未命中，或绑定账号失败后的切换）会先过一遍 `SchedulerService.RankAccounts`，`weight=0` 的账号本次不用）。候选集合的筛选、并发槽位、限流、冷却仍完全由核心把关，插件改不到。
 
@@ -1394,7 +1411,7 @@ type ProxyResolver interface {
 
 ### 23.1 加载方式与 import map
 
-- 控制台 `GET /ui/plugins` 后（`web/src/stores/plugins.ts`），对 `native_entry` 非空、`trust` 为 `official`/`verified`、且 `host_ui_compat` 匹配 `HOST_UI_VERSION`（当前 `4.4.0`，§90.7、§21；`satisfiesRange` 支持 `^1.0`、`~1.2`、`>=1.0.0 <2.0.0`、`1.x`、`*`、`||`）的插件执行 `import(asset_base + native_entry)`，调用模块导出的 `register(host)`；插件被禁用或 `native_entry` 的 URL 变化（版本升级）时调用 `unregister?()` 并丢弃已注册组件。不满足条件或 `register` 抛错的记在 `errors[key]`，页面显示原因；只是契约不匹配时（`uiMismatch(key)`）不显示技术原因、不给“重试”：插件声明的契约比控制台旧，提示升级插件；比控制台新（`@sub2api/host` 的 `belowRange(HOST_UI_VERSION, hostUICompat)`，例如插件 `^4.1`、控制台 4.0.0：核心安装时只看 `hostCompat`，作者漏抬它时就会装上），提示升级核心。列表一到就置 `listed`（只要列表的地方看 `listed`，不等模块；菜单来自 `GET /me/menus`，不等插件）；各插件模块并行加载，`pending[key]` 标记仍在加载的插件，插件页只等自己插件的模块；`refresh()` 在本次启动的模块都加载或失败后返回，重叠的 `refresh()` 不重复加载仍在 `pending` 的插件。所有原生入口在控制台启动时都会加载，所以插件**页面**组件应在 `register` 里以 `defineAsyncComponent(() => import('./Page.vue'))` 注册（`@sub2api/ui` 导出的 `lazyPage`（UI 3.4，manifest 声明 `hostUICompat: "^3.4"`）封装了这一步，带加载占位和两次重试（间隔 500ms、1000ms；每次挂载重新计数，所以插件页的"重试"按钮和再次进入页面都会重新走完两次重试）），入口只保留 slot 组件、文案和 `register` 需要的代码。核心按 `hostCompat` 安装插件，不看 `hostUICompat`；核心 0.1.228 是最后一个带 UI 3.3 的版本，UI 3.4 从核心 0.1.229 起。（dynweight 0.4.1、growth 0.1.6 因此声明 `hostCompat >=0.1.229`）。
+- 控制台 `GET /ui/plugins` 后（`web/src/stores/plugins.ts`），对 `native_entry` 非空、`trust` 为 `official`/`verified`、且 `host_ui_compat` 匹配 `HOST_UI_VERSION`（当前 `4.6.0`，§90.7、§21；`satisfiesRange` 支持 `^1.0`、`~1.2`、`>=1.0.0 <2.0.0`、`1.x`、`*`、`||`）的插件执行 `import(asset_base + native_entry)`，调用模块导出的 `register(host)`；插件被禁用或 `native_entry` 的 URL 变化（版本升级）时调用 `unregister?()` 并丢弃已注册组件。不满足条件或 `register` 抛错的记在 `errors[key]`，页面显示原因；只是契约不匹配时（`uiMismatch(key)`）不显示技术原因、不给“重试”：插件声明的契约比控制台旧，提示升级插件；比控制台新（`@sub2api/host` 的 `belowRange(HOST_UI_VERSION, hostUICompat)`，例如插件 `^4.1`、控制台 4.0.0：核心安装时只看 `hostCompat`，作者漏抬它时就会装上），提示升级核心。列表一到就置 `listed`（只要列表的地方看 `listed`，不等模块；菜单来自 `GET /me/menus`，不等插件）；各插件模块并行加载，`pending[key]` 标记仍在加载的插件，插件页只等自己插件的模块；`refresh()` 在本次启动的模块都加载或失败后返回，重叠的 `refresh()` 不重复加载仍在 `pending` 的插件。所有原生入口在控制台启动时都会加载，所以插件**页面**组件应在 `register` 里以 `defineAsyncComponent(() => import('./Page.vue'))` 注册（`@sub2api/ui` 导出的 `lazyPage`（UI 3.4，manifest 声明 `hostUICompat: "^3.4"`）封装了这一步，带加载占位和两次重试（间隔 500ms、1000ms；每次挂载重新计数，所以插件页的"重试"按钮和再次进入页面都会重新走完两次重试）），入口只保留 slot 组件、文案和 `register` 需要的代码。核心按 `hostCompat` 安装插件，不看 `hostUICompat`；核心 0.1.228 是最后一个带 UI 3.3 的版本，UI 3.4 从核心 0.1.229 起。（dynweight 0.4.1、growth 0.1.6 因此声明 `hostCompat >=0.1.229`）。
 - `entry.js` 的形状是 `NativePluginModule`：`register(host: PluginHost): void | Promise<void>`、`unregister?(): void | Promise<void>`。`register` 里用 `host.registerComponent(name, comp)` 注册 manifest `ui.pages[].component`、`ui.slots[].component` 引用的组件名，用 `host.addMessages({en, zh})` 注册文案；`unregister` 释放模块级状态（moderation 的 `entry.ts` 是最小样例）。组件和接口助手要读 `host` 时，插件的 `host.ts` 用 `@sub2api/host` 的 `definePluginHost(name)`（UI 4.0）建模块级的 host：`export const { setHost, useHost: useShopHost } = definePluginHost('shop')`，`register` 里 `setHost(host)`，`unregister` 里 `setHost(null)`；`register` 之前或 `unregister` 之后调 `useShopHost()` 抛 `shop UI used before register(host)`。
 - **import map**：控制台 `index.html` 注入 `<script type="importmap">`，把 `vue`、`vue-router`、`pinia`、`vue-i18n`、`@sub2api/ui`、`@sub2api/host` 映射到控制台自己构建出的 chunk（`web/vite.config.ts` 的 `SHARED`，`preserveEntrySignatures: 'strict'`，所有导出都保留；dev 下映射到源码，复用同样的预打包依赖）。插件用 `@sub2api/vite-preset` 构建时这些模块（`SHARED_MODULES`，前缀匹配 `vue/*` 之类的子路径）全部 external，**不得打进插件包**，否则页面里会出现第二份 Vue 运行时和第二套组件/状态：`toast`、`confirm`、i18n、路由、`theme` 都不再与控制台共享，组件的 `provide/inject` 也会失效。
 - 构建：`vite.config.ts` 写 `export default defineConfig(sub2apiPlugin({ entry: 'src/entry.ts' }))`；选项 `entry`（默认 `src/entry.ts`）、`outDir`（默认 `dist`）、`vue`（透传 `@vitejs/plugin-vue`）、`minify`（默认 true）。输出 `dist/entry.js`（ES module，target es2022）、`dist/entry.css`（有样式时；`entry.js` 头部自动按自身 URL 插一条 `<link rel="stylesheet">`，同源，CSP 不用改）、`dist/chunks/*`、`dist/assets/*`。打包成插件时放到 manifest `ui.native.entry` 指向的位置（moderation：`ui/native/entry.js`）。preset 也导出 `HOST_UI_VERSION`，manifest `hostUICompat` 按它声明（`sdk/manifest`：声明了 `ui.native` 时必填）。4.0.0 删掉了 schema 表单的导出（§23.3），所以 0.1.304 起全部带界面的官方插件（16 个，payment 没有界面）都声明 `^4.0`；此前按用到的最高小版本声明（guard 用 3.4 的 `lazyPage` 写 `^3.4`，dynweight 0.5.7、moderation 0.9.1 用 `host.components.EntityPicker` 写 `^3.11`（§96.6），moderation 0.9.2 写 `^3.12`（§96.7），用代理票据的写 `^3.20`（§117））。
@@ -1535,7 +1552,7 @@ type ProxyResolver interface {
 |---|---|
 | `useForm({model, update, rules?, defaults?, serverErrors?})` + `SForm` | 表单状态与即时校验。规则是 async-validator 风格（`required` `whitespace` `type` `min` `max` `len` `pattern` `enum` `validator` `message` `trigger` `when`），键是点分路径、`*` 表示数组每一项；值为 `SECRET_MASK` 时只算 `required` 通过、其余跳过；先惰性（失焦或 `validate()` 后）再积极。返回 `value` `get` `set` `bind` `bindNumber` `validate` `validateField` `clearValidate` `error` `errors` `unclaimed` `required`。`SField` / `SSettingRow` 的 `prop` 显示该路径的错误与必填星号。内置文案 `ui.form.v.*` |
 | `useCredentialForm(props, emit, {rules, defaults?})` + `SCredentialForm`、`nativeAccountFormProps` | 原生账号表单（§23.5）：`props.errors` 作为服务端错误，`defaults` 只在新建时填，顶部列出没有字段认领的错误 |
-| `createApiKeyForm(spec)` | API Key 加基础地址一类账号类型的整个表单组件。`api_key` 默认只要求非空（去掉首尾空白后不为空，与插件后端一致，§127），`spec.apiKey.min`/`max`/`pattern` 写了才检查；`spec.baseUrl`（`false` 为没有）默认规则与插件后端 `apikey.NormalizeBaseURL` 一致（去首尾空白后为空算没填；否则要有主机的 http(s) 地址，scheme 不分大小写，不含 userinfo、空白、`?`、`#`），没有 `account:settings:custom` 时按 `guarded_settings` 只给官方值；`spec.extra` 加其它字段（`text` `secret` `url` `select` `textarea` `date-time` `switch`，可分节） |
+| `createApiKeyForm(spec)` | API Key 加基础地址一类账号类型的整个表单组件。`api_key` 默认只要求非空（去掉首尾空白后不为空，与插件后端一致，§127），`spec.apiKey.min`/`max`/`pattern` 写了才检查；`spec.baseUrl`（`false` 为没有）默认规则与插件后端 `apikey.NormalizeBaseURL` 一致（去首尾空白后为空算没填；否则要有主机的 http(s) 地址，scheme 不分大小写，不含 userinfo、空白、`?`、`#`），没有 `account:settings:custom` 时按 `guarded_settings` 只给官方值；`spec.extra` 加其它字段（`text` `secret` `url` `select` `textarea` `date-time` `switch`，可分节；`switch` 的 `defaultOn`（UI 4.6）让缺省的键显示为开启）；`spec.countTokens: true`（UI 4.6）加上计数开关，文案在本包（§176.3） |
 | `usePluginSettings({pluginKey, api, rules, defaults?})` + `SSettingsPage` | 插件设置（`GET/PUT /plugins/:key/settings`）：读入时填默认值、整份 PUT、保存后重读，字段错误显示在对应行，`reenter` 时提示重新填写密钥；自带保存栏与离开确认（离开路由、同一路由换 `?tab=` 等查询参数、关闭页面时，有未保存的修改先询问） |
 | `SSecretInput`、`SUrlPresetInput`、`SFormSection`、`SDateTimeInput`、`SResourcePage` | 密钥输入（`******` 表示沿用，`clearable` 清除已存值，`plain` 用于敏感地址）、基础地址（预设或受限设置的允许值）、表单分节（可折叠，有值或有错误时展开）、RFC 3339 时间输入、插件列表页（列表、搜索、新建弹窗；UI 4.4 起可选 `url?: boolean \| ListUrlOptions` prop，透传给内部 `useList` 的 `url`，把搜索词、页码与页长同步到 URL，§23.8） |
 | `@sub2api/ui/testing` | 只能在 spec 里引用的测试辅助：`fakeHost`、`mountAccountForm`、`fillControls`、`keyAndUrlCases`、`fakeCore`、`mountSettings`、`checkMessages`、`cleanup` |
@@ -1664,7 +1681,8 @@ type ProxyResolver interface {
   "rank": {
     "order": 100,
     "match": { "protocols": ["anthropic.messages"], "models": ["claude-*"], "groups": [] },
-    "timeoutMs": 200
+    "timeoutMs": 200,
+    "includeQuota": true
   }
 }
 ```
@@ -1674,6 +1692,7 @@ type ProxyResolver interface {
 | `order` | 整数，默认 0 | 多个声明了 `rank` 的插件按 `order` **升序串行**调用，`order` 相同按插件 key 升序。**后一个插件收到的候选是前一个改写后的值**（含钳制后的值） |
 | `match` | 复用钩子的 `HookMatch`：`{protocols:[], models:[], groups:[]}`，空数组 = 不限 | 只对匹配的请求调用；`models` 为通配，语义与 `hooks[].match` 的 `matchList` 完全一致 |
 | `timeoutMs` | 0 或 50–1000（`pkg.MinRankTimeout` / `MaxRankTimeout`），默认 0 | 单次调用超时；0 = 用宿主默认值 `grpcruntime.TimeoutRankDefault`（200 ms），一律再被 `TimeoutRankMax`（1 s）钳住。热路径，上限刻意比钩子（30 s）小得多。超出范围的值在包校验里报 `scheduler.rank.timeoutMs` / `invalid` |
+| `includeQuota` | 布尔指针（`*bool`），默认 `true`（`IncludesQuota()`） | 是否在 `RankCandidate.quota` 上附带核心内存镜像里的账号额度快照。省略时默认 `true` 以保持插件协议 4 向后兼容；只依据历史耗时/错误率或请求元信息打分的插件（如 `dynweight` 0.9.3 起）显式写 `"includeQuota": false`，当本次请求命中的所有排序插件都为 `false` 时，宿主跳过 `readQuota` 与快照 protobuf 克隆/序列化 |
 
 - **没有 `failure` 字段**：该调用固定 **fail open**。为一个算不出来的权重去拒绝请求太激进，所以出错一律退回账号自身的值（见 §24.3）。
 - 需要 capability `scheduler.rank.v1` 和宿主权限 `scheduler.rank`；声明了 `scheduler.rank` 却没申请权限（或反过来）在安装一致性检查里失败，与 `hooks` / `gateway.hook` 的规则相同。
@@ -1717,13 +1736,13 @@ message RankedAccount {
 ### 24.3 调用时机与边界
 
 1. **只在粘性绑定不服务的那次挑选时调用**。命中粘性绑定的请求直接用绑定账号，完全不调插件——热路径不为这个扩展点付代价。绑定账号失败、转入普通调度时补调一次（2026-10-31 修订，原先取严不补调；动态权重 §74 需要在这时避开已降权的账号，与 new-api 亲和失败后的重试一致），结果供后续失败切换复用。
-2. **每个请求只调一次**；失败切换重试时复用同一次的结果，不重新调用，结果也不跨请求缓存。
+2. **每个请求只调一次**；限定在原账号上的重试不调用，换号时才调（2026-12-23）；失败切换重试时复用同一次的结果，不重新调用，结果也不跨请求缓存。
 3. **故障一律 fail open**：超时、报错、插件不可用、应答非法（含响应对象为空）、或把所有候选的 `weight` 都置 0 —— 全部回退到账号自身的 `priority` / `weight`，并记一条警告日志。插件不能让网关无账号可用。（`accounts` 为空数组不算故障，见 §24.2。）
 4. **插件只能改写核心已经筛出的候选，不能凭空加账号**：响应里出现不在 `candidates` 中的 `account_id` 一律忽略（记警告）。
 5. **核心的每一道闸门插件都绕不过**：并发槽位、限流窗口（RPM/TPM/TPD/SPM）、冷却、账号是否支持该端点与该模型，全部仍由核心把关，都在拿到改写值之后照常执行。
 6. **取值钳制**：`priority` 限 0–1000000，`weight` 限 0–1000（`0` 是排除，不是"非法"；被排除的账号本次请求彻底不选，失败切换时也不作为同层后备，见 §24.2，2026-11-07 用户决定）；超出范围钳到边界并记警告，不整体作废这次结果。
 7. 改写只影响本次请求的排序，**不写库**：账号上的 `priority` / `weight` 不变，控制台、`GET /accounts` 看到的仍是管理员配置的值。
-8. **限流判定与权重 0 的先后**（权重 0 改为彻底不选后的实现细节，`dispatch.go`）：限流器查询本身不变——`pick` 仍在改写前通过 `exhausted()` 对全部带限额的候选查一次 `Exhausted`；变的是**计入**：`pick` 候选循环里权重 0 的跳过先于 `exhausted` 判定，被置 0 且限流的账号不再把本次挑选标为 limited。这个差别**观察不到错误码变化**（2026-11-08 核实）：改写生效的前提是至少有一个正权重且可用的账号（全部被置 0 时 `rankOverrides` fail open、丢弃改写，第 3 条），首轮 `pick` 里那个账号要么进池、要么因限流把 `limited` 置真、要么 busy；之后 `last` 已非 nil，`busy` 不再参与错误码。所以“唯一候选被置 0 且限流”实际走账号自身权重 → 429 `rate_limited`。粘性绑定（`tryStickyBinding`）仍用改写前的 `exhausted` 结果判定。测试在 `rank_tier_test.go`：`TestRankZeroWeightSkippedWhenWeightedLimited`（正权重账号限流 → 跳层）、`TestRankZeroWeightSoleCandidateLimitedIsRateLimited`（唯一候选被置 0 且限流 → fail open 后 429，不打上游、无 SchedDecisions）、`TestRankZeroWeightNeverPickedAcrossRequests`（同层被置 0 的账号连续多次无故障请求都不被选）、`TestRankTierAllZeroFallsToNextTier`（第 1 层全被置 0 → 落到第 2 层）。
+8. **限流判定与权重 0 的先后**（权重 0 改为彻底不选后的实现细节，`dispatch.go`）：限流器查询本身不变——`pickInOrder` 仍在改写前通过 `exhausted()` 对全部带限额的候选查一次 `Exhausted`；变的是**计入**：`rankedPool` 候选循环里权重 0 的跳过先于 `exhausted` 判定，被置 0 且限流的账号不再把本次挑选标为 limited。这个差别**观察不到错误码变化**（2026-11-08 核实）：改写生效的前提是至少有一个正权重且可用的账号（全部被置 0 时 `rankOverrides` fail open、丢弃改写，第 3 条），首轮 `pick` 里那个账号要么进池、要么因限流记入 `limited`、要么 busy；之后 `last` 已非 nil，`busy` 不再参与错误码。所以“唯一候选被置 0 且限流”实际走账号自身权重 → 429 `rate_limited`。粘性绑定的账号由 `pickBound` 单独查一次 `exhausted`，与改写无关。测试在 `rank_tier_test.go`：`TestRankZeroWeightSkippedWhenWeightedLimited`（正权重账号限流 → 跳层）、`TestRankZeroWeightSoleCandidateLimitedIsRateLimited`（唯一候选被置 0 且限流 → fail open 后 429，不打上游、无 SchedDecisions）、`TestRankZeroWeightNeverPickedAcrossRequests`（同层被置 0 的账号连续多次无故障请求都不被选）、`TestRankTierAllZeroFallsToNextTier`（第 1 层全被置 0 → 落到第 2 层）。
 
 
 ### 24.4 能力与权限
@@ -1761,7 +1780,8 @@ message RankedAccount {
 ```
 
 - **何时写**：① 请求最终以 `error_type = no_account` 结束（`outcome` 为 `none`，429 时为 `busy`）——必写；② 请求选到了账号，但途中有账号因**当时的状态**被跳过（限流、并发满、排队、尝试失败后切换、失败策略收窄重试范围），`outcome = picked`。只因配置或请求形态不合格（模型列表不含该模型等）而选到了别的账号的请求**不写**：那是每个请求都一样的事实，写了只是噪声。
-- `candidates`：分组内可调度、且账号类型能服务该端点的账号数（`AccountDirectory.Candidates` 的结果）；`eligible`：其中能服务**本请求**的账号数（过了协议绑定〔§110 起〕、模型列表、引用模型、用量计量、资源绑定和模型可用性预检）。
+- 请求在某个账号上开始尝试时，此前记下的它“限流 / 并发满 / 排队 / 失败策略限定 / 尝试失败”随即去掉（旧数据误判，它后来空出来了，或轮到它重试），这次尝试又失败再重新记；其余原因保留；只剩这种记录的请求不写（2026-12-23）。
+- `candidates`：分组内可调度、且账号类型能服务该端点的账号数（`AccountDirectory.Candidates` 的结果）；`eligible`：其中能服务**本请求**的账号数（过了协议绑定〔§110 起〕、模型列表、引用模型、用量计量、资源绑定和模型可用性预检；选中后现查被拒的账号从中减去，§44.7）。**例外**：粘性快路径（§44.7）没有展开全池时只查了绑定账号，此时 `eligible` 是过了其余各项、尚未做可用性预检的数量，`skipped` 也不列其余账号的 `availability_blocked` 和 `failure_policy: same_account`，`anomalies.availability` 只含绑定账号；不为记录去补查。典型情况是 `stick` 规则的绑定账号满或限流的 429，以及只在绑定账号上重试的请求。展开过全池的请求按原定义。
 - `skipped`：每个账号每种原因一条，最多 40 条，超出的计入 `omitted`；`counts` 按原因计数，最多 16 个键。`detail` 是原因的对象（模型名、用量种类、账号状态），最长 100 字节；`until` 是定时停用或冷却的结束时间（unix 秒）。
 - **原因码**：
 
@@ -1776,14 +1796,14 @@ message RankedAccount {
 | `referenced_model_not_served` | 请求引用了第二个模型（`fallbacks`、advisor 工具，§13 `modelReferences`），账号模型列表不含它 | 模型名 |
 | `usage_unsupported` | 2026-11-21 起不再产生（用量不参与调度，§120.4）；之前的记录里还有：账号类型无法计量请求要求的用量 | `additional` / `attempts` / 引用的用量种类 |
 | `bound_elsewhere` | 请求的文件资源、辅助历史或回退额度凭证属于另一个账号（只出现在 0.1.290 之前的记录里，随 CCGateway 删除） | `resource` / `helper_history` / `fallback_credit` |
-| `availability_blocked` | 被模型可用性预检拦截（细节在 `anomalies.availability`） | — |
+| `availability_blocked` | 被模型可用性预检拦截，或选中后现查被拒（细节在 `anomalies.availability`，后者在其 `guard` 里） | — |
 | `failure_policy` | 失败策略把重试限定在别的账号 | `same_account` / `proxy_changed` / `egress` |
 | `rank_excluded` | `scheduler.rank` 插件给了权重 0 | — |
 | `conversion_refused` | 请求转不成该账号类型的协议，或账号的损失策略拒绝转换 | — |
 | `rate_limited` | 账号的限流窗口已满，或限流器没有放行 | — |
 | `concurrency_full` | 账号并发槽位已满 | — |
 | `queued` | 已有请求在为该账号排队，新会话不绑定到它 | — |
-| `attempt_failed` | 在该账号上的一次尝试失败，请求切到下一个账号 | `状态码 error_type` |
+| `attempt_failed` | 在该账号上的一次尝试失败，请求切到下一个账号（发布了失败策略时同样记，2026-12-23 起） | `状态码 error_type` |
 
 - **节点日志**：`no_account` 的请求另打一行 WARN `gateway: no account for the request`，带 `request_id`、`group`、`model`、`protocol`、`outcome`、`candidates`、`eligible` 和 `skipped`（`账号:原因[:对象]`，空格分隔）。
 - **§110 起**：候选账号全部因 `protocol_closed`、`conversion_not_enabled`、`model_protocol_closed` 被过滤、且组内冷却中或限时停用的账号也都是因这三个原因不能服务时，请求以 404 结束（§110.5），调度记录照常写（`error_type = no_account`，`outcome = none`）。这三个原因的判断排在 `model_not_served` 之前。
@@ -2265,11 +2285,11 @@ Linux 上 `go test -v ./...`（`next/server`）共 **599 个 `=== RUN`，只有 
 
 请求转发前，核心为它算一个**准入估算**（`Precharge` 只估算加检查，不访问 PostgreSQL、不写任何东西），再用 Valkey 缓存的余额判断能否放行：
 
-1. **估算** = 输入费用 + 输出费用预留。输入按插件 `EstimateUsage` 或核心本地 tokenizer 的计数（不少于 `pre_consume_tokens`）；输出预留：
-   - **请求声明了 `max_tokens`**：按 `max_tokens` 计算输出费用；
-   - **未声明 `max_tokens`**：按配置的 `output_reserve_tokens`（默认 4000）计算；
+1. **估算** = 输入费用 + 输出费用预留。输入按插件 `EstimateUsage` 或核心本地 tokenizer 的计数（不少于 `pre_consume_tokens`）；内置平台先用请求体字节数作输入上界试算，余额不够才精确分词，见 §63.7；输出预留：
+   - **内置平台**：一律按配置的 `output_reserve_tokens`（默认 4000）计算，不看请求的 `max_tokens`；
+   - **由平台插件 `EstimateUsage` 估算的**：取插件给出的输出数与 `output_reserve_tokens` 的较大值；
    - 输出费用预留 = `output_tokens × 该模型的输出价格`。
-2. **条件**：`缓存余额 − 估算 > min_balance − 透支上限`，不满足返回 402 `insufficient_balance`。余额读 `balance:{uid}`（按 ledger id 防回退，TTL 10 分钟），未命中时按用户 singleflight 读 PostgreSQL 并写回；Valkey 出错时直接读 PostgreSQL。
+2. **条件**：`缓存余额 − 估算 > min_balance − 透支上限`，不满足返回 402 `insufficient_balance`。余额读 `balance:{uid}`（按 ledger id 防回退，TTL 10 分钟），未命中时按用户 singleflight 读 PostgreSQL 并写回；Valkey 出错时直接读 PostgreSQL。一个请求（WebSocket 每一轮）只读一次余额：估算前 `CheckBalance` 按估算 0 判断并返回读到的余额，估算后 `Precharge(ctx, record, balance)` 用同一个余额再按上式判断；余额已到线的请求仍在估算之前就被拒。两次判断都先看记账熔断（§170），计费设置各自取当时的值。
 3. **透支上限** = `COALESCE(users.overdraft_limit, settings.billing.max_overdraft_per_user)`：用户上的覆盖值（`PATCH /users/:id` 的 `overdraft_limit`，十进制字符串或 null，非负，最多 8 位小数；null 表示跟随全局）优先，否则取计费设置的全局默认（默认 `"0"`，范围 0–1,000,000，最多 8 位小数）。0 等于原来的语义：余额必须大于 `min_balance`。用户的覆盖值随 API Key 鉴权那条查询一起读出（`core.APIKeyPrincipal.OverdraftLimit`），不增加往返。
 4. **扣费**在请求结束后按实际用量异步记账（§63.7 的 `billUsageStmt`），不检查下限，所以余额可以被扣成负数。**并发透支的上限**：余额降到准入线那一刻已经放行的在途请求仍会完成并扣费，
 
@@ -2286,18 +2306,18 @@ Linux 上 `go test -v ./...`（`next/server`）共 **599 个 `=== RUN`，只有 
 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
 | `pre_consume_tokens` | int64 | 500 | 准入估算的输入 token 下限 |
-| `output_reserve_tokens` | int64 | 4000 | 未声明 `max_tokens` 时，准入估算计入的输出 token 数量；0 = 不计输出 |
+| `output_reserve_tokens` | int64 | 4000 | 准入估算计入的输出 token 数量，与请求的 `max_tokens` 无关；0 = 不预留输出（插件估算给出的仍计） |
 | `max_overdraft_per_user` | 十进制字符串 | `"0"` | 全局默认透支上限（美元），用户的 `overdraft_limit` 为 null 时生效 |
 
 **设计权衡**：
 
 - **透支上限默认 0，由管理员显式放开**（2026-12-13 用户决定，取代 2026-10-04 的“不提供单用户欠费上限”）：准入改读缓存后并发请求本来就可能把余额扣成负数，与其隐含不如给出可配置的上限；内部大户可以按日消费量单独设置。
-- **估算而非严格限制**：模型实际输出可能超过 `max_tokens`（如 Claude 的 stop reason `max_tokens` 仍返回完整 token），估算确保绝大多数请求不透支，但不保证绝对不透支。
+- **估算而非严格限制**：模型实际输出可能超过 `output_reserve_tokens`，超出部分按实际用量扣费；估算确保绝大多数请求不透支，但不保证绝对不透支。
 - **task.submit 端点**：异步任务另有插件声明的 `Reservation`（§25.4），任务提交成功后按估算费用记为 `reserved`，核对后补扣或退回。
 
 **已废止（#50）**：2026-10-04 至 2026-12-13 的做法是**预扣**：准入时在 PostgreSQL 事务里锁余额行、按估算写 `precharge:{request_id}` 流水和 `request_precharges`，请求结束后结算实际用量、多扣的退回。它让同一用户的每个请求两次在余额行锁下串行，2026-12-13 线上出现大量 503 "billing is busy"，已删除（§63.7）。旧核心留下的预扣由迁移 0137 退回，`request_precharges` 表随之删除（§170，讨论串 #78）。
 
-实现位置：`gateway/precharge.go`（估算，函数名沿用）、`billing/precharge.go`（检查）、`billing/billing.go` 的 `OutputReserveTokens` 方法。测试覆盖：输出预留生效、max_tokens 优先于配置、预留为 0 时不计输出费用、透支上限的边界（等于、低于、负余额、用户覆盖与全局默认）。
+实现位置：`gateway/precharge.go`（估算，函数名沿用）、`billing/precharge.go`（检查）。`pre_consume_tokens` 与 `output_reserve_tokens` 经正式端口 `core.RequestPrecharger` 的 `PreConsumeTokens`、`OutputReserveTokens` 读取（`core/ports_precharge.go`）；读不到输出预留时按 0 处理并记一条 WARN，请求继续，读不到输入下限则请求失败。测试覆盖：输出预留生效、预留为 0 时不计输出费用、透支上限的边界（等于、低于、负余额、用户覆盖与全局默认）。
 
 #### 插件 EstimateUsage 返回 Unimplemented 的处理（2026-10-04，与 PL-P1-3 协作）
 
@@ -2354,7 +2374,7 @@ Linux 上 `go test -v ./...`（`next/server`）共 **599 个 `=== RUN`，只有 
 - **过深嵌套**：同一次扫描里，容器嵌套超过 10000 层（与 encoding/json 相同）时回答 400 `request body is nested too deeply`。原因：gjson 的校验是递归的，约 11 MB 的 `[` 就能让 goroutine 栈超过 1 GB 上限，这是**整个进程退出**的 fatal error，不是能 recover 的 panic（2026-10-31 用 gjson v1.19.0 实测）；任何持有 API Key 的人在默认 128 MB（原 32 MB）的请求体上限内都能做到。所以扫描在 gjson 校验之前执行。插件补丁的 `value_json` 同样先扫描。
 - **顺序**：UTF-8 检查 → 结构扫描（过深则拒绝）→ gjson 校验（不合法则 `request body is not valid JSON`）→ 重复键。不合法的 JSON 报"不是合法 JSON"，不报重复键。
 - **实现**：`gateway/jsonscan.go` `scanJSONShape`（单遍，不解码；字符串用 `bytes.IndexByte` 跳过；每个对象 16 个键以内用切片比较，超过换 map），`pipeline_request.go` `checkBodyJSON`，`websocket.go` `begin`，`hooks.go` `applyPatches`。
-- **没有覆盖的**：资源请求（Files API 等，`resource_http.go`，不执行钩子）不检查。上游返回的 JSON（`usagerules`、`forward.go` 的 SSE 数据）也用 gjson 校验，深度问题理论上存在，但来源是上游，不在本节范围。
+- **没有覆盖的**：上游返回的 JSON（`usagerules`、`forward.go` 的 SSE 数据）也用 gjson 校验，深度问题理论上存在，但来源是上游，不在本节范围。
 
 ### 26.8 内建插件分两种：安装并启用 / 只安装（2026-09-30）
 
@@ -3102,7 +3122,7 @@ QuotaSnapshot = { supported: boolean, source: "passive"|"active"|"", updated_at:
 
 ### 44.7 插件模型可用性与自动配额查询
 
-- `accountTypes[].modelAvailability` 是可选准入声明。核心在粘性命中及排序前调用账号类型所属插件的 `CheckModelAvailability`；HTTP 换号、映射后的模型以及 WebSocket 已有连接的新轮次同样受约束。不声明能力的旧插件不增加额外限制。2026-11-02 起（用户决定，原规则「已经声明而超时、返回空结果、缺少结果、重复或越界结果时不能放行」作废）：只有插件明确返回 `UNAVAILABLE` 才拦截；快照读取失败或缺失、插件超时、调用出错（含插件不可用、`Unimplemented`）、返回空结果、缺少结果、重复或越界结果，以及 `UNKNOWN`（含漏填 state），一律放行并记 WARN，账号照常参与选号。分批调用时坏掉的那一批整批放行，已完成且合法的批次照常生效。全部候选被拦只可能是全部 `UNAVAILABLE`，返回 429 `model_quota_exhausted`；预检本身不再产生 503。读快照与调插件各有时限（500 ms、1 s，后者为一次预检的所有分组与批次共用；此前两者共用 200 ms，sup2api-ccp 新建数据库连接约 430 ms 即超时，高峰每小时数个到二十余个 503）。节点级熔断：某插件的可用性调用失败后 10 s 内，本节点对它直接按失败放行、不发调用，之后放一个请求试探。同一请求里已经失败放行过的，执行前检查不再调用插件。客户端已断开时预检不放行，直接按取消结束。设计与取舍见 `MODEL-AVAILABILITY-PRECHECK-DESIGN.md`。
+- `accountTypes[].modelAvailability` 是可选准入声明。核心在粘性命中及排序前调用账号类型所属插件的 `CheckModelAvailability`；HTTP 换号、映射后的模型以及 WebSocket 已有连接的新轮次同样受约束。**粘性命中单账号快路径与 200 ms 节点级正结果缓存（2026-12-24 起，`gateway/availability_sticky.go`、`availability_cache.go`）**：① 请求（HTTP 与原生 WebSocket 首轮）先解析粘性会话；若绑定账号在当前活跃候选中，先只对该 1 个绑定账号执行可用性预检与 `exhausted` 限流读取，通过则推迟其余候选的全池预检与限流读取（同账号重试期间继续保持推迟），仅在绑定账号被拒、限流、并发槽位已满或故障切换需要选其他账号时才惰性展开全池预检（全池预检复用已算出的绑定账号结论，不重查、不重计数，并在曾发生同账号重试后再换号时补齐其余候选的 `same_account` 调度轨迹）；② 多候选（`len(refs) > 1`）、非熔断探测且额度快照非 `missing`/`stale` 的池级预检，在节点内按 `(plugin, account_id, account_type, model, client_model, quota_present, quota.revision, quota.generation)` 缓存明确 `AVAILABLE` 结论 200 ms（上限 16,384 条）；命中池级缓存放行的账号标记 `availabilityAdmission.cached = true`，被选中并占到槽位（含排队得到的）后，由 `confirmPick` 先做 1 次单账号实时 `CheckModelAvailability` 复核（保护插件进程内先于核心 `quota_mirror` 落库的瞬时满额窗口，如 `codex` 的 `observedWindows` 与 `auto_reset`），**早于**限流准入、写会话绑定和计入尝试次数：不可用就释放槽位、本请求排除它并继续选，每个账号至多复核一次，不经失败策略，会话也不会绑定到它；没有别的账号可用时返回 429 `model_quota_exhausted`（有账号忙则仍按忙返回）。复核通过的结论替换缓存结论，转发前的 `guardAvailability` 在同一秒且快照未变时不再重复调用插件；复核被拒或失败放行记在 `anomalies.availability.guard`，其 `attempt` 是此前已用的尝试次数（0 不写）。不是缓存放行的账号没有这次复核。任何实时调用返回非 `AVAILABLE` 或出错时立即从节点缓存驱逐对应键。HTTP 与原生 WebSocket 首轮相同。不声明能力的旧插件不增加额外限制。2026-11-02 起（用户决定，原规则「已经声明而超时、返回空结果、缺少结果、重复或越界结果时不能放行」作废）：只有插件明确返回 `UNAVAILABLE` 才拦截；快照读取失败或缺失、插件超时、调用出错（含插件不可用、`Unimplemented`）、返回空结果、缺少结果、重复或越界结果，以及 `UNKNOWN`（含漏填 state），一律放行并记 WARN，账号照常参与选号。分批调用时坏掉的那一批整批放行，已完成且合法的批次照常生效。全部候选被拦只可能是全部 `UNAVAILABLE`，返回 429 `model_quota_exhausted`；预检本身不再产生 503。读快照与调插件各有时限（500 ms、1 s，后者为一次预检的所有分组与批次共用；此前两者共用 200 ms，sup2api-ccp 新建数据库连接约 430 ms 即超时，高峰每小时数个到二十余个 503）。节点级熔断：某插件的可用性调用失败后 10 s 内，本节点对它直接按失败放行、不发调用，之后放一个请求试探。同一请求里已经失败放行过的，执行前检查不再调用插件。客户端已断开时预检不放行，直接按取消结束。设计与取舍见 `MODEL-AVAILABILITY-PRECHECK-DESIGN.md`。
 - 请求按插件批量携带 `ModelAvailabilityCandidate{account_id, account_type, model, client_model, quota}` 与 `now_unix`。`model` 为上游模型，`quota` 为持久化快照，不携带凭据或任意账号配置。结果逐账号、逐模型返回 `AVAILABLE`、`UNAVAILABLE` 或 `UNKNOWN`，可附原因及可信重试时间。核心不认识供应商模型前缀、套餐窗口和耗尽阈值。
 - SDK 提供可选 `ModelAvailabilityChecker`；随 Host API 7 发布。wire protocol 仍为 1，插件不需要实现新接口。
 - 权重、优先级及粘性规则保持原有行为。有效粘性绑定不参加权重抽选，也不累计分配补偿；模型不可用是硬准入，不可用 `scheduler.rank` 的权重 0 代替，不可被排序插件 fail-open 恢复。（「硬准入」只针对插件明确返回的 `UNAVAILABLE`；核心侧检查本身失败时放行，见上一条。）
@@ -3423,7 +3443,7 @@ GET `/groups/:id/models`（`group:read`）返回所有未删除成员账号的�
 - **待批准版本不占独享资源**：上传时只与其他插件**已批准**版本的平台/端点比对；批准（Consent）时在同一事务内用 `pkg.Conflicts` 再比对一次，冲突则 `409 plugin_resource_conflict`，`details.fields` 列出冲突字段（`platform_conflict` / `endpoint_conflict`）。
 
 ### 55.3 核心路径保留补全（P1-6）
-- `manifest.CoreGatewayPrefixes`：`/v1/files`、`/v1/skills`（核心资源 API，`gateway/resource_http.go` 在插件端点之前处理并改用同一份定义）。插件端点可能匹配它们时 `invalid_path`（含 `/v1/:x` 这类参数段）。
+- `manifest.CoreGatewayPrefixes`：`/v1/files`、`/v1/skills`（核心保留的前缀；原来的资源 API 已随 CCGateway 在 0.1.290 删除）。插件端点可能匹配它们时 `invalid_path`（含 `/v1/:x` 这类参数段）。
 - `manifest.ConsoleSegments`：控制台静态文件与页面根（`assets`、`index.html`、`favicon.svg`、`login`、`dashboard`、`plugins`、`p`、`system` 等）。GET/HEAD 端点的首段可能匹配它们时 `invalid_path`（其他方法不经过控制台，不限制）。`webui` 测试 `TestConsoleSegmentsCoverConsole` 从 `web/src/router` 与 `web/public` 推出首段，新页面没登记就失败。
 - P1-7（DB 角色隔离不降级）已随 P0 完成，见 §54。
 
@@ -3444,6 +3464,7 @@ GET `/groups/:id/models`（`group:read`）返回所有未删除成员账号的�
 - `ObservationContribution` 仅接受当前批次的 `observation_id` 和已声明指标的非负整数绝对贡献；每个值最大 `2^53-1`。账号、时间、修订版本及命名空间均由宿主绑定，插件不能指定或改写。相同批次同一 ID 只能返回一次贡献。
 - 聚合提供 `sum`、`count` 和 `per_minute = sum * 60 / window_seconds`；需要平均值的插件使用 `sum/count`。没有贡献的指标不算样本，值为零的贡献仍算一个样本。
 - 新修订替换同一事件的整组贡献，遗漏的旧指标会撤回；同版本重复及旧版本不再累计。补差仍回到第一次接受的时间桶，不能将旧请求移动到当前窗口。宿主发布修订时推进版本，插件不能自增事件修订号。
+- 写入经管道批量执行脚本 `account.applyStats`，只发摘要（`EVALSHA`）；Redis 没有这个脚本时（重启、`SCRIPT FLUSH`）载入一次，只重发没执行的那些写入，已执行的不重发，按修订版本也不会重复累计。
 - 核心命名空间为 `core.account`，插件命名空间由宿主生成 `plugin.<key>`，插件自定义指标不会覆盖核心指标。
 
 ### 56.3 内置指标与查询
@@ -3466,12 +3487,13 @@ GET `/groups/:id/models`（`group:read`）返回所有未删除成员账号的�
 - 新策略直接匹配核心错误事实，不使用插件 `ClassifyError` 的重试、冷却、禁用建议，不新增插件接口。每次请求固定策略版本，配置读取/校验失败拒绝业务请求。（2026-10-30 起例外：插件给出的带解除时间的自动禁用和配额观测照样执行，见 §69。）
 - 重试规则表和账号处理表独立首条命中。HTTP 状态码支持 400–599 和区间；关键词可空，此时仅按状态码。都填写时显式 AND/OR；传输错误没有 HTTP 状态码。只匹配前 4 KiB 错误文本。
 - 请求动作：返回、同账号重试、换号保留绑定、换号重置绑定。额外重试上限 0–9，所有动作共享预算；同账号重试耗尽后的动作必须明确配置。账号处理：不改变、定时冷却、自动禁用。自动禁用还需账号允许；禁用关闭或失败不隐式转成冷却，也不强制换号。
-- 重置仅改变路由绑定，按账号原子比较：只解除指向失败账号的绑定，旧请求不能覆盖新绑定（2026-11-04 起绑定在选中账号时写入，不再带代数，见 §18）。软粘性失败动作由新策略接管，账号资源归属不可绕过。
-- 换号支持同一代理、仅代理账号或各账号原配置三种出口约束；默认同一代理，后续规则不能放宽已生效限制。没有合格账号即失败，不修改代理或增加直连兜底。
-- 响应已提交、WebSocket 已升级、任务/辅助操作不可重放、传输结果不确定、账号资源硬绑定、预算或期限耗尽时不自动重放。内层 SDK/CLI 请求不属于核心尝试计数。
+- 重置仅改变路由绑定，按账号原子比较：只解除指向失败账号的绑定，旧请求不能覆盖新绑定（绑定不带代数，在选中的账号准入请求后写入，见 §18.1）。软粘性失败动作由新策略接管，账号资源归属不可绕过。
+- 换号支持同一代理、仅代理账号或各账号原配置三种出口约束；默认各账号原配置（`account_configured`），Schema 3 起固定为它。只有 Schema 1/2 能选另外两种，没写出口约束时按同一代理（`same_proxy`）执行；后续规则不能放宽已生效限制。没有合格账号即失败，不修改代理或增加直连兜底。
+- WebSocket 先升级客户端再选上游：打开上游连接（握手）阶段的失败照常按规则重试或换号，首轮和上游连接断开后重连的那一轮都是，客户端这时还没收到这一轮的任何内容。在已打开的上游连接上进行的轮次失败后不重放；经 HTTP 桥的轮次与 HTTP 请求相同。
+- 响应已提交、任务/辅助操作不可重放、传输结果不确定、账号资源硬绑定、预算或期限耗尽时不自动重放。内层 SDK/CLI 请求不属于核心尝试计数。
 - 与账号健康无关、由核心自己判定的失败不交给两张规则表（`gwError.NeutralReason`，`gateway/failure_policy_runtime.go` 的 `planAvailabilityFailure`）：模型可用性的执行前检查（§44.7）、账号参数覆盖拦下的请求（§84）、插件不可用（`Execute` 报错或崩溃、中继被核心拒绝，§112.2、§112.5）、SSRF 拒绝的目标地址（`upstream_address_rejected`）、不被允许的目标主机（`upstream_host_not_allowed`，§112.17）。这些失败直接换号，不执行账号规则（不冷却、不禁用），决策记录写对应的原因；尝试次数用尽时结果与没有发布策略时相同：请求自己的失败（可用性拒绝、覆盖的应答）原样返回，其余是 503 `no_available_account`（Anthropic 格式 529）。（转发 V2 收尾起；此前插件不可用、被拒的中继和地址在策略下按核心的 503 处理：一次尝试后回 503 `plugin_unavailable`，命中核心来源的账号规则还会冷却或禁用账号。）
 - 决策记录保存到 `usage_logs.anomalies.failure_policy`，用量详情显示，统计时不把该过程记录本身算作异常。界面复用公共设置卡片、保存条、表格、菜单、弹窗和描述组件。详见 [设计与实现](GATEWAY-FAILURE-POLICY-DESIGN.md)。
-- 默认账号规则（`defaultAccountRules` = `loginAccountRules` + `codex-model-unsupported`，迁移草稿用同一组）：`login-invalid` = 401 + 登录失效关键词（Anthropic API 的 `oauth access token has been revoked`、`oauth token has been revoked`、`invalid x-api-key`、`invalid bearer token`，new-api 关键词里的 `the security token included in the request is invalid`、`your account is not authorized`，OpenAI/Codex 吊销 OAuth 令牌时的错误码 `token_revoked` 与消息 `invalidated oauth token`），`account-on-hold` = 403 + Anthropic API 的 `oauth authentication is currently not allowed for this organization`，`codex-model-unsupported` = 400 + OpenAI Codex 账号无权使用所请求模型的 `model is not supported when using codex with a chatgpt account`（例如付费订阅过期降级为 free；默认重试规则 `defaultRetryRules` 同步带同名 400 重试规则并设 `no_same_account_retry: true` 跳过原账号直接换号，迁移草稿的 `migrated-disable` 不重复拷贝该关键词），动作都是自动禁用。插件把 401/403 判为禁用，但没有命中关键词时核心只冷却（§42、§69），所以上游新的登录失败文字必须同时加进这两条规则。已发布的策略由迁移 0072/0074 写入 `login-invalid`、`account-on-hold` 两条，当时还带着只有 CCGateway 会回的关键词（CLI/Worker 错误码 `oauth_refresh_dead`、`not_logged_in`、`oauth_account_on_hold`，引擎消息 `has cleared its stored login`，CC 客户端自己的 `oauth refresh token is no longer valid`），迁移 0075（2026-11-02，CLI v44）又给两条各追加了 `stored_login_refused_restart_needed`、`stored_login_refused_admin`。0.1.290 删除 CCGateway：代码默认值去掉这些关键词，迁移 0102 从已发布的策略里去掉（条件见 §101.5）。`token_revoked`、`invalidated oauth token` 与 `codex-model-unsupported` 在 0102 之后才加进代码默认值，没有迁移写入已发布的策略，由管理员手动添加。
+- 默认账号规则（`loginAccountRules`，迁移草稿以它开头，再按旧自动禁用设置追加 `migrated-status`（旧状态码不是默认的 401 时）和 `migrated-disable`（旧关键词，不限状态码））：`login-invalid` = 401 + 登录失效关键词（Anthropic API 的 `oauth access token has been revoked`、`oauth token has been revoked`、`invalid x-api-key`、`invalid bearer token`，new-api 关键词里的 `the security token included in the request is invalid`、`your account is not authorized`，OpenAI/Codex 吊销 OAuth 令牌时的错误码 `token_revoked` 与消息 `invalidated oauth token`），`account-on-hold` = 403 + Anthropic API 的 `oauth authentication is currently not allowed for this organization`，动作都是自动禁用。插件把 401/403 判为禁用，但没有命中关键词时核心只冷却（§42、§69），所以上游新的登录失败文字必须同时加进这两条规则。已发布的策略由迁移 0072/0074 写入 `login-invalid`、`account-on-hold` 两条，当时还带着只有 CCGateway 会回的关键词（CLI/Worker 错误码 `oauth_refresh_dead`、`not_logged_in`、`oauth_account_on_hold`，引擎消息 `has cleared its stored login`，CC 客户端自己的 `oauth refresh token is no longer valid`），迁移 0075（2026-11-02，CLI v44）又给两条各追加了 `stored_login_refused_restart_needed`、`stored_login_refused_admin`。0.1.290 删除 CCGateway：代码默认值去掉这些关键词，迁移 0102 从已发布的策略里去掉（条件见 §101.5）。`token_revoked`、`invalidated oauth token` 在 0102 之后才加进代码默认值，没有迁移写入已发布的策略，由管理员手动添加。迁移草稿的默认重试规则（`defaultRetryRules`）只有两条：`http-transient`（408、500–599）和 `rate-limit`（429 + `exceed your account's rate limit`）。
 
 ## 59. 账号订阅类型与保存前插件调整（已删除）
 
@@ -3487,7 +3509,7 @@ GET `/groups/:id/models`（`group:read`）返回所有未删除成员账号的�
 
 ### 60.2 网关
 
-- 认证结果 `core.APIKeyPrincipal.KeyLimits` 携带这三个上限。HTTP、WebSocket 每一轮、资源请求都在请求钩子（§20，如内容审核）之前调用 `admitKey`（与 new-api 先限速后审核一致；只读本地的任务查询不调用），所以被钩子、计费或路由拒绝的请求也计入一次 RPM：先占 `apikey` 类并发槽（`core.KeySlots`，与账号的并发槽同一套 Valkey 有序集合，节点宕机由心跳回收），再在 `apikey` 作用域的窗口里原子地检查并计入一次请求，设了 TPM 上限时同时预占 token（`ratelimit.Minute.Reserve`，§78.3，Redis `TIME` 取时间）。
+- 认证结果 `core.APIKeyPrincipal.KeyLimits` 携带这三个上限。HTTP、WebSocket 每一轮、资源请求都在请求钩子（§20，如内容审核）之前调用 `admitKey`（与 new-api 先限速后审核一致；只读本地的任务查询不调用），所以被钩子、计费或路由拒绝的请求也计入一次 RPM：先占 `apikey` 类并发槽（`core.KeySlots`，与账号的并发槽同一套 Valkey 有序集合，节点宕机由心跳回收），再在 `apikey` 作用域的窗口里原子地检查并计入一次请求，设了 TPM 上限时同时预占 token（`ratelimit.Minute.Reserve`，§78.3，脚本自己取 Redis `TIME`）。
 - 不设上限的 Key 也计数（槽与窗口），供列表显示当前用量；Valkey 不可用时请求失败（503），与账号限速一致。
 - 超限返回 429（`rate_limited`，消息含 "API key"），并发超限 `Retry-After: 5`，RPM/TPM 超限 `Retry-After` 为最早能放行的秒数（§68.3）；不会选账号、不会请求上游，用量记录的 `error_type` 为 `rate_limited`。
 - TPM 与账号 TPM（§18）相同：准入时预占，响应结束、知道 token 数后由 `countTokens` 同时结算账号与 Key 的预占（§78.3）。
@@ -3551,7 +3573,7 @@ GET `/groups/:id/models`（`group:read`）返回所有未删除成员账号的�
 
 一次约 1 MB 的 Anthropic 请求在核心里从读完请求体到交给插件约 0.2–0.35 秒，其中大部分是串行的数据库往返和同一份请求体的反复扫描。本节记录把这些工作并行化、去重、并成一次往返的改动；发往上游的字节、对外响应与错误码、计费金额语义、幂等键与审计一律不变。
 
-- **本地 token 估算与其它工作重叠**（`gateway/prompt_count.go`，`pipeline.go` 的 `billAndDispatch`，由 `run` 调用）。请求体从 hooks 之后不再改变，`billAndDispatch` 在余额检查之前启动 `startPromptCount`：一个 goroutine 做 `extractPromptText` + `tokenizer.Count`，`precharge` 在需要本地估算时 join 它（`localPromptEstimate`）。goroutine 只拿到 body 切片、promptTextPaths 与当时的 `bodyVersion`，从不读 `call` 的其它字段；`billAndDispatch` 用 `defer joinPromptCount()` 在每条退出路径上等待它结束，因此不会有 goroutine 活过处理函数（`submit` 释放 body 的时机因此未变）。估算值逐值相同：同一个函数、同一份文本、同一个上限（`tokenizer.MaxTextBytes`）。只在“一定会走本地路径”的地方启动：内置平台（`Platform.Client == nil`）、计费端点非 free、非 task.submit。平台插件（`EstimateUsage`）完全不受影响，它的请求按原样构造并发送；插件返回 `Unimplemented` 的回退路径仍在请求路径上自己计数。若将来某条路径在启动后替换了 body，版本号不匹配时会退回同步计数（现在没有这样的路径）。
+- **内置平台准入估算字节上界快路径与断流延迟精确分词**（2026-12-24 取代原 `startPromptCount` 后台协程；`gateway/prompt_count.go`、`precharge.go`、`pipeline_submit.go`）。#50 准入改读 Valkey 余额缓存后，大请求体在转发前已无数据库往返可重叠，同步等待 BPE 分词（512 KB 约 35 ms、42 万次分配）成为热路径主要开销。现在内置平台（`Platform.Client == nil` 且非 `task.submit`）：① 不论按次还是按 token 计费，都先取 UTF-8 字节长度数学上界 `max(promptByteUpperBound, floor)`（每个 BPE token 至少编码 1 字节，不相交路径下 `extractPromptText` 字节数严格不超过 `min(len(body), tokenizer.MaxTextBytes)`）试算 `gate.Precharge`，缓存余额足以覆盖字节上界时 O(1) 直接放行（0 次 BPE 分词，上界大于 `floor` 时标记 `lazyPrompt = true`）；② 仅当字节上界试算返回 `ErrInsufficientBalance` 时才回退执行精确 `localTokenizerEstimate` 并二次 `Precharge`，紧余额用户零误拒；③ 纯按次计费（`PerRequest` 且无按 token 计价的引用模型）的费用与 token 数无关，余额不足时不分词、直接拒绝；④ 若请求以 `lazyPrompt` 放行后客户端在收到上游提示侧用量前中途断开、且断开策略非 `free`，`settleCanceled` 以 `context.WithoutCancel(ctx)` 惰性执行精确 `localTokenizerEstimate` 回填 `est.tokens.Input` 与 `est.additional`，绝不按字节上界向断流客户端多扣费（按次计费的请求同样补这一次分词，只让记录里的 token 数准确，金额不变）。平台插件（`EstimateUsage`）与 `Unimplemented` 回退路径不变。
 - **hooks 没改 body 时复用第一次 `checkModel` 的结果**（`pipeline_request.go` 的 `checkModel`）。`checkModel` 仍在 hooks 前后各跑一次（模型、分组白名单必须按最终 body 判断），但扫描整份 body 的模型引用检查以 `bodyVersion` 为版本缓存：hooks 只能通过 `setBody` 换 body，而 `setBody` 会递增 `bodyVersion`，所以版本未变就说明检查的输入完全一致（hooks 不改 header），第二次直接返回。版本变化时重跑，与原来一致。（资源引用与 fallback-credit 检查随 CCGateway 在 0.1.290 删除。）
 - **请求体解析与摘要每版本只做一次**（`gateway/body_state.go`）。`gjson` 解析会把整份文档复制成字符串：`ParseBytes` 一次约 1 MB 分配，而模型引用扫描每条规则、hook 前后、每次补丁对比都会调一次。现在 `call.bodyRoot()` 每个 `bodyVersion` 解析一次，`modelReferenceLocationsIn` / `modelReferenceSnapshotIn` / `modelReferencePatches` 接收已解析的根；`setBody` 与 `submit` 的 `releaseBodies` 都会丢弃它。同理 `call.bodyDigest()` 每版本只算一次 SHA-256，资源扫描缓存新增 `inspectDigest` 接受调用方已有的摘要。不是当前请求体的字节（转换后的、打好补丁的副本）仍按需解析/哈希（`rootFor` / `digestFor` 只在切片是同一个时复用缓存）。安全语义不变：没有引入任何基于字面量的预筛（`\u` 转义可以绕过），命中的永远是完整解析出的结构。
 - **插件没有打补丁时跳过补丁校验**（`gateway/dispatch.go` 的 `validatePatches`）。`applyPatches` 在补丁为空时原样返回 `upBody`，此时三项“前后对比”是同一份字节与自身比较，必然通过却要付四次扫描与两次哈希。现在先比较 `bytes.Equal(upBody, body)`，只在确实不同时才跑资源引用、端点模型引用与上游模型引用三项守卫；用量规则当时无论如何照旧运行（2026-11-21 起发送前不再检查用量规则，§120.4）。比较的是字节而不是子串，无法被转义绕过；比较为假只意味着多跑一次守卫，不会少跑。
@@ -3747,7 +3769,7 @@ GET `/groups/:id/models`（`group:read`）返回所有未删除成员账号的�
 | 1–99 | weight 成比例缩减；调度仍可选此账号，但概率降低 |
 | 100 | 最小权重 1：仍可能被选，额度用完由可用性预检和 429 处理（2026-11-04 改） |
 
-`RankCandidate.quota`（2026-11-04 新增）带核心内存里该账号最近的额度快照，供插件算负载；不额外查询上游。粘性命中不走排序。
+`RankCandidate.quota`（2026-11-04 新增）在插件未关闭 `scheduler.rank.includeQuota`（默认 `true`，§24.1）时带核心内存里该账号最近的额度快照，供插件算负载；不额外查询上游。粘性命中不走排序。
 
 插件对**所有候选账号**返回 load=100 时，它们的有效权重都是 1，等于均匀选择。
 
@@ -3792,6 +3814,7 @@ GET `/groups/:id/models`（`group:read`）返回所有未删除成员账号的�
 **2026-11-11 起（用户要求）改为 20 段滚动叠加计数、严格口径。** 2026-11-04 起参照 new-api 逐条记录（`common/ratelua`，每个请求一条 ZSET 成员），TPM 准入要把窗口内全部事件读出来相加，实测窗口内 10 万条时每次准入约 110ms，开销随请求量线性增长，不可接受，所以改回分段计数。与 2026-11-04 前的“按分钟桶”不同：那时只有当前和上一分钟两个桶，按比例估算，3 个请求可能显示成 1 个，真实 60 秒内可放行约 2 倍上限；现在窗口切成 20 段，且最老的一段整段过期前都算，**任意 60 秒内放行的请求数仍不超过上限**，只是额度最多晚 3 秒（一段）释放。
 
 - **分段**：段长 = 窗口 ÷ 20，RPM、TPM 的窗口固定 60 秒，段长 3 秒；段号 = Redis 毫秒时间 ÷ 段长（整除）。每层（账号自身、模型列表、按模型计数、API Key）一个 HASH：`rpmb` 的 field 是段号、value 是该段的请求数；`tpmb` 同样记 token 数（§7）。
+- **时间**：准入、结算、读用量、退回会话四个脚本各自在脚本里取 Redis `TIME`，每个操作一次往返；`ARGV[1]` 是测试时钟（毫秒），线上为 0，表示用 Redis 时间（与 `cluster` 的脚本同一约定）。准入成功返回 `{1, 所用毫秒时间}`，填入 `core.RateHold.At`；被拒返回 `{0, 等待毫秒}`。读用量分多批时各批各取时间：一层的计数总在同一批里读完，层与层之间不比较，跨段不影响结果。
 - **窗口内的段**：当前段号为 cur 时，段号在 [cur − 20, cur] 的 21 段都算（严格口径）。一个请求从准入起计 60–63 秒，所以任何 60 秒内的请求都还在计数里。
 - **准入**：同一个 Lua 脚本里把各层窗口内各段相加，同时 `HDEL` 窗口外的段，然后各层当前段 `HINCRBY`（预占的 token 记在准入那一段）。RPM 准入条件是 `已用 < 上限`，TPM 是 `已用 + 本次预占 <= 上限`，本次不预占时按 1 算。每个 HASH 最多 21 段左右，脚本开销与请求量无关（实测窗口内 1 千、1 万、10 万次准入时，单次准入 + 结算脚本的 Redis 端耗时都在 0.10–0.11ms；一层的计数 key 约 300 字节）。
 - **TTL** = 窗口 + 一段（63 秒），每次写入刷新。
@@ -3850,7 +3873,7 @@ GET `/groups/:id/models`（`group:read`）返回所有未删除成员账号的�
 - 没有故障策略时（旧路径）：带解除时间的 `automatic_state` 现在也按"禁用到解除时间"执行（以前只当作冷却），没有解除时间的仍是冷却，永久禁用仍只由管理员规则决定（§42）。
 - 实现：`gateway/dispatch.go` 的 `pluginAutoDisable`、`applyPluginAccountState`；`core.AccountDirectory.AutoDisableUntil`（`account/directory.go`，走 `ApplyAccountAutomaticState`）。
 - 默认重试规则同日改为两条（`defaultRetryRules`，用户要求），线上已发布的策略也手工改成同样两条：`http-transient` = 上游 408、500–599；`rate-limit` = 上游 429 且包含关键词 `exceed your account's rate limit`（当时还有 CCGateway 引擎的 `gateway concurrency limit reached`，0.1.290 随 CCGateway 删除，规则名改为 `Account quota (429)`，迁移 0102 同步改已发布的策略，§101.5）。其他 429（如 long context）不匹配任何规则，直接返回客户端，换号也不会有不同结果。代价：上游若改了额度满的提示文字，这种 429 不换号，但账号仍按响应头禁用，下一个请求会选别的账号。
-- 重试规则可单独关闭“原账号重试”（2026-11-04，用户要求；`no_same_account_retry`，默认缺省即开启，只对统一计划 schema ≥ 2 的重试规则有效，禁用规则和旧版 v1 规则上会被清除）。开启时按 `retries_per_account` 重试；关闭时该规则命中的错误不在原账号重试，直接进入计划的下一步（换号），没开切换账号时不再重试。`max_retries` 仍是总上限。
+- 重试规则可单独关闭“原账号重试”（2026-11-04，用户要求；`no_same_account_retry`，默认缺省即开启，只对统一计划 schema ≥ 2 的重试规则有效，禁用规则和旧版 v1 规则上会被清除）。开启时按 `retries_per_account` 重试；关闭时该规则命中的错误不在原账号重试，直接进入计划的下一步（换号），没开切换账号时不再重试。已安排原账号重试，但轮到时它没有位置（并发满、限流已满、准入拒绝）或不再可调度（冷却、停用）时，同样直接进入下一步，不再等它；该次事件的 `action` 改记为实际执行的动作。不能换号（没开切换账号，或请求带 `previous_response_id`）时，返回原账号此前的上游错误，不改成 429，事件记 `no_eligible_account`（2026-12-23）。`max_retries` 仍是总上限。
 
 ## 70. CCGateway 用量读响应头（已删除）
 
@@ -3893,9 +3916,9 @@ GET `/groups/:id/models`（`group:read`）返回所有未删除成员账号的�
 
 ### 71.3 调度
 
-- `Exhausted(ctx, refs, model, session)` 预判（一次读脚本：各层 RPM/TPM/会话的段之和 + 该会话的 `ZSCORE`；`req:` 会话不查 ZSCORE），会拒绝该会话的账号不进候选池。粘性绑定的账号在**会话周期内**持有该会话，所以照常放行；新会话改去别的账号并绑定到那里。会话最后一次准入所在的段离开周期窗口后不再算持有（从准入算起，不是从请求结束算起：比周期还长的流还没结束，会话就已不算持有）：该账号 SPM 已满时，`failover` 规则改绑到别的账号（提示缓存随之失效），`stick` 规则回 429；与 new-api 相同。WebSocket 连接首轮得到 `conn:{首轮请求 ID}`（或粘性键），后续轮次沿用，一条连接算一个会话（71.2）。首轮握手失败换号时同样按下面“重试换号时会话跟着走”的规则从离开的账号释放该会话（`conn:` 会话没有绑定，总是释放；2026-11-11 起，此前 WebSocket 握手换号不释放）。`SPMLimit > 0`（账号或任一模型列表）也算 `Limited()`。
-- Redis 出错：预判放行（与 RPM / TPM 预判一致）；原子准入出错时整次请求失败（`account limits unavailable`，与 §18.1 现行 RPM / TPM 一致，不是放行；WebSocket 和资源接口的响应不同，§78.4）。
-- **重试换号时会话跟着走**（2026-11-01）：失败策略换号并清除粘性绑定（`switch_reset`，Schema 3 起总是如此），或未发布失败策略时按插件分类切换账号，核心在换号前把本次会话从离开的账号各层 ZSET 里移除，并把它最后所在的段 −1（`core.AccountLimiter.ReleaseSession`，尽力而为，一个 Lua 脚本；`gateway` `releaseSession`）。否则同一会话在周期内同时占着两个账号的会话槽。`req:` 会话没有成员：`ReleaseSession(ctx, ref, model, session, at)` 的 `at` 是本次在该账号准入的 Redis 时间（`RateHold.At`，网关 `call.sessionAt`），各层把该时刻所在的段 −1，段已滑出窗口就不动；`at` 为零时不动。网关每次准入只释放一次（释放后清空 `sessionAt`），所以不会多减别的请求的计数。已计的 RPM 不退。旧版失败策略的 `switch`（换号但保留绑定）和可用性守卫换号（同样保留绑定）不移除仍绑定在原账号上的粘性会话：它还会回到原账号；没有绑定的会话（`req:`、`conn:`）不会回来，任何换号都移除（2026-11-11 起，`gateway` `leaveSession`：粘性会话仍绑定在离开的账号上时不释放，其余都释放）。
+- `Exhausted(ctx, refs, model, session)` 预判（读各层 RPM/TPM/会话的段之和，同节点的请求共用，§167.7）：达到任一上限的账号先不进候选池，会话数到上限的不管本次会话是否已占名额都先算满（2026-12-23 起）。拒绝之前由 `ExhaustedNow` 用最新的段之和确认；仍到会话上限的层，再用一个管道批量 `ZSCORE`（连同 Redis 时间，按准入脚本的窗口规则）问本次会话是否已占名额，已占的放行；`req:` 会话不会再出现，不问。绑定账号、WebSocket 桥接的上一轮账号、别的账号都没选到时的其余账号都走这次确认。所以粘性绑定的账号在**会话周期内**持有该会话，照常放行；没有绑定、但名额还在某个满账号上的会话，先试别的账号，都不行时才用那个账号；新会话改去别的账号并绑定到那里。会话最后一次准入所在的段离开周期窗口后不再算持有（从准入算起，不是从请求结束算起：比周期还长的流还没结束，会话就已不算持有）：该账号 SPM 已满时，`failover` 规则改绑到别的账号（提示缓存随之失效），`stick` 规则回 429；与 new-api 相同。WebSocket 连接首轮得到 `conn:{首轮请求 ID}`（或粘性键），后续轮次沿用，一条连接算一个会话（71.2）。首轮握手失败换号时同样按下面“重试换号时会话跟着走”的规则从离开的账号释放该会话（`conn:` 会话没有绑定，总是释放；2026-11-11 起，此前 WebSocket 握手换号不释放）。`SPMLimit > 0`（账号或任一模型列表）也算 `Limited()`。
+- Redis 出错：预判放行（与 RPM / TPM 预判一致）；原子准入出错时整次请求失败（503 `account limits unavailable`，HTTP 与 WebSocket 相同，§18.1），不是放行。
+- **重试换号时会话跟着走**（2026-11-01）：失败策略换号并清除粘性绑定（`switch_reset`，Schema 3 起总是如此），或未发布失败策略时按插件分类切换账号，核心在换号前把本次会话从离开的账号各层 ZSET 里移除，并把它最后所在的段 −1（`core.AccountLimiter.ReleaseSession`，尽力而为，一个 Lua 脚本；`gateway` `releaseSession`）。否则同一会话在周期内同时占着两个账号的会话槽。`req:` 会话没有成员：`ReleaseSession(ctx, ref, model, session, at)` 的 `at` 是本次在该账号准入的 Redis 时间（`RateHold.At`，网关 `call.sessionAt`），各层把该时刻所在的段 −1，段已滑出窗口就不动；`at` 为零时不动。网关每次准入只释放一次（释放后清空 `sessionAt`），所以不会多减别的请求的计数。已计的 RPM 不退。准入后写绑定时输给并发请求、改去对方账号的（§18.1），同样先从原账号释放本次会话并退回 TPM 预占（2026-12-24）。成员按会话记，不分请求：同一会话还有别的请求在离开的账号上运行时，它占的名额也一起释放，换号和这里都是如此。旧版失败策略的 `switch`（换号但保留绑定）和可用性守卫换号（同样保留绑定）不移除仍绑定在原账号上的粘性会话：它还会回到原账号；没有绑定的会话（`req:`、`conn:`）不会回来，任何换号都移除（2026-11-11 起，`gateway` `leaveSession`：粘性会话仍绑定在离开的账号上时不释放，其余都释放）。
 
 ### 71.4 插件
 
@@ -5621,7 +5644,7 @@ node 任务（可工作节点各跑，`RequireWork`）：
 | 数字 | 什么时候变 | 含义 |
 |---|---|---|
 | 并发 `in_use` | 占槽时 +1，这次尝试结束时 -1（流式在最后一个字节写出之后） | 此刻占用的槽位数，集群实时。任务轮询和资源下载也占账号槽 |
-| RPM | 准入时记一条事件，之后不再变 | 近 60 秒**准入尝试数**，精确值。不是客户端请求数，也不是成功数：换号和同账号重试每次都计，准入后的失败也不退 |
+| RPM | 准入时计入当前段，之后不再变 | 近 60 秒**准入尝试数**，20 段严格口径（§68.3）。不是客户端请求数，也不是成功数：换号和同账号重试每次都计，准入后的失败也不退；准入后发现会话已被并发请求绑到别的账号而改去那里的，两个账号各计 1 次（§18.1） |
 | TPM | 有上限时准入即预占，结束时换成实际值；没上限时结束才计入 | 近 60 秒的非缓存输入加输出，含在途请求的预占 |
 | 会话 | 准入时计入当前段（粘性会话从旧段移到当前段） | 会话周期（`spm_window_seconds`，默认 60 秒）内**被准入过**的会话数，20 段严格口径（§71.2）。不是进行中的会话：比周期长的单个流，并发是 1，会话是 0 |
 
@@ -5652,7 +5675,7 @@ node 任务（可工作节点各跑，`RequireWork`）：
 - **怎么结算**：`core.RateHold` 记着准入时刻（`At`）和各层预占量，结束时 `Settle` 在准入那一段把预占换成实际值（§68.3）。流式响应没有中途更新。
 - **长流**：预占所在的段已离开窗口时，它已经算满了窗口，只把实际值超出预占的部分记到当前段。new-api 这时不再计入，这里有意不同。
 - **失败和没有用量**：
-  - 这次尝试没成功（换号、上游错误、取消、拒绝）：预占退回，RPM 不退。
+  - 这次尝试没成功（换号、上游错误、取消、拒绝），或准入后改去会话绑定的另一个账号（§18.1）：预占退回，RPM 不退。
   - 请求没成功且没有用量（流在用量事件前中断）：按估算的 prompt 计入，避免客户端提前断开来绕过 TPM。成功但没有用量（如 `count_tokens`）不计。
   - 进程崩溃等没结算的情况：预占随所在段离开窗口，最多占 63 秒。
 - **保守的一面**：prompt 估算不区分缓存，而实际 TPM 不计缓存。大量命中缓存的请求预占远高于实际值，在途时会占住额度，结束才退回。TPM 上限较小的账号，并发可能被这一点压低。
@@ -5664,17 +5687,16 @@ node 任务（可工作节点各跑，`RequireWork`）：
 | PG 卡住会拖累 Redis 心跳 | `cluster` registry，两者共用一个 5 秒 ctx | 单节点 PG 卡住 15 秒以上时被其他节点判死，它的槽位被回收。在跑的请求不受影响，槽位会写回，但节点在这段时间显示为下线 |
 | 会话时间只在准入时刷新 | `ratelimit` `admit` | 长流还没结束，会话就已不算持有。账号会话满时，同一会话的下一个请求可能被改绑（`failover`）。new-api 也是这样 |
 | WebSocket 沿用连接建立时的账号和 Key 上限 | `gateway/websocket.go` | 管理员降低上限后，活跃连接仍按旧值放行 |
-| WebSocket 首轮换号不移除旧账号的会话 | `gateway/websocket.go` | 与 §71.3 不符，旧账号的会话数最多虚高一个会话周期 |
-| 准入时 Redis 出错的响应不一致 | `gateway/websocket.go`、`gateway/resource_http.go` | HTTP 返回 503，WebSocket 和资源接口返回 429，与 §71.3 不符 |
 | 账号详情抽屉的用量不刷新 | `web/src/views/accounts/AccountsView.vue` | 数字停在打开时的值，列表正常刷新 |
 
 ### 78.5 并发控制（参照旧版 sub2api，设计见 `docs/GATEWAY-CONCURRENCY-DESIGN.md`）
 
 - **统计不影响在跑的请求**：续期出错只记日志，下一轮再试；成员丢失（Redis 重启、节点被误判死亡）时重新写入，这段时间并发可能超过上限。释放时 `ZREM` 失败会重试，直到成员过期。`LeasedSlots` 返回的 context 只在释放或上层取消时结束。
-- **账号满时排队**：绑定账号并发满时，请求等它（默认最多 3 个排队，最长 120 秒）；超时或排队满时，`failover` 规则走普通调度，`stick` 规则返回 429。所有候选都满时，请求排在最高优先级层负载最低的账号上（默认每账号 100 个，最长 30 秒），负载 = (在用 + 排队) ÷ 上限，超时或排队满返回 429。限流满的账号不排队。排队不计入重试次数，等过一次超时后本请求不再排队。占到槽后回到正常流程（`TryHit`），并检查账号是否进入冷却。
+- **账号满时排队**：绑定账号并发满时，请求等它（默认最多 8 个排队，最长 120 秒）；排队满、超时或等待中节点开始排空时返回 429（不带 `Retry-After`），不换号，绑定不变，不论规则是 `failover` 还是 `stick`（2026-12-22 用户决定；此前 `failover` 走普通调度）。等待中账号进入冷却、被停用、不再参与调度或被删除时，这次请求排除该账号，按原规则选别的账号（`stick` 也换号，绑定按 §18.1 处理）。没有去排队的（粘性排队设为 0、WebSocket、到达时节点已在排空，或第一次占位时 Redis 出错）不排除该账号，仍按规则：`failover` 走普通调度，`stick` 返回 429，全满时 429。等待中 Redis 出错时继续等，500 毫秒后用同一个占位再问。客户端断开时立即离队，请求结束，不再选号。非粘性排队（兜底排队）没拿到位置一律 429。每次排队结束记一行日志（`gateway: account queue`：请求 ID、账号、结局 `granted`/`queue_full`/`timeout`/`draining`/`account_unavailable`/`client_gone`、等待毫秒、入队时前面的人数）；没去排队的请求不记。所有候选都满时，没有粘性绑定的请求（含带会话标识、还没绑定账号的首个请求）默认不排队，立即返回 429（2026-12-22 用户决定）；管理员打开兜底排队后，请求排在最高优先级层负载最低的账号上（队伍已排满的排在后面），负载 = (在用 + 排队) ÷ 上限，超时或排队满返回 429。限流满的账号不排队。排队不计入重试次数，等过一次超时后本请求不再排队。占到槽后回到正常流程（限流准入、写会话绑定，§18.1），并检查账号是否进入冷却。
 - **不排队的请求**：WebSocket、免费端点（如 `count_tokens`）、正在排空的节点。
-- **排队计数**：`slot:account-wait:{账号 id}`，复用槽位，节点死亡后一样回收。账号视图新增 `waiting`。重试节奏 100ms 起，×1.5，上限 2 秒，±20% 抖动。
-- **设置**：`GET/PUT /settings/gateway` 新增 `queue_sticky_max_waiting`（0–10000，默认 3）、`queue_sticky_wait_seconds`（0–600，默认 120）、`queue_fallback_max_waiting`（0–10000，默认 100）、`queue_fallback_wait_seconds`（0–600，默认 30）。任一项为 0 关闭对应的排队。
+- **先来先得（2026-12-22 用户决定，设计见 `docs/GATEWAY-CONCURRENCY-DESIGN.md` §3.6）**：账号有请求在排队时，空位按号给排队者，跨节点有效。所有请求的占位都走同一个 Lua 脚本，入队也在这一步（`core.AccountQueue` 只有 `Acquire`、`Leave`、`Waiting`；网关用的 `core.PickQueue` 多一个 `WaitingNow`，§167.7）：可以排队的请求带上人数上限，占不到又没有号时，队伍不满就发号入队；前面（号更小；没排队的请求排在所有人后面）3 秒内来问过、且自己模型列表此刻有空位的排队者，人数 ≥ 账号空位，或同一模型列表的人数 ≥ 该列表空位时，返回"有人在排"，否则一次占下全部槽位，排队者同时离队。所以后来的粘性请求排到队尾，没有绑定的请求不插队；被自己模型列表卡住的排队者不挡别的模型。选号前，没有绑定的请求（新会话、无会话标识）读一次名单 `queue:accounts`；名单里的账号不参加正常挑选，按原优先级排在所有别的账号之后再试，由占位脚本把关：前面的人能用这个空位就拿不到（调度记录为 `queued`），前面的人被自己的模型上限卡住、账号其实有空位就可以用。读失败就照常挑选。所有候选都因限流、并发满或有人排队而拿不到时返回 429（不是 503）。兜底排队的目标也从这些候选里选，排队人数按最新名单算（§18.2）。已轮到过的请求接着做时不看队伍：已建立的 WebSocket 连接的后续轮次、失败策略在同一账号上的重试（它们也不读名单）；后台任务对账（`usage/task_reconcile.go`）单独占位。已绑定会话的 WebSocket 请求（首轮和桥接轮）也不看队伍。两种排队都关闭时不读名单。排队者每次来问前重读账号（节点内存快照）的并发上限、状态和是否参与调度，等待期间改上限立即生效；读取临时出错时沿用上次的上限，账号不存在才算删除。队首约 100ms 问一次，每靠后一位多 100ms，最多 500ms，Redis 出错时 500ms，±20% 抖动。占位的回复丢失时，同一占位再来问不会重复占（脚本先看自己是否已占着，入队的号也取回原号）；放弃时 `Leave` 删掉排队记录，连同回复丢失时可能已占下的槽位成员一起删掉，`Leave` 失败才交给槽位的释放重试；已拿到的占位 `Leave` 直接返回，槽位只由释放归还。
+- **排队记录**：`queue:account:{账号 id}`（每个排队者一行：号、最近来问的时间、它模型的有上限槽位）和 `queue:accounts`（有人排队的账号），见 §7。号取 Redis 当前时间与队尾号 + 1 中较大的；3 秒没来问的行作废，再来问时带原号重新登记，所以节点崩溃、离队失败、Redis 清空都在几秒内恢复，原有顺序不变。人数上限数的就是这些行。账号视图的 `waiting` 是这些行的数目。（2026-12-22 前排队计数是 `slot:account-wait:{账号 id}`，重试节奏 100ms 起，×1.5，上限 2 秒，不保证顺序。）
+- **设置**：`GET/PUT /settings/gateway` 新增 `queue_sticky_max_waiting`（0–10000，默认 8）、`queue_sticky_wait_seconds`（0–600，默认 120）、`queue_fallback_max_waiting`（0–10000，默认 0）、`queue_fallback_wait_seconds`（0–600，默认 0）。任一项为 0 关闭对应的排队，所以兜底排队默认关闭，两项都设成大于 0 才打开。库里已存的值不受默认值变化影响。
 - **卡死兜底**：流式空闲超时未设置时默认 180 秒，WebSocket 进行中的一轮也受它约束（超时以 1013 关闭）。写客户端没有时限（转发 V2 收尾起；此前每次写最长 60 秒）：客户端连着但不读时，这个请求一直占着账号和 API Key 的槽位，直到连接断开；WebSocket 上不读的一方由没有应答的心跳 ping 结束。
 
 ## 79. 用户的账号安全、钱包和模型价格（2026-11-05，用户要求，参考 new-api；迁移 0087）
@@ -5984,7 +6006,7 @@ PATCH `/users/:id` 只有改密码、邮箱时要 proof；PUT `/me/password` 先
   - `fields` 取自客户端请求体，即 `gateway.request` 钩子打补丁之后的结果，不是账号的模型映射或参数覆盖（§84）之后发往上游的内容。
 - **只能放行或拒绝**：
   - 回答里带 `patches` 时，这次钩子调用按失败处理，按该钩子的 `failure` 放行或拒绝，并计入熔断。请求体在调度前就定了，计费和路由都基于它。
-  - 拒绝时整个请求结束，不再换账号：拒绝针对的是请求，而不是账号。账号不受惩罚，粘性绑定按失败收尾。
+  - 拒绝时整个请求结束，不再换账号：拒绝针对的是请求，而不是账号。账号不受惩罚，粘性绑定按失败收尾：本请求刚写的绑定撤回，原来就有的不动（WebSocket 首轮在握手之后才调用钩子，同样如此，2026-12-24）。
 - **`skip_attempt_hooks`**（`GatewayRequestHookResponse` 新字段 7）：插件的 `gateway.request` 钩子放行时可以带上它，表示这个请求已经处理完，核心不再为它调用**这个插件**的任何 `gateway.attempt` 钩子，其他插件不受影响。拒绝时和在 `gateway.attempt` 里带上它都没有作用。请求钩子出错放行或被熔断跳过时没有这个标记，attempt 钩子照常调用。
 - **记录**：`usage_logs.hook_decisions` 的每一项加 `account_id`（只有 attempt 钩子有），按执行顺序与请求钩子的记录排在一起。
 - **授权与校验**：`hooks[].point` 可取 `gateway.request` 或 `gateway.attempt`（`manifest.HookPointRequest` / `HookPointAttempt`），必须列在 `gateway.hook` 的 `scope.points` 里，注册表只登记批准了的点。这个钩子点随核心 0.1.258 发布。
@@ -6153,6 +6175,7 @@ PATCH `/users/:id` 只有改密码、邮箱时要 proof；PUT `/me/password` 先
 
 - 和权重一样只作用于粘性不命中的挑选（新会话、无粘性规则的请求、绑定账号失败后的换号，HTTP 与 WebSocket 每一轮相同）；粘性命中、`count_tokens` 不读不算；已绑定的会话不迁移。
 - 每个请求在第一次不走绑定的挑选时读一次，失败换号复用同一份读数。2026-11-12 起均衡永远开启，每次不走绑定的挑选都读一次 Redis（之前默认值下不读）；能用的候选（经转换路由过滤后）只有一个时不读，单个账号没有可比较的对象。RPM/TPM/会话读 `AccountLimiter.Usage`（账号与其命中的模型列表：RPM、TPM 是近 60 秒窗口，会话是各自会话周期内的会话数；只按模型比较且未开上限负载时不读），按模型时再读 `AccountLimiter.ModelUsage`（每个请求模型本来就单独计数、不设上限的 `md:<model>` 窗口，会话周期跟随账号）；并发读 `Slots.InUseMany`（kind `account`，列表为 `core.ModelLimitSlots(key)`，按模型为 `core.ModelSlots(model)`，几种并行读）。没设 TPM 上限的账号，以及按模型比较时（`md:<model>` 不设上限、不预留），TPM 在请求结束时才计入，有滞后。
+- RPM/TPM/会话和并发的读数由同一节点的请求共用，最多是 200 毫秒前的（§167.7）；控制台和统计的读数不共用。
 - 会话指标（2026-11-11）：用 §71 已有的会话数（账号的 `rate_usage.sessions`、模型列表的 `rate_usage.models[].sessions`，按模型比较时是 `md:<model>` 层的会话数），不新增计数、不新增 Redis key。
   - 它是会话周期内被准入过的会话数，不是进行中的会话数（§71.1）。没有粘性键的请求每个算一个会话，WebSocket 连接算一个（§71.2），所以没配粘性规则的分组，会话数接近周期内的请求数。
   - 会话在准入时计数（和 RPM 同一个脚本），没有 TPM 那样的滞后。
@@ -7979,11 +8002,11 @@ ALTER TABLE accounts ADD COLUMN IF NOT EXISTS extra_protocols text[] NOT NULL DE
 - 条目里的声明协议实际生效的是它与 `protocols` 的交集；列了账号没开放的声明协议不报错（控制台给警告）。条目里的转换协议不受 `protocols` 影响。
 - 丢失策略不变（§88.4）：开了转换之后，照旧按账号 > 分组 > allow 判定有损转换能否接受。
 
-**count_tokens**：`anthropic.count_tokens`、`gemini.count_tokens` 不出现在这三个字段里，跟随同族的生成协议（`core.CountTokensFamily`：`anthropic.messages`、`gemini.generate`）。模型在生成协议下提供，计数就提供（原生转发或本地估算，§88.2）；生成协议关了，计数也关。
+**count_tokens**：`anthropic.count_tokens`、`gemini.count_tokens` 不出现在这三个字段里，跟随同族的生成协议（`core.CountTokensFamily`：`anthropic.messages`、`gemini.generate`）。模型在生成协议下提供，计数就提供（原生转发或本地估算，§88.2）；生成协议关了，计数也关。例外是账号设置显式关闭计数转发（如 `anthropic` 账号设置 `count_tokens: false`，见 §176）：编译进 `ProtocolRules` 的关闭列表（`ProtocolRules.Close`）在换成同族生成协议前先行判定为 `protocol_closed`。
 
 ### 110.3 判定规则与顺序
 
-三个字段在建分组调度快照和载入单个账号（`AccountDirectory.Load`）时编译成 `core.ProtocolRules`（`core/protocol_rules.go`，`NewProtocolRules(protocols, extra, rules)`），挂在 `core.AccountRef.ProtocolRules` 上；三个字段都是默认值的账号为 nil。判定只有一处定义：
+三个字段在建分组调度快照和载入单个账号（`AccountDirectory.Load`）时编译成 `core.ProtocolRules`（`core/protocol_rules.go`，`NewProtocolRules(protocols, extra, rules)`），挂在 `core.AccountRef.ProtocolRules` 上；账号设置按清单 `protocolSwitches` 关闭的计数协议（§176）经 `ProtocolRules.Close` 一起编译。三个字段都是默认值、又没有关闭计数协议的账号为 nil。判定只有一处定义：
 
 `(*ProtocolRules).Serves(model, protocol string, cross bool) (reason string, ok bool)`
 
@@ -7992,7 +8015,7 @@ ALTER TABLE accounts ADD COLUMN IF NOT EXISTS extra_protocols text[] NOT NULL DE
 `model` 是映射前的客户端模型，`protocol` 是入站协议，`cross` 是路由的 `cross`（110.1：请求要经转换才到这个账号）。按顺序：
 
 1. 没有配置（nil）：`cross` 时不提供（`conversion_not_enabled`），否则提供。
-2. 入站协议是 count_tokens 时，换成同族的生成协议再判断。
+2. 入站协议是账号设置关闭的计数协议（§176）→ `protocol_closed`；否则入站协议是 count_tokens 时，换成同族的生成协议再判断。
 3. 找模型的条目：先按模型名精确找，没有再用 `"*"` 条目。
 4. 模型有条目，而条目不含该协议 → `model_protocol_closed`。
 5. 模型没有条目，`cross`，且 `extra_protocols` 不含该协议 → `conversion_not_enabled`。
@@ -8015,7 +8038,7 @@ ALTER TABLE accounts ADD COLUMN IF NOT EXISTS extra_protocols text[] NOT NULL DE
 
 | `reason` | 常量 | 含义 | `detail` |
 |---|---|---|---|
-| `protocol_closed` | `core.SchedProtocolClosed` | 入站协议是账号类型的声明协议，但账号的 `protocols` 没有开放它 | 入站协议。count_tokens 请求填的是计数协议本身，实际被关的是它跟随的生成协议 |
+| `protocol_closed` | `core.SchedProtocolClosed` | 入站协议是账号类型的声明协议，但账号的 `protocols` 没有开放它 | 入站协议。count_tokens 请求填的是计数协议本身：被关的是它跟随的生成协议，或账号用设置关闭了计数协议（§176） |
 | `conversion_not_enabled` | `core.SchedConversionNotEnabled` | 请求要经转换才能到这个账号（类型没有声明入站协议），而账号的 `extra_protocols` 没有列它，也没有条目为该模型开启 | 模型名（主模型或引用模型） |
 | `model_protocol_closed` | `core.SchedModelProtocolClosed` | 模型在 `model_protocols` 里有条目，条目不含入站协议 | 模型名 |
 
@@ -8100,16 +8123,16 @@ ALTER TABLE accounts ADD COLUMN IF NOT EXISTS extra_protocols text[] NOT NULL DE
 - `grade`、`hops`：类型端点的等级与经过的协议（同 `GET /account-types` 的 `grade`、`via`）。
 - `models`：`null` 表示“没有被 `model_protocols` 的条目点名的所有模型”在该协议下提供（账号有模型白名单时即白名单内没被点名的那些）；被点名的模型里不在该协议下提供的不在其内，这个结构不表达排除。账号有模型白名单、且白名单里的模型全部被条目点了名时，没有“其余模型”，不用 `null`。否则是在该协议下提供的模型，已按账号的 `models` 白名单过滤、排序。一个模型都不提供的协议不列出（`stale` 的除外）。
 - 每个模型的判定都调用编译后的 `ProtocolRules`（被点名的模型用 `Serves`，其余模型用 `ServesOthers`），不另写一遍规则；`account/protocols_test.go` 的 `TestServedProtocolsMatchScheduling` 用随机配置逐模型对拍。
-- count_tokens 协议跟随生成协议列出：本地估算的一项 `via` 为 `converted`、`grade` 为 `local`。
+- count_tokens 协议跟随生成协议列出，账号设置关闭的（§176）不列出：本地估算的一项 `via` 为 `converted`、`grade` 为 `local`。
 - 账号类型未注册（插件未启用）时为 `[]`。
 
 **分组的 `served_protocols`**：`[{protocol, accounts}]`，组内账号开放的协议的并集，`accounts` 是对至少一个模型开放该协议的账号数，按端点声明的顺序。统计组内未删除的账号，不看状态和是否参与调度；类型未注册的账号不计。分组模块经 `core.GroupProtocols`（账号模块实现）取，不跨模块 import；在 `internal/app/phases_core.go` 里账号模块建好后赋给 `group.Service.Protocols`。`GroupServedProtocols(ctx, groupIDs)` 一次查询算出多个分组（返回按分组 id 的 map，每个问到的分组都有、列表不为 nil）：分组详情问一个，`GET /me/groups` 对整页问一次，不按行查询（2026-11-18 起；此前只接受一个分组）。
 
 ### 110.8 性能约束
 
-分组快照缓存在每个节点的内存里（30 秒后在后台刷新，账号变更经 `account:changed` 立即失效：只失效这个账号变更前后所在的分组，§167）；每个请求从快照取候选，对每个候选跑 `ineligibleReason`。本节不给这条路径加任何数据库或 Redis 访问：
+分组快照缓存在每个节点的内存里（30 秒后在后台刷新，账号变更经 `account:changed` 立即失效：只失效这个账号变更前后所在的分组，§167；插件代际切换时全部失效，§176.2）；每个请求从快照取候选，对每个候选跑 `ineligibleReason`。本节不给这条路径加任何数据库或 Redis 访问：
 
-1. **解析只在建快照时做一次**。`readGroupSnap` 多读三列，`extra_protocols` 为空、`model_protocols` 为 `[]` 时在 SQL 里取成 NULL（`NULLIF`），不传输、不解析。
+1. **解析只在建快照时做一次**。`readGroupSnap` 多读三列（另取协议开关的设置字段，没存就是 NULL，§176.2），`extra_protocols` 为空、`model_protocols` 为 `[]` 时在 SQL 里取成 NULL（`NULLIF`），不传输、不解析。
 2. **`AccountRef` 只多一个指针**。没有配置的账号为 nil；`ProtocolRules` 建好后不再改，快照内共享，请求按值拷贝 `AccountRef` 时只多 8 字节。
 3. **`Serves` 不分配内存，开销不随规则数增长**：nil 判断 → 一次 map 查找 → 在个位数的协议切片里比较。`core` 的 `TestProtocolRulesServesDoesNotAllocate` 和网关的 `TestIneligibleReasonBindingDoesNotAllocate` 断言为 0 次分配；后者同时断言有规则与无配置时 `ineligibleReason` 的分配数相等。
 4. **要转换的请求比以前便宜**：没开转换的账号在转换请求体、下载媒体之前就被过滤。
@@ -8456,6 +8479,7 @@ SDK 名 `pluginsdk.Fetch`。一个有界、非流式的请求，回答交还插�
 | `Monitor`：整个调用 30 秒（每条任务的处理预算）、每次取回 20 秒；后台结算的查询失败次数（`max_poll_failures`）和任务期限 | 后台工作的轮次要结束才能处理下一批；失败次数和期限决定退款 |
 | 事实的提交重试窗口 15 秒（`core.ExecutionFinishTimeout`） | 钱：窗口之后按未上报关闭，不让请求无限挂着 |
 | WebSocket 心跳 ping 30 秒间隔、30 秒应答，排空宽限 30 秒，后续轮次等账号 10 秒，重新鉴权 10 秒 | 发现死掉的对端；节点停机时有界地排空；调度而不是上限 |
+| 账号排队：人数和最长等待（`queue_*` 四项，§78.5）；排队者 3 秒没来问就不再算在前面，来问的间隔 100–500 毫秒（2026-12-22） | 人数和等待是管理员配置；3 秒和间隔不拒绝请求，只让崩溃、卡住的排队者不挡别人，并控制 Redis 的负载 |
 | SSRF 规则、中继 / 取回 / `SendAccountRequest` 的主机规则（`manifest.UpstreamHostAllowed`，§112.17）、拒绝 `Host` 和 hop-by-hop 头、不跟随重定向、执行令牌的范围 | 安全 |
 | 任务快照 256 KiB（`protocol.MaxTaskSnapshotBytes`）、清单的计数（`usageStreamEvents` 8 个、`usageRequestFields` 16 条）、KV 自己的规则（单值 64 KiB、一次批量 3 MiB） | 存储格式和清单的规则，不是请求路径的上限 |
 | 一种 token 的计数 0 到 1e12（`core.MaxUsageTokens`，`core.ValidTokenCount` 一处检查：预估、插件上报、附加用量规则、`PriceUsage`、Anthropic 尝试计数）；一条记录的附加项加替换项最多 128 条（`usagerules.MaxAdditionalItems`，结算时 `billing/additional.go` 再查一次） | 钱：超出的读数不是能计价的用量（计价不溢出），按无效用量处理 |
@@ -8463,7 +8487,7 @@ SDK 名 `pluginsdk.Fetch`。一个有界、非流式的请求，回答交还插�
 | 插件要求按期限停用账号时写库 2 秒（`gateway/dispatch.go` 的 `AutoDisableUntil`） | 不拒绝请求：只限这次写入，写不进记 WARN、账号这次不停用，请求照常走失败处理 |
 | 协议转换下载请求里的媒体 URL（转 Gemini 内联数据）每个文件 60 秒（`gateway/convert_media.go` 的 `mediaDownloadTimeout`，大小由 `media_download_max_mb` 管） | 核心替客户端去取一个由客户端指定的外部地址，不是上游交换；下载失败只让需要它的转换用不了 |
 | 上游 401 后的立即续期（§141.2）：等账号续期锁不另设期限（只随客户端离开结束，锁的有效期 1 分钟是持锁方死掉时的自然上限），续期本身用续期已有的时限（插件调用与上游请求 30 秒，加保存 15 秒，`account/refresh.go` 的 `renewalContext`）；每个请求每个账号一次 | 不是新的请求上限：续期的时限与锁是 §48 续期本来的规则，请求只是等它做完 |
-| 核心 Redis 客户端的读写超时 5 秒、超时和断连自动重试 3 次（go-redis 默认值，`cluster.OpenRedis`；可用 Redis URL 的 `read_timeout`、`write_timeout`、`max_retries` 改） | 不是请求上的写死时限，是存储客户端自己的出错：Redis 卡住时约 20 秒报错。codex 辅助进程的共享状态没有自己的时限（§157.9），这就是它事实上的上界。不开 `ContextTimeoutEnabled`（会让“CAS 已生效、调用方却以为失败”变多）；管理员配置的响应头超时不要短于“Redis 超时 × 重试次数”（讨论串 #83 S3） |
+| 核心 Redis 客户端的读写超时 5 秒、超时和断连自动重试 3 次（go-redis 默认值，`cluster.OpenRedis`；可用 Redis URL 的 `read_timeout`、`write_timeout`、`max_retries` 改） | 不是请求上的写死时限，是存储客户端自己的出错：Redis 卡住（连着但不应答）时约 20 秒报错；连不上时每次重试还要重新拨号（每次最多 5 秒、拨 5 次，URL 的 `dial_timeout` 可改），端口拒绝连接约 2 秒报错，网络丢包最长约 100 秒。读粘性绑定也以此为上界（§15.5）。codex 辅助进程的共享状态没有自己的时限（§157.9），这就是它事实上的上界。不开 `ContextTimeoutEnabled`（会让“CAS 已生效、调用方却以为失败”变多）；管理员配置的响应头超时不要短于“Redis 超时 × 重试次数”（讨论串 #83 S3） |
 
 代码里还有几处不拒绝请求、只截断**派生副本**的常量，不在上表：交给钩子的 `prompt_text`（默认 32 KiB，清单可调）、交给 `EstimateUsage` 的提示文本 1 MiB、本地分词统计 32 MiB（§25.8）、上游的 HTTP 错误体在内存里只留前 64 KiB（`maxErrorBody`，`gateway/upstream_error.go`；更长的部分落临时文件，整份转给客户端，WebSocket 握手失败的错误体只读前 64 KiB），其中前 4 KiB 交给 `ClassifyError`（`core.ClassifyPrefixBytes`，`ClassifyErrorRequest.body_prefix`）与故障策略的关键词匹配（§58）。（`sdk/awseventstream` 的单条消息上限 4 MiB 已按上表删除。）
 
@@ -8850,8 +8874,8 @@ ALTER TABLE usage_logs
 ### 119.7 已知限制
 
 - 都没有对真实站点或真实 TypeSafe 账号验证过；站点接口形状来自官方文档与源码行为。
-- newapi：余额是站点的额度点数，不是钱，不同站点的点数不可比；令牌不限额且站点没开"允许查询用户额度"时显示不限，看不到用户真实余额；Gemini `countTokens` 不转发；Responses WebSocket 与 Anthropic `count_tokens` 以 touwaeriol/new-api 的 `codingplus` 分支为准（两条都有），上游 New API 没有（404 `Invalid URL`，不换号），接这类站点用协议绑定关掉 `openai.responses_ws`、`anthropic.count_tokens`；New API 对"分组里没有这个模型"回的状态码未核实，回 403 时会误停用账号（先用协议绑定或故障策略 §58 处理）。
-- sub2api：上游 Key 能用哪些协议取决于它在站点上的分组，插件看不出来，要运营方按分组收窄协议；旧版只配了速率限制、没配总额度的 Key 在 `/v1/usage` 里没有金额字段，余额显示为暂时失败；`rate_limits` 不读。
+- newapi：余额是站点的额度点数，不是钱，不同站点的点数不可比；令牌不限额且站点没开"允许查询用户额度"时显示不限，看不到用户真实余额；Gemini `countTokens` 不转发；Responses WebSocket 与 Anthropic `count_tokens` 以 touwaeriol/new-api 的 `codingplus` 分支为准（两条都有），上游原版 New API 没有（404 `Invalid URL`，不换号；`protocols` 可单独关闭 `openai.responses_ws`，`anthropic.count_tokens` 跟随 `anthropic.messages`，不能用协议绑定单独关闭，在账号上关掉“支持 count_tokens”开关，§176）；New API 对"分组里没有这个模型"回的状态码未核实，回 403 时会误停用账号（先用协议绑定或故障策略 §58 处理）。
+- sub2api：上游 Key 能用哪些协议取决于它在站点上的分组，插件看不出来，要运营方按分组收窄协议；站点没有 Anthropic 计数接口时在账号上关掉“支持 count_tokens”开关（§176，不影响 Gemini `countTokens`）；旧版只配了速率限制、没配总额度的 Key 在 `/v1/usage` 里没有金额字段，余额显示为暂时失败；`rate_limits` 不读。
 - 生图只收 JSON 请求体（§118.1）。typesafe 的转发要本平台启用 typesafe 插件；经 newapi 转发还要上游站点装了 TypeSafe 扩展。
 
 ## 120. 附加用量（2026-11-18 整理；同日加入的“对象形式、模型取自应答”已删除，见 120.2；无迁移；Host API 仍是 10；插件协议仍是 2）
@@ -9066,7 +9090,7 @@ ALTER TABLE usage_logs
 - TestResult 加 `protocol`：插件报的 `usage_protocol`（去首尾空白）；插件没报或构造请求失败时省略。
 - 迁移 0115：`accounts` 加可空列 `last_test_protocol text`（只加列，旧核心跑在新表上不受影响）；每次测试写入，`last_test` 加 `protocol`（未知时省略，迁移之前的记录没有）。
 - 控制台：模型测试弹窗每个模型的结果旁显示所测协议，展开的详情里有“测试协议”；账号列表“最近测试”的提示里同样显示。
-- 已知限制：测试只读应答的前 8 KiB（`maxTestBody`），生图应答的用量在一张 base64 图之后，生图测试的 `usage` 一般为空；状态码与正文前缀足以判断可用，不为此改读取长度。
+- 已知限制：测试读取应答的前 64 KiB（`maxTestBody`，2026-12-24 讨论串 #112 由 8 KiB 提升至 64 KiB，使带推理摘要的短文本 SSE 测试流可完整读至 `data: [DONE]` 正常排空连接），生图应答的用量在一张约 1.3 MB 的 base64 图之后，仍超出 64 KiB，因此生图测试的 `usage` 照旧一般为空；状态码与正文前缀足以判断可用，不为此改读取长度。
 
 ### 122.5 测试结果提示缺少模型价格（2026-11-24，所有者要求“测试成功，但是要提示本地没有配置模型价格”；无迁移）
 
@@ -11587,7 +11611,7 @@ var ErrKVCASUnsupported = errors.New("pluginsdk: KV compare-and-swap is not supp
 | 分组候选快照（每个分组） | 分组的可调度账号 | 30 秒 | `account:changed`，见 167.4 |
 | 账号详情与凭证（每个账号） | 账号一行加解密；不存在的账号也缓存（答 404） | 30 秒 | `account:changed`，见 167.4 |
 
-失败语义与原来相同：网关设置从没读到过时，读失败的那一行及其后各行用默认值，失败策略读不到时请求 503；粘性规则读不到时没有规则；计费设置读不到时返回默认值和错误；价格、代理、账号读不到时返回错误。区别只在读过一次以后：之后的读失败沿用旧值，不再 503 或报错。
+失败语义与原来相同：网关设置从没读到过时，读失败的那一行及其后各行用默认值，失败策略读不到时请求 503；粘性规则读不到时没有规则；计费设置读不到时返回默认值和错误；价格、代理、账号读不到时返回错误。区别只在读过一次以后：之后的读失败沿用旧值，不再 503 或报错。（这一段只说上表的配置快照；§167.7 的实时状态读失败不沿用旧值。）
 
 **167.4 `account:changed` 按账号失效。** 改账号的节点提交后读一次这个账号现在所在的分组（`account_groups`），本节点和其他节点按同一规则失效：
 
@@ -11599,9 +11623,31 @@ var ErrKVCASUnsupported = errors.New("pluginsdk: KV compare-and-swap is not supp
 
 滚动升级期间新旧节点混跑：旧节点发的 `{"account_id":N}` 在新节点上按第二条处理（多删分组快照，不会少删）；新节点发的消息旧节点只读 `account_id` 和 `kind`，照旧全部清空。分组成员只在账号的新建、修改、删除，清理插件账号和删除分组时变化，前三者都经 `changed` 带上 `group_ids`，后两者不带 `account_id`。
 
-**167.5 排序读额度镜像不等待。** `RankAccounts` 前读镜像的时限为 0：新鲜的值照用，旧值标为旧值、缺失的按缺失交给插件，镜像为它们发起的读在后台回填（独立 3 s 时限）。可用性预检仍按 §44 最多等 40 ms。排序权重可能晚几十秒反映额度变化，不影响正确性。
+**167.5 排序读额度镜像不等待（仅在需要时读取）。** 当匹配请求的 `scheduler.rank` 插件全部显式声明 `"includeQuota": false`（如 `dynweight` 0.9.3 起）时，跳过镜像读取；只要任一匹配插件的 `IncludesQuota()` 为 `true`（省略时默认 `true`），`RankAccounts` 前读镜像的时限为 0：新鲜的值照用，旧值标为旧值、缺失的按缺失交给插件，镜像为它们发起的读在后台回填（独立 3 s 时限）。可用性预检仍按 §44 最多等 40 ms。排序权重可能晚几十秒反映额度变化，不影响正确性。
 
 **167.6 测试。** `snapshot/snapshot_test.go`（载入脱离读者但有时限、冷启动同步载入、过期返回旧值且后台只载入一次、并发冷读只查一次、失效后下一次读等新值且不并入旧载入、冷启动失败的错误与 `ErrorTTL`、刷新失败保留旧值、按键与按条件失效）；`gateway/settings_cache_test.go`（五行一条语句、SWR、失效后立即读到新值、冷启动读失败 503 语义、读过后失败沿用旧值）；`account/changed_test.go`（带 `group_ids` 只失效相关条目、旧格式与不带 id 的消息）；`account/quota_mirror_pg_test.go` `TestQuotaMirrorAcrossNodes`（跨节点只失效含该账号的分组）；`proxy/proxy_test.go`（直接改库后由后台复查生效）。
+
+**167.7 实时状态：`snapshot.Shared[K,V]`（2026-12-23，讨论串 #104）。** 选号要读全组账号的冷却和用量，账号多时每个请求各读一遍，开销随账号数成倍增长。`Shared` 让同一节点的并发请求共用一次批量读取。它与 `Map` 的区别是过期必等新值，不先返回旧值：
+
+- `NewShared(maxAge, load)`；`Get(ctx, keys)` 返回的每个值都是调用前 `maxAge` 以内开始读的（年龄从**开始读**算起，不是读完）；`Fresh(ctx, keys)` 只认调用之后才开始的读取；`Invalidate(keys...)` 丢掉值。实时状态统一用 `snapshot.LiveAge`（200 毫秒）。
+- 按键合并：同一个键同时只有一次读取，键部分重叠的两批读取各读自己缺的，再等对方的。
+- 失败不保存也不用旧值顶替：等这次读取的请求都拿到错误，下一个请求重新读。例外是 `Fresh`：等到的失败属于调用之前就开始的读取时，再读自己那次，那次也失败才返回错误（`Get` 不重读）。先后按严格递增的时间戳判断（时钟没走就加 1 纳秒），时钟再粗也不会把调用之前开始的读取当成之后的。所以读失败时的行为与没有共用时相同：`Candidates` 不排除冷却账号，`Resting` 返回错误，预判和均衡负载按读不到处理。
+- 失效前开始的读取照常交给等它的请求，但不存下；失效后的请求不并入它。
+- 读取脱离请求的取消，有 10 秒时限（`LoadTimeout`）；等待的请求可随自己的 context 离开。
+- 一分钟没用到的键在之后的读取里清掉（每分钟最多扫一次）。
+
+| 共用的状态 | 键 | 本节点何时丢掉 |
+|---|---|---|
+| 冷却结束的时刻（`account.Service.coolingDown`，`Candidates`、`Resting` 用；用的时候和当前时间比，自然到期没有延迟） | 账号 ID | 设置冷却、解除冷却、删除账号、清理插件账号之后 |
+| 用量（`ratelimit.Minute.Shared()`，经 `account.Limiter.Shared()`） | （账号 ID，计数器 `Sub`，会话周期），不含上限值，所以改上限立即生效 | 准入脚本拒绝之后；失败的尝试退回会话名额（`ReleaseSession`）或整笔 TPM 预占（`Settle(hold, 0)`）之后，否则同账号重试会被自己刚退回的名额挡住 |
+| 在用数（`cluster.Slots.Shared()`，2026-12-23） | （槽位 kind，账号 ID） | 占位被拒为“满”，而保留的在用数都显示有空位时。在用数本来就显示满，或还没读到时不丢：全满时每次拒绝都丢，会让请求互相重读 |
+| 排队名单（`cluster.AccountQueue.Shared(slots)`，2026-12-23） | 整个名单一个值 | 本节点有请求入队，或排到后离队。别的节点的变化最多晚 200 毫秒看到，顺序仍由占位脚本把关；选兜底排队的目标用 `WaitingNow` 读最新的 |
+
+`Settle(hold, 0)` 靠 `core.RateHoldItem.SPMWindow` 找到要丢的键。`IsCoolingDown` 只认调用之后开始的读取（`Fresh`），读到的值留在共用数据里，之后的 `Candidates` 与它一致；同一账号同时来问的合用一次读取。`app` 只把 `Limiter.Shared()`、`Slots.Shared()`、`Queue.Shared(slots)` 交给网关；控制台、统计、API Key 列表、后台任务用原来的实现，不共用。
+
+网关的槽位接口是 `core.PickSlots`（`Slots` 加 `InUseNow`）：`InUseMany` 可能漏掉刚发生的变化，用来决定先试谁；`InUseNow` 只认调用之后开始的读取（`Fresh`，同时来的请求合用），用来确认都满了。排队名单同样：网关的排队接口是 `core.PickQueue`（`AccountQueue` 加 `WaitingNow`）。限流用同样的做法：网关的限流接口是 `core.PickLimiter`（`AccountLimiter` 加 `ExhaustedNow`），`ratelimit.Minute.ReachedNow` 用 `Fresh` 读共用的计数；会话是否已占名额是每个请求自己的问题，不共用，只在 `ReachedNow` 里对会话数已到上限的层问一次（§71.3）。`InUseMany` 的读法也换了（所有调用方，结果不变）：先取一次 Redis 时间，再用一个管道批量 `ZCOUNT`，不再每个账号执行一次脚本。`Peek(key)` 只看保留的值，不读取，供占位被拒时判断在用数是否有错。
+
+测试：`snapshot/shared_test.go`（上面每条规则）、`ratelimit/shared_test.go`、`account/shared_test.go`（1000 个账号、100 个并发请求，冷却与每组计数器各只读一次；本节点的冷却立即生效）、`cluster/shared_test.go`、`gateway/pick_full_test.go`（全满时的占位和读取次数、别的节点刚释放的名额、两个节点不超上限、在用数读不到）、`gateway/confirm_test.go`（冷却刚结束的绑定账号、结算后立即可用、全部限流时的读取次数）、`gateway/unclaim_test.go`（别的节点刚用满绑定账号的 RPM / TPM）、`gateway/account_queue_stale_test.go`（别的节点刚排满的账号）。
 
 ## 168. API Key 鉴权的节点缓存与 `apikey:changed` 失效（2026-12-16，讨论串 #66 优化②；无迁移，可滚动；插件协议（4）、Host API（11）不变；改契约：`internal/core` 加 `APIKeyChange`、`APIKeyInvalidator`、`InvalidateAPIKeys`、广播频道 `ChannelAPIKeyChanged`（`apikey:changed`））
 
@@ -11650,7 +11696,7 @@ var ErrKVCASUnsupported = errors.New("pluginsdk: KV compare-and-swap is not supp
 
 **各入口改后**：
 - `/v1/messages`：内置规则 `claude-code-session` 取到 `metadata.user_id` 时，转到 Responses、Chat 的请求带 `prompt_cache_key` = 该值（Claude Code 的 user_id 超过 64 个字符，写成它的 SHA-256）；不带 `metadata.user_id` 时不写，和以前一样。
-- `/v1/chat/completions`、`/v1/responses`、Responses WebSocket：内置规则 `openai-prompt-cache-key` 取的就是客户端的 `prompt_cache_key`，转换时 IR 里已有，不覆盖；管理员规则从别处（请求头、API Key 等）取到值、客户端没带 `prompt_cache_key` 时，转换后的请求带上该值。
+- `/v1/chat/completions`、`/v1/responses`、Responses WebSocket：内置规则 `openai-prompt-cache-key`（`keyIncludes: ["group", "rule"]`）按 `body:prompt_cache_key` → `header:session_id` → `header:conversation_id` → `header:x-session-id` 顺序取第一个非空会话值；客户端已带 `prompt_cache_key` 时转换后 IR 里已有、不覆盖，客户端没带而由上述会话级回退请求头或管理员规则取到值时，转换后的请求自动补写该 `prompt_cache_key`（超过 64 字符写 SHA-256），且同一会话切换辅助子模型时粘性绑定与会话键保持一致。
 - codex 插件不用改：收到 `prompt_cache_key` 后走已有的 `pck:` 分支，按账号加盐派生会话。已有会话第一次带上 key 时，插件派生的会话（和上游缓存）变一次。
 - **粘性规则的取值应是会话粒度**（讨论串 #83 S10）：转换来的请求只要带了 key，codex 就不再用内容锚点。规则按用户或 API Key 取值（而不是按会话）时，同一用户的所有会话会派生成同一个 thread-id，占同一个会话槽，共用同一个 `prompt_cache_key` 和同一个 `ts:` 键，相当于一个会话。控制台粘性规则“会话 key 来源”的说明写了同样的提示。
 
@@ -11749,9 +11795,10 @@ var ErrKVCASUnsupported = errors.New("pluginsdk: KV compare-and-swap is not supp
 - **`sub2api-codex-cli`（`0.179.0`，`serve` 模式）裁剪为纯无状态线级指纹与传输桥**：
   - 只负责传输层指纹：原生静态 OpenSSL TLS 1.3 指纹（HTTP/1.1，仅自定义 CA 时 `rustls`，支持 OpenSSL `-----BEGIN TRUSTED CERTIFICATE-----` 块剥离尾部 `X509_CERT_AUX` 并对显式非空 `CODEX_CA_CERTIFICATE` 严格 fail-closed）、各端点精确请求头白名单与顺序（含 `/codex/responses`、仅 `wham/settings/user` 携带 `cache-control` 的 `/wham/*`、带 `version: 0.179.0` 的 `/codex/models`、严格按官方 `analytics/src/client.rs` 排头的 `/codex/analytics-events/events`、`ab.chatgpt.com/otlp/v1/metrics`，以及 `auth.openai.com` `/oauth/*` 与 `/api/accounts/deviceauth/*` 的官方鉴权排头）、按官方独立 `reqwest::Client` 隔离策略对 `/backend-api/codex/responses`、`/backend-api/codex/models`、`/backend-api/codex/analytics-events/events`、桥接 `/backend-api/wham/accounts/check` 与 `auth.openai.com` 鉴权请求启用 `fresh_connection`（绝不复用 `/wham/*` Keep-Alive 池连接，未鉴权 OAuth/设备码流强制 `ephemeral`）、桥接未压缩 JSON `/backend-api/codex/responses` 经零 DOM 单遍 `O(N)` 顶层字节扫描器（对 9 个路由/安全敏感顶层键做重复键位掩码检测，歧义帧自动回退 DOM 去重以杜绝跨租户 `previous_response_id` 走私；剥离 `__sub2api_obs_ctx` 后若 `client_metadata` 为空则整键省略）执行 `client_metadata` Rust `HashMap` 随机键序拼接（100% 逐字节保持 `input[]`/`tools[]` 浮点与 `\uXXXX` 转义）后走 `zstd::stream::encode_all(..., 3)` 流式压缩（`FHD = 0x00`），而 `ab.chatgpt.com/otlp/v1/metrics` 对齐 `opentelemetry-otlp 0.31.0` 走 `zstd::bulk::compress(..., 0)` 单段帧头压缩（`Single_Segment_Flag = 1` + `Frame_Content_Size`）与 `Accept-Encoding: zstd,gzip`（所有改写/压缩路径同步剥离陈旧 `Content-Length`）、SSE 响应在流式分块或 HTTP/2 的终态事件边界（含 `response.done`）0ms 结束下游流并在独立 `100ms` 后台任务排空最多 64 字节 `data: [DONE]` 尾部以发送干净 TCP `FIN`、WebSocket `tungstenite` 官方 fork 握手/`permessage-deflate`/1 MiB 分片与单连接 `TurnTracker` 回退（拦截入站 `Message::Binary` 裸透传，合法 UTF-8 统一经单遍字节扫描器走 `prepare_outbound` 转为文本帧，非法二进制帧直接拒绝；预热建连 socket 被 turn 直接接手时不沿用 101 `x-codex-turn-state`）、无条件剥离全部 `x-sub2api-*` 内部头、`client_metadata["__sub2api_obs_ctx"]` 以及外源 SDK 请求头（`x-claude-*`、`anthropic-*`、`x-stainless-*`、`x-goog-*`，与网关跨协议粘性头抑制组成双层防漏）。
   - 桥接请求（`from_bridge == true`，`next/codex-cli/src/{server,http_client,ws_relay,ws_upstream,wire_tap,custom_ca}` 与独立本地命令 `src/standalone/` 模块化分离）通过 `CodexHttpPool::new_bridge()` 零分配独立模式状态，不再持有进程内 `SessionPool`、`TurnStateStore`、`ReasoningCache`、`ChatGptCookieStore`、`codex-state.sock` 状态客户端或 `wham/accounts/check` 定时器；辅助进程通过独立写线程在 `stdout` 输出单行 NDJSON 被动观测（`SOFT_MAX_LINE_BYTES = 192 KiB`）：`headers`（携带 `Set-Cookie`/`x-codex-turn-state`/`ETag`，WS 握手回传精确 `ws_pending_key` 并在 101 时附带 `ws_conn_id`）、`turn_started`（收到 `response.created` 或 WS `response.metadata` 时立即发出，供跨节点长流首帧落盘 `ResponseLineage`）、`ws_closed`（RAII 守卫在 WS 任务退出时必发）与 `turn_done`（按 WhatWG 规范拼合多行 `data:` 并以响应头到达时刻起算首帧耗时、记录 `[DONE]` 帧与首条助手消息 `ttfm_ms`，32 MiB 按 `\n` 流式丢弃单条超长行且对非终态 `"type": "error"` 帧护航不提前中止后续 `reasoning.encrypted_content` / `response.completed`，附带逐帧 `stream_events` 计数与 34 边界 `[u64; 35]` 耗时直方图、`web.run`/`image_gen.imagegen` 调用观测及与 Go 侧 100% 对称的工具分类 `observed_tools`——`mcp__*` 优先、Multi-Agent `collab`、内置 `control`，且 `request_permissions`、`tool_suggest`、`stop_agent` 与全部 15 个 `MessageBoardTool` 工具名均归类为 `"builtin_harness"`，未观测到真实 `usage` 时省略 `usage` 字段，HTTP/WS 建连失败或容量拒绝时补发 `status: 0, completed_status: "failed"` 失败观测供 Go 即刻回收内存凭据记录与 `ws_pending_key`）。独立 CLI 模式（`exec`/`ws`/`login`）仍保留本机自包含运行能力。
+  - **加密内容整流（`codex` 0.8.12 起）**：插件设置 `encrypted_rectify_enabled`（默认 `true`）打开、传输桥可用且请求是 HTTP Responses 时，插件加内部头 `x-sub2api-codex-rectify-encrypted: 1`；其他情况（含 WebSocket）不加，客户端传入的同名头无效。辅助进程读取后移除这个头，遇到“加密内容无法验证”的 400 时去掉非空密文并用同一账号重发，最多 2 次（中间的 400 不发 `wire_tap` 观测，重发得到非 400 响应直接返回，重发传输失败回退最近一次 400），只把最终响应交给核心：对核心仍是一次 `RelayUpstream`、一条使用记录。重发 2xx 后失效密文摘要按账号只存在本节点辅助进程内存里（1 小时过期，最多 256 个账号、每账号最多 2048 条），这是桥接模式不持有业务状态的唯一例外，超出上限、换节点或重启丢失只会多一次重发。去掉的内容无法恢复。细节见 `PLUGIN-CODEX.md` 第 61 节。
 - **`codex` 插件（`0.8.0`–`0.8.3`）统一持有业务状态、多节点同步与遥测编排**：
   - 清单新增 `externalServices` 项 `"ab.chatgpt.com"`（OTLP 指标上报）、能力 `"app.broadcast.v1"` 与 `"app.events.v1"`（`events.subscribe: ["account.updated", "account.status_changed", "account.deleted"]`）、宿主权限 `"broadcast"` 与带 `scope.subscribe` 的 `"events"`（共 10 项 `hostPermissions`；`0.8.3` 修正 `net.direct` 说明为 `HTTP/1.1`，并在 `Init` 执行零残留 `KVCompareAndSwap` 探测，未授予 `"kv"` 时直接返回 `PERMISSION_DENIED`），并声明 `passHeaders`（`x-codex-guardian`、`x-claude-code-session-id`、`x-claude-code-parent-session-id`、`x-claude-code-request-class`，插件提取会话线索后经 `Upstream.RemoveHeader` 在出站前彻底剥离）；插件设置新增布尔开关 `telemetry_enabled`（缺省开启，联动 `x-codex-turn-metadata.analytics_enabled` 与旁路遥测总开关）。`0.8.3` 将插件内部按职责彻底隔离为 9 包严格有向无环图（DAG）：`codexprim`、`persona`、`kvstore`、`account`、`wiredisguise`（纯函数单遍 `InspectInbound` + 单次 `jsonedit` `ShapeRequest`）、`simstate`（纯状态零鉴权/OTel 泄漏）、`bgtelemetry`、`clientsim`（单遍客户端模拟门面）与极简宿主适配器 `codex`，由 `architecture_guard_test.go` 强制单生产文件 `< 380` 行、单结构体平铺字段 `<= 32` 与无环依赖白名单。
-  - **多节点对等共享状态（`internal/kvstore` + `internal/simstate`）**：所有状态统一收敛在单一 `Host.KV` 命名空间 `"telemetry"` 下，配合进程内 L1 缓存（`kvstore.Store` 以进程内 `ioMu`、单调 `keySeq` 代次表及带版本号单调广播合并器 `F-03` 保护慢 RPC、乱序广播与冷读绝不反向回滚更新的写入/删除，`CASUpdateJSON` 采用 24 次抖动退避重试且在后端抖动或 `ErrCASExhausted` 时绝不对 CAS 聚合键排队 `stageDirty` 盲覆写 `KVSetMany`、`dirty`/`keySeq` 受 `MaxL1Entries = 8192` 有界保护、热键搭载 `PrepareTurnState` 单次 `KVGetMany` 执行 20s 软重验 `F-04` 实现广播丢包自愈且零额外 RTT；0.8.4 起 Cookie 罐键改为 `kvstore.AlwaysRevalidate`，每个请求都在这次 `KVGetMany` 里回读，不等广播送达，见 PLUGIN-CODEX 54.5）、`KVSetMany` 微批刷盘与 `Host.Publish`（主题 `"state.v1"`）跨节点毫秒级同步：
+  - **多节点对等共享状态（`internal/kvstore` + `internal/simstate`）**：所有状态统一收敛在单一 `Host.KV` 命名空间 `"telemetry"` 下，配合进程内 L1 缓存（`kvstore.Store` 以进程内 64 分片按键互斥锁 `keyLocks`（0.8.9 起取代单把全局 `ioMu`，多键写入按分片位掩码升序加锁防死锁）、单调 `keySeq` 代次表及带版本号单调广播合并器 `F-03` 保护慢 RPC、乱序广播与冷读绝不反向回滚更新的写入/删除，`CASUpdateJSON` 支持 `CASOptions.InitialKnown` 复用 `PrepareTurnState` 预取字节省去 CAS 前冗余 `KV.Get`（冲突时自动按权威 `Current` 重试，无变更时不刷新 L1 `cachedAtMs` 软过期年龄），采用 24 次抖动退避重试且在后端抖动或 `ErrCASExhausted` 时绝不对 CAS 聚合键排队 `stageDirty` 盲覆写 `KVSetMany`、`dirty`/`keySeq` 受 `MaxL1Entries = 8192` 有界保护、热键搭载 `PrepareTurnState` 单次 `KVGetMany` 执行 20s 软重验 `F-04` 实现广播丢包自愈且零额外 RTT；0.8.4 起 Cookie 罐键改为 `kvstore.AlwaysRevalidate`，每个请求都在这次 `KVGetMany` 里回读，不等广播送达，见 PLUGIN-CODEX 54.5、59）、`KVSetMany` 微批刷盘与 `Host.Publish`（主题 `"state.v1"`，另有 `auto_reset` 失效广播 `"codex.auto_reset.v1"`）跨节点毫秒级同步：
     1. **RFC 6265 Cookie 罐（`cli:cookies:<acct_id>:<proxy_fp>`）**：按官方共享 `reqwest::cookie::Jar`（`SHARED_CHATGPT_CLOUDFLARE_COOKIE_STORE`）实现完整 RFC 6265 语义（仅允许 `https`/`wss` 或回环测试端点的 `*.chatgpt.com` 与 `(*)chatgpt-staging.com` 且排除 `(*)ab.chatgpt.com`，拒绝单标签/末尾点 Domain，等长 Path 确定性优先 `HostOnly`，`Max-Age` 优先于 `Expires`、RFC850 两位年份、`Secure`、`Domain`/`HostOnly`、显式 `Path` 与 `defaultCookiePath` 匹配、空值 Cookie 保留、罐级确定性 SipHash-2-4 乱序且罐内 Cookie 排在额外配置 Cookie 之前），全路径经 CAS 合并 `Set-Cookie`，对 HTTP `>= 400` / `529` **零淘汰**共享 `__oailb`/`__cflb` Cookie；
     2. **会话槽与不可变 10m 根轮次池（`cli:pool:<acct_id>`）**：4 槽 `SessionSlotPool`（`FirstTurnClaimed` CAS 保证单槽单次 `is_first_turn: true`，45s 软租约 `InFlightUntilMs` 避让并发在途会话，单调锁定 `MaxWindowNumber` 与 `LockedHistoryInit`）与 5 槽/10 分钟固定窗口 `RootTurnPool`（`RootTurnSlot.ID` 在 10 分钟窗口内严格不可变，无状态多步工具续传在入池前由预取 `thr:meta.LastTurnID` 还原同轮 `turn_id`，`TurnRoutes` 同时按 `turn:<final_turn_id>` 与逻辑键双索引 `F-01` 且 CAS 耗尽降级只读借槽 `F-11`，全集群 10 分钟内发往 OpenAI 的不同 `root_turn_id` 严格 `<= 5`：同线程第 `>5` 轮借用 `/root` 携带 `parent_turn_id` 且不发 `collab_spawn`，跨线程溢出或真实子代理始终派生非占槽子线程并发 `collab_spawn`；统一 `IsAuxHelper` 谓词 `F-02` 使 `thread_title`/Haiku/`memory` 辅助请求走临时非占槽线程 + 共享 10m `HelperTurn` 且全链路不预取、创建或污染主会话 `thr:meta`）；核心 `ProbeAccountModel`（§163.2，`user_id == 0 && api_key_id == 0` 且 `request_id` 以 `"probe-"` 开头）走 **`IsProbe` 100% 确定性 10m `(probeThreadID, probeTurnID)` 零槽位旁路**（`0` `SessionSlots`、`0` `TurnSlots`、`0` Redis CAS/广播、`0` `thr:meta`、`0` 遥测上报，`analytics_enabled: false`）；
     3. **45s 心跳自愈 WebSocket 集群租约（`cli:ws:<acct_id>`）**：45 秒短租约 + 本机每 15 秒心跳续期（节点 `SIGKILL` 崩溃在 `<= 45s` 内自动释放在占槽位，同 `NodeID` 重启自清理幽灵租约 `F-10`，硬上限 65 分钟）+ 握手前 `ReserveWSConnectionBudgetForThread` 写入 15 秒 `pending:<node_id>:<nonce>` 预留并经握手头 `ws_pending_key` 精确配对升级/释放（仅 `previous_response_id` 绑定在本机当前存活 `localWSLeases` 连接上的帧豁免预留），存在任意活跃 WS 租约时禁止进入 15 分钟空闲停机；
@@ -11840,3 +11887,69 @@ var ErrKVCASUnsupported = errors.New("pluginsdk: KV compare-and-swap is not supp
 - `credentials`：凭证明文变了才有。`settings`：请求带了 `settings`，或随凭证提交的设置字段（如 `base_url`）变了（此前后者记成 `credentials`）。其余字段名仍表示“请求里带了”，不比较新旧值。
 - 凭证没变时不写 `credentials_enc`；凭证、设置、代理都没变时不清余额快照（§52.3）。`refreshSaved`（§48.3 第 5 条）照旧：已到期的凭证保存后立即续期。
 - 插件规范化改了已存的凭证（如 codex 给旧账号补 `installation_id`、把字符串 `expires_at` 改成数字）也算变化：写入的明文确实不同。每个账号最多一次，之后已是规范形式。
+
+## 176. 账号设置关闭计数协议：清单 `protocolSwitches` 与 `count_tokens` 开关（2026-12-24；无迁移，可滚动；插件协议 4、Host API 11 不变；核心 0.3.28、界面包 4.6.0；`anthropic` 0.6.4、`relay` 0.6.3、`newapi` 0.3.2、`sub2api` 0.3.2）
+
+很多 Anthropic 兼容站点没有实现 `/v1/messages/count_tokens`。计数协议跟随同族生成协议（§110.2），不能用协议绑定单独关掉，所以由账号类型在清单里声明“哪个设置字段关闭哪个计数协议”，核心按声明执行，不认识具体插件和字段名。（核心 0.3.27 与 `anthropic` 0.6.3 是第一版：核心写死了 `anthropic` 插件的 `count_tokens`；0.3.28 改为声明驱动，写死的判断已删除。）
+
+### 176.1 清单声明 `accountTypes[].platforms[].protocolSwitches`
+
+```json
+"settingsFields": ["base_url", "count_tokens"],
+"platforms": [
+  { "platform": "anthropic", "answer": "passthrough",
+    "protocolSwitches": { "anthropic.count_tokens": "count_tokens" } }
+]
+```
+
+- 键是协议 id，值是本类型 `settingsFields` 里的字段名（`manifest.AccountPlatform.ProtocolSwitches`）。账号设置里这个字段是 JSON 布尔 `false` 时，账号不服务该协议；字段缺省、`true` 或其他值都是开启。多个协议可以共用一个字段。
+- 按协议而不是按端点写（同条目的 `usage`、`streamOnly` 也按协议）：调度判断的单位是协议，一个协议可以有几个端点（`gemini.count_tokens` 有 v1beta、v1 两个），按端点写会出现“只关其中一个”这种执行不了的声明。
+- 校验（`sdk/manifest/check/protocol_switches.go`，宿主与 `sub2api-plugin` 共用）：
+
+| 错误码 | 条件 |
+|---|---|
+| `unknown_protocol` | 协议不是本类型在该平台上声明的端点（`endpoints` 子集之内）所说的协议 |
+| `not_switchable` | 不是计数协议（`<平台>.count_tokens`） |
+| `unknown_field` | 字段不在 `settingsFields` 里 |
+| `unknown_platform` | 安装时平台不存在（离线打包时只查协议的平台前缀） |
+
+- **只允许计数协议**：其他协议已经由账号的 `protocols`、`extra_protocols`、`model_protocols` 开关（§110）。同一个协议有两处开关时，控制台的协议卡会显示“开放”而请求被跳过，`servesNothing` 等校验也要跟着改。计数协议恰好是协议绑定管不到的那一类。
+- 用到它的插件把 `hostCompat` 下限写成 `>=0.3.28`：更早的核心不认识这个字段，装上后开关能保存但不生效。
+
+### 176.2 核心：关闭的协议怎么算、什么时候失效
+
+- **一处计算**：`core.AccountTypeBinding.SwitchedOff(settings)` 按声明列出关闭的协议，`account.BindingColumns.binding(gen)` 是从账号构造协议绑定的唯一入口，分组快照（`readGroupSnap`）、单账号加载（`readAccount`）、`served_protocols`、账号测试的协议集、分组统计（`GroupServedProtocols`）、协议页的账号统计（`protocol_usage.go`）都走它，再由 `ProtocolRules.Close` 编译。`Serves` 仍是 0 次分配。`core/plugin_key_guard_test.go` 检查核心代码不按插件名比较、SQL 不写死设置键名。
+- **只读需要的设置**：批量读取用 `switchSettings` 在 SQL 里只取当前插件代际声明过的字段（`core.ProtocolSwitchFields`），没存这些字段的账号取到 NULL，不传输、不解析。
+- **失效**：账号修改照旧经 `account:changed`。分组快照和账号快照里的规则是按建快照时的插件代际算的，所以插件启用、停用、升级使代际切换时，`pluginsChanged` 立即丢掉本节点全部目录快照，下一次读取按新代际重建；切换前已经开始的读取不会被保留。
+- **网关调度**：计数请求不参与粘性，按普通请求经 `ineligibleReason` 选号。关闭的账号在跟随生成协议的规则之前就返回 `protocol_closed`（`detail` 是计数协议），直接跳过，按正常的优先级、等级、权重选同分组其他账号；不会转发到它的上游，也不由它本地估算。**组内没有别的账号能服务时按 §110.5 返回 404**（用户 2026-12-24 决定保持）。`/v1/messages` 不受影响。
+- **其他计数协议**：只关声明里写的那个。账号收到 `gemini.count_tokens`、而路由要转换到已关闭的 `anthropic.count_tokens` 时，不发上游，由该账号本地估算（newapi；anthropic、relay 在开放 `gemini.generate` 之后）；sub2api 原生转发 Gemini 计数，不受影响。
+- **协议视图**：关闭后 `GET /accounts/:id`（及创建、更新的返回）的 `served_protocols` 不列该协议，分组的 `served_protocols` 不计该账号。控制台账号详情的端点列表只认这个列表（`AccountTypeEndpoints.vue`），不再由生成协议推断计数端点是否开放。
+
+### 176.3 四个插件的 `count_tokens`
+
+| 插件 | 版本 | 账号类型 |
+|---|---|---|
+| `anthropic` | 0.6.4 | `apikey` |
+| `relay` | 0.6.3 | `relay_key` |
+| `newapi` | 0.3.2 | `apikey` |
+| `sub2api` | 0.3.2 | `apikey`（只关 Anthropic 计数，Gemini `countTokens` 照常） |
+
+- 四个清单的声明相同（176.1 的例子），`hostCompat` `>=0.3.28 <0.4.0`、`hostUICompat` `^4.6`。
+- `ValidateCredentials`：可选布尔（`apikey.Spec.Fields` 里的 `fieldcheck.Bool()`），非布尔报字段 `count_tokens`、错误码 `type`。插件运行时不读它。
+- 表单：`createApiKeyForm({ countTokens: true })`（UI 4.6），开关和文案都在 `@sub2api/ui`。新建账号和没存过这个键的账号都显示为开启，没动过开关就不写这个键；关闭写 `false`，再打开写 `true`。已保存的账号不需要迁移。
+
+### 176.4 升级与回退
+
+- **升级**：四个插件都要核心 0.3.28；内置插件在全部节点换成新核心之后才升级（§37），不会被下限挡住。核心换成 0.3.28 而 `anthropic` 还是 0.6.3 的这段时间（通常几十秒，插件升级失败时更长），0.6.3 没有声明，已关闭计数的账号会暂时收到计数请求，上游回 404；`anthropic` 升到 0.6.4 时立即恢复。
+- **核心退回 0.3.27 或更早**：先把四个插件退到旧版本，否则它们的 `hostCompat` 不满足。`anthropic` 退到 0.6.3（保留设置，开关在核心 0.3.27 上照旧生效）。注意：单机模式（`deploy/single/`）下 `0.3.28` 核心每 5 秒会自动把内置插件重升回镜像自带版本，网关托管模式下 `0.3.28` 节点重启时也会执行一次内置插件升级——因此网关托管集群降级插件后应紧接着创建 `rolling-v1` 核心回退计划，期间不要重启 `0.3.28` 节点；单机模式在降级插件后立即切换回 `0.3.27` 镜像重启。
+- **`anthropic` 退到 0.6.2 及更早、`relay` 退到 0.6.2、`newapi` 或 `sub2api` 退到 0.3.1 及更早**：这些版本不认识 `count_tokens`，存有这个键的账号再保存凭证或设置时会被拒（`count_tokens: unknown`），表单里也没有控件可以去掉它。请求转发不受影响，只是计数不再关闭。**退之前先清掉这个键**：
+  1. 列出账号：`SELECT id, name, plugin_key FROM accounts WHERE deleted_at IS NULL AND plugin_key IN ('anthropic','relay','newapi','sub2api') AND jsonb_exists(settings, 'count_tokens');`
+  2. 逐个 `PATCH /api/v1/accounts/:id`，`credentials` 带全部要保留的字段、不带 `count_tokens`，例如 `{"credentials": {"api_key": "******", "base_url": "https://relay.example.com"}}`（掩码表示沿用已存的 Key；`credentials` 是整体替换，漏写 `base_url` 会清掉它）。在控制台把开关重新打开不行：它存 `true`，键还在。
+  3. 再查一次确认没有剩余，然后降级插件。
+
+### 176.5 测试
+
+- `sdk/manifest/check/protocol_switches_test.go`：校验各分支。`core/protocol_switches_test.go`：取值与共用字段。
+- `account/protocols_test.go`：`TestAccountProtocolSwitch`（两个插件、两个字段名，快照、单账号、视图、统计一致）、`TestProtocolSwitchFollowsGeneration`（插件代际切换后快照立即按新声明判断）。
+- `gateway/protocol_switch_test.go`：读四个插件的真实清单，断言计数跳过、全关时 404、Messages 不变、Gemini 计数的去向。
+- 四个插件的 `credentials_test.go`（`apikeytest.Form.Switches`）、`conformance_test.go`（账号带 `count_tokens: false`）、`forms.spec.ts`。

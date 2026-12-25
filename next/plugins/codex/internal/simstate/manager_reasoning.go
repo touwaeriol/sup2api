@@ -9,12 +9,14 @@ import (
 )
 
 // BackfillReasoningContext splices missing cached reasoning.encrypted_content items into rawBody
-// using pre-scanned missingCalls and missingMsgs targets without re-scanning rawBody ([P1-3]).
+// using pre-scanned missingCalls and missingMsgs targets without re-scanning rawBody ([P1-3]),
+// skipping a duplicate GetFresh RPC when backendAlreadyQueried is true.
 func (m *Manager) BackfillReasoningContext(
 	ctx context.Context,
 	rawBody []byte,
 	accountID int64,
 	logicalThreadID string,
+	backendAlreadyQueried bool,
 	missingCalls, missingMsgs []string,
 ) []byte {
 	thr := strings.TrimSpace(logicalThreadID)
@@ -30,7 +32,7 @@ func (m *Manager) BackfillReasoningContext(
 	if ok && len(raw) > 0 {
 		_ = json.Unmarshal(raw, &cache)
 	}
-	if (!ok || !cache.HasTargets(missingCalls, missingMsgs)) &&
+	if !backendAlreadyQueried && (!ok || !cache.HasTargets(missingCalls, missingMsgs)) &&
 		m.store.Host() != nil && m.store.Host().KV() != nil && !m.shuttingDown.Load() && ctx.Err() == nil {
 		if freshRaw, okFresh := m.store.GetFresh(ctx, key, TTLReasoningCache); okFresh && len(freshRaw) > 0 {
 			cache = ThreadReasoningCache{}

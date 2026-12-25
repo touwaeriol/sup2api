@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/codexprim"
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/persona"
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk"
@@ -43,6 +44,7 @@ type ServiceConfig struct {
 // automation policies/shields, and default-agent routes.
 type Service struct {
 	ep               Endpoints
+	instanceID       string
 	hostFn           func() pluginsdk.Host
 	settingsFn       func() *persona.Settings
 	nowFn            func() time.Time
@@ -65,9 +67,10 @@ type Service struct {
 	shieldLogged    map[int64]shieldLogMemo
 
 	resetMu      sync.RWMutex
-	resetStates  map[int64]autoResetRecord
+	resetSeq     uint64
+	resetEpoch   uint64
+	resetCache   map[int64]autoResetCacheEntry
 	resetFlights map[int64]chan struct{}
-	resetChecked map[int64]int64
 
 	bgCtx        context.Context
 	bgCancel     context.CancelFunc
@@ -89,6 +92,7 @@ func NewService(cfg ServiceConfig) *Service {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Service{
 		ep:               cfg.Endpoints.Normalized(),
+		instanceID:       codexprim.NewUUIDv4()[:8],
 		hostFn:           cfg.Host,
 		settingsFn:       cfg.Settings,
 		nowFn:            cfg.Now,
@@ -101,9 +105,8 @@ func NewService(cfg ServiceConfig) *Service {
 		observedWindows:  make(map[int64]map[string]observedWindow),
 		creditsMemo:      make(map[int64]creditsMemoEntry),
 		shieldLogged:     make(map[int64]shieldLogMemo),
-		resetStates:      make(map[int64]autoResetRecord),
+		resetCache:       make(map[int64]autoResetCacheEntry),
 		resetFlights:     make(map[int64]chan struct{}),
-		resetChecked:     make(map[int64]int64),
 		bgCtx:            bgCtx,
 		bgCancel:         bgCancel,
 	}

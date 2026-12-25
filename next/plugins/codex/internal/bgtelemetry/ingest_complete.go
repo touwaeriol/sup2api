@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,9 +13,89 @@ import (
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/simstate"
 )
 
+func isMemoryConsolidationTurn(reqKind, threadSrc, subagent string) bool {
+	for _, v := range []string{reqKind, threadSrc, subagent} {
+		s := strings.ToLower(strings.TrimSpace(v))
+		if s == "memory" || s == "memory_consolidation" {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeAnalyticsThreadSource(threadSrc string) string {
+	ts := strings.TrimSpace(threadSrc)
+	if strings.EqualFold(ts, "aux_helper") || strings.EqualFold(ts, "helper") {
+		return "user"
+	}
+	return ts
+}
+
+func wsFallbackMetricTags(obs BridgeWireObservation) (reason, httpStatus string, ok bool) {
+	if !strings.EqualFold(obs.Transport, "ws") || isTestRequestKind(obs.RequestKind) || isNonTurnObsRequestKind(obs.RequestKind) {
+		return "", "", false
+	}
+	if obs.Status == http.StatusUnauthorized || (obs.HTTPErrorStatus != nil && *obs.HTTPErrorStatus == http.StatusUnauthorized) {
+		return "", "", false
+	}
+	code := 0
+	if obs.Status >= 400 {
+		code = obs.Status
+	} else if obs.HTTPErrorStatus != nil && *obs.HTTPErrorStatus >= 400 {
+		code = *obs.HTTPErrorStatus
+	}
+	if code >= 400 {
+		if code == 529 {
+			return "server_overloaded", "529", true
+		}
+		return "unexpected_status", strconv.Itoa(code), true
+	}
+	if obs.Status == 0 && obs.IsUpstreamFailure() {
+		if obs.Kind == ObsKindHeaders {
+			return "connection_failed", "none", true
+		}
+		if obs.Kind == ObsKindTurnDone {
+			return "stream", "none", true
+		}
+	}
+	return "", "", false
+}
+
+func (p *IngestPool) maybeRecordWSFallbackToHTTP(obs BridgeWireObservation, rec *activeTurnRecord, metaThreadID string, now time.Time) {
+	reason, httpStatus, ok := wsFallbackMetricTags(obs)
+	if !ok {
+		return
+	}
+	auth, per, telemetryOn := p.resolveTurnTelemetryAuth(obs.AccountID, rec)
+	defer auth.zero()
+	if !telemetryOn || !p.shouldRecordHTTPFallback(obs.AccountID, now.UnixMilli()) {
+		return
+	}
+	var meta simstate.ThreadMeta
+	if metaThreadID != "" {
+		if rawL1, okL1 := p.store.PeekL1(simstate.KeyThreadMeta(obs.AccountID, metaThreadID)); okL1 && len(rawL1) > 0 {
+			_ = json.Unmarshal(rawL1, &meta)
+		}
+	}
+	model := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.Model }), meta.LastModel, "gpt-5")
+	tSrc := normalizeAnalyticsThreadSource(cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.ThreadSource }), meta.LastThreadSource))
+	sub := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.Subagent }), meta.LastSubagent)
+	pThr := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.ParentThreadID }), meta.LastParentThread)
+	isSub := (rec != nil && rec.IsSubagent) || meta.LastIsSubagent || sub != ""
+	subDepth := meta.SubagentDepth
+	if rec != nil && rec.SubagentDepth > 0 {
+		subDepth = rec.SubagentDepth
+	}
+	sessSrc := persona.ResolveOTLPSessionSourceWithDepth(per, tSrc, sub, pThr, isSub, max(subDepth, 1))
+	nowNano := now.UnixNano()
+	p.shards.Record(obs.AccountID, now, func(sh *OtelMinuteShard) {
+		sh.RecordTransportFallbackToHTTP(per, model, sessSrc, reason, httpStatus, nowNano)
+	})
+}
+
 func (p *IngestPool) completeTurnTelemetry(
 	ctx context.Context, obs BridgeWireObservation, rec *activeTurnRecord, meta simstate.ThreadMeta,
-	hasMeta, isAux bool, metaThreadID, effectiveThreadID, turnID string,
+	hasMeta, metaKnown bool, rawMeta []byte, isAux bool, metaThreadID, effectiveThreadID, turnID string,
 	failed, rollbackFirst bool, now time.Time, nowMs int64,
 ) {
 	auth, per, telemetryOn := p.resolveTurnTelemetryAuth(obs.AccountID, rec)
@@ -23,7 +104,7 @@ func (p *IngestPool) completeTurnTelemetry(
 	isPrewarm := (rec != nil && rec.IsPrewarm) || meta.LastIsPrewarm || strings.EqualFold(obs.RequestKind, "prewarm")
 
 	effTurnID := cmp.Or(turnID, recString(rec, func(r *activeTurnRecord) string { return r.TurnID }), meta.LastTurnID)
-	effThreadSrc := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.ThreadSource }), meta.LastThreadSource)
+	effThreadSrc := normalizeAnalyticsThreadSource(cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.ThreadSource }), meta.LastThreadSource))
 	effReqKind := cmp.Or(strings.TrimSpace(obs.RequestKind), recString(rec, func(r *activeTurnRecord) string { return r.RequestKind }), meta.LastRequestKind)
 	effSub := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.Subagent }), meta.LastSubagent)
 	effIsSub := (rec != nil && rec.IsSubagent) || meta.LastIsSubagent || effSub != ""
@@ -33,12 +114,12 @@ func (p *IngestPool) completeTurnTelemetry(
 		effSubDepth = rec.SubagentDepth
 	}
 	sessSrc := persona.ResolveOTLPSessionSourceWithDepth(per, effThreadSrc, effSub, effParentThr, effIsSub, max(effSubDepth, 1))
+	isMemAux := isMemoryConsolidationTurn(effReqKind, effThreadSrc, effSub)
 
-	if telemetryOn && !isPrewarm && !isAux && !failed {
+	if telemetryOn && !isPrewarm && !isMemAux && !failed {
 		p.auth.TouchClientLastActive(ctx, obs.AccountID, nowMs)
 	}
-	// [P0] F-02: Aux helpers (memory, PreferBorrow, thread_title) NEVER touch thr:meta and NEVER emit codex_turn_event!
-	if isAux || isPrewarm || effTurnID == "" {
+	if isPrewarm || effTurnID == "" || isMemAux || (isAux && failed) {
 		if telemetryOn {
 			totTools := reportableObsToolTotal(obs)
 			p.shards.Record(obs.AccountID, now, func(sh *OtelMinuteShard) {
@@ -46,15 +127,15 @@ func (p *IngestPool) completeTurnTelemetry(
 			})
 		}
 		if hasMeta {
-			_ = p.syncThreadMetaObsCAS(ctx, obs.AccountID, metaThreadID, obs, failed, rollbackFirst, nowMs)
+			_ = p.syncThreadMetaObsCASWithInitial(ctx, obs.AccountID, metaThreadID, obs, failed, rollbackFirst, metaKnown, rawMeta, nowMs)
 		}
 		auth.zero()
 		return
 	}
 
-	holdPending := !failed && strings.EqualFold(strings.TrimSpace(obs.CompletedStatus), "completed") && obs.HasPendingToolCalls
+	holdPending := !isAux && !failed && strings.EqualFold(strings.TrimSpace(obs.CompletedStatus), "completed") && obs.HasPendingToolCalls
 	finalAgg, isFirstStep, emitTTFT, emitTTFM := p.commitTurnAggregateCAS(
-		ctx, obs, rec, meta, hasMeta, metaThreadID, effectiveThreadID, effTurnID,
+		ctx, obs, rec, meta, hasMeta, metaKnown, rawMeta, metaThreadID, effectiveThreadID, effTurnID,
 		model, multiAgentVer, effThreadSrc, effReqKind, effSub, effParentThr,
 		effIsSub, effSubDepth, failed, rollbackFirst, holdPending, nowMs,
 	)
@@ -106,8 +187,9 @@ func (p *IngestPool) recordCompletedTurnOTLPMetrics(
 		e2eOverride = &d
 	}
 	aggSrc := persona.ResolveOTLPSessionSourceWithDepth(per, finalAgg.ThreadSource, finalAgg.Subagent, finalAgg.ParentThreadID, finalAgg.IsSubagent, max(finalAgg.SubagentDepth, 1))
+	nowNano := now.UnixNano()
 	p.shards.Record(obs.AccountID, now, func(sh *OtelMinuteShard) {
-		sh.RecordTurnStepMetrics(per, finalAgg.Model, aggSrc, isPrewarm, obs, isFirstStep, emitTTFT, emitTTFM, isFinal, e2eOverride, finalAgg.Tools.Total, now.UnixNano())
+		sh.RecordTurnStepMetrics(per, finalAgg.Model, aggSrc, isPrewarm, obs, isFirstStep, emitTTFT, emitTTFM, isFinal, e2eOverride, finalAgg.Tools.Total, nowNano)
 		if isFinal {
 			sh.RecordCollabToolMetrics(per, finalAgg.Model, aggSrc, finalAgg.MultiAgentVersion, finalAgg.IsSubagent, finalAgg.PendingTools, now.UnixNano())
 		}
@@ -126,7 +208,7 @@ func (p *IngestPool) recordCompletedTurnOTLPMetrics(
 
 func (p *IngestPool) commitTurnAggregateCAS(
 	ctx context.Context, obs BridgeWireObservation, rec *activeTurnRecord, meta simstate.ThreadMeta,
-	hasMeta bool, metaThreadID, effectiveThreadID, effTurnID, model, multiAgentVer, effThreadSrc, effReqKind, effSub, effParentThr string,
+	hasMeta, metaKnown bool, rawMeta []byte, metaThreadID, effectiveThreadID, effTurnID, model, multiAgentVer, effThreadSrc, effReqKind, effSub, effParentThr string,
 	effIsSub bool, effSubDepth int, failed, rollbackFirst, holdPending bool, nowMs int64,
 ) (finalAgg simstate.PendingTurnAggregate, isFirstStep, emitTTFT, emitTTFM bool) {
 	effSessionID := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.SessionID }), meta.LastSessionID, effectiveThreadID)
@@ -183,7 +265,7 @@ func (p *IngestPool) commitTurnAggregateCAS(
 		return &agg
 	}
 	if hasMeta {
-		_, _, _ = p.stateMgr.UpdateThreadMetaCAS(ctx, obs.AccountID, metaThreadID, nowMs, nil, func(cur *simstate.ThreadMeta, _ bool) bool {
+		_, _, _ = p.stateMgr.UpdateThreadMetaCASWithInitial(ctx, obs.AccountID, metaThreadID, nowMs, metaKnown, rawMeta, nil, func(cur *simstate.ThreadMeta, _ bool) bool {
 			simstate.ApplyObsFieldsToMeta(cur, obs.TurnState, obs.ResponseID, failed, rollbackFirst)
 			cur.MultiAgentVersion = cmp.Or(cur.MultiAgentVersion, multiAgentVer)
 			cur.LastTurnFirstClaimed = false
@@ -202,7 +284,7 @@ func (p *IngestPool) commitTurnAggregateCAS(
 }
 
 func (p *IngestPool) stageDrainedObservationOnShutdown(ctx context.Context, obs BridgeWireObservation) {
-	if obs.AccountID <= 0 || obs.Kind == ObsKindWSClosed || isProbeOrTestRequestKind(obs.RequestKind) || obs.IsWSUpgradeRequired() {
+	if obs.AccountID <= 0 || obs.Kind == ObsKindWSClosed || isTestRequestKind(obs.RequestKind) || obs.IsWSUpgradeRequired() {
 		return
 	}
 	if ctx == nil {

@@ -8,7 +8,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tidwall/gjson"
+
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/codexprim"
+	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/persona"
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk"
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk/pluginsdktest"
@@ -224,8 +227,21 @@ func TestAgentAuthorization(t *testing.T) {
 	}
 	for _, c := range agentCases {
 		c.configure(t, h)
+		bodyJSON := call(c, ``)
+		formUA := strings.TrimSpace(gjson.Get(bodyJSON, "user_agent").Str)
+		formOrig := strings.TrimSpace(gjson.Get(bodyJSON, "originator").Str)
+		if persona.ExplicitUserAgent(formUA) != "" && !isLinuxUserAgent(formUA) {
+			for _, path := range []string{"/auth/device/start", "/auth/codex/start"} {
+				rBad := h.Do("POST", path, nil, bodyJSON)
+				if e := decodeError(t, rBad); rBad.GetStatus() != 400 || len(e.Error.Details.Fields) != 1 ||
+					e.Error.Details.Fields[0].Field != "user_agent" || e.Error.Details.Fields[0].Code != "linux_only" {
+					t.Fatalf("%s %s non-Linux UA should be refused with 400 linux_only, got %d %s", c.name, path, rBad.GetStatus(), rBad.GetBody())
+				}
+			}
+			continue
+		}
 		var device DeviceStartResponse
-		mustData(t, h.Do("POST", "/auth/device/start", nil, call(c, ``)).GetBody(), &device)
+		mustData(t, h.Do("POST", "/auth/device/start", nil, bodyJSON).GetBody(), &device)
 		checkRawAuth(c, "device code", pathUserCode)
 		var poll DevicePollResponse
 		mustData(t, h.Do("POST", "/auth/device/poll", nil, call(c, `,"session_id":"`+device.SessionID+`"`)).GetBody(), &poll)
@@ -235,10 +251,22 @@ func TestAgentAuthorization(t *testing.T) {
 		checkRawAuth(c, "poll", pathDeviceToken)
 		checkRawAuth(c, "device code exchange", pathOAuthToken)
 		devResolved := poll.Credentials.ResolveAgent(p.Settings())
-		checkAgent(t, "device credentials resolved", c, devResolved.UserAgent, devResolved.Originator)
+		if formUA == "" {
+			wantDevUA := persona.DeterministicLinuxUserAgent(poll.Credentials.InstallationID)
+			wantDevOrig := Originator
+			if formOrig != "" {
+				wantDevOrig = formOrig
+			}
+			if poll.Credentials.UserAgent != wantDevUA || devResolved.UserAgent != wantDevUA || devResolved.Originator != wantDevOrig {
+				t.Errorf("%s device deterministic Linux persona: got credUA=%q resolved=%+v, want UA=%q Orig=%q",
+					c.name, poll.Credentials.UserAgent, devResolved, wantDevUA, wantDevOrig)
+			}
+		} else {
+			checkAgent(t, "device credentials resolved", c, devResolved.UserAgent, devResolved.Originator)
+		}
 
 		var codex CodexStartResponse
-		mustData(t, h.Do("POST", "/auth/codex/start", nil, call(c, ``)).GetBody(), &codex)
+		mustData(t, h.Do("POST", "/auth/codex/start", nil, bodyJSON).GetBody(), &codex)
 		u, _ := url.Parse(codex.AuthorizeURL)
 		if gotOrig := u.Query().Get("originator"); gotOrig != c.want.Originator {
 			t.Errorf("%s authorize_url originator = %q, want %q", c.name, gotOrig, c.want.Originator)
@@ -252,7 +280,19 @@ func TestAgentAuthorization(t *testing.T) {
 		var ex CodexExchangeResponse
 		mustData(t, r.GetBody(), &ex)
 		exResolved := ex.Credentials.ResolveAgent(p.Settings())
-		checkAgent(t, "codex credentials resolved", c, exResolved.UserAgent, exResolved.Originator)
+		if formUA == "" {
+			wantExUA := persona.DeterministicLinuxUserAgent(ex.Credentials.InstallationID)
+			wantExOrig := Originator
+			if formOrig != "" {
+				wantExOrig = formOrig
+			}
+			if ex.Credentials.UserAgent != wantExUA || exResolved.UserAgent != wantExUA || exResolved.Originator != wantExOrig {
+				t.Errorf("%s codex deterministic Linux persona: got credUA=%q resolved=%+v, want UA=%q Orig=%q",
+					c.name, ex.Credentials.UserAgent, exResolved, wantExUA, wantExOrig)
+			}
+		} else {
+			checkAgent(t, "codex credentials resolved", c, exResolved.UserAgent, exResolved.Originator)
+		}
 	}
 }
 
@@ -305,6 +345,8 @@ func TestValidateSettings(t *testing.T) {
 		{`{"turn_ttl_minutes":"10"}`, "turn_ttl_minutes", "type"},
 		{`{"telemetry_enabled":"true"}`, "telemetry_enabled", "type"},
 		{`{"telemetry_enabled":1}`, "telemetry_enabled", "type"},
+		{`{"user_agent":"Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)"}`, "user_agent", "linux_only"},
+		{`{"user_agent":"codex-tui/0.179.0 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.179.0)"}`, "user_agent", "linux_only"},
 	}
 	for _, c := range refused {
 		resp, err := h.ValidateSettings(c.settings, nil)
@@ -318,11 +360,11 @@ func TestValidateSettings(t *testing.T) {
 			t.Errorf("%s: Configure accepted it", c.settings)
 		}
 	}
-	// Official macOS, Windows, and Linux Desktop/CLI User-Agent presets are all accepted.
+	// Official Linux Desktop and Linux CLI User-Agent presets are accepted.
 	for _, ua := range []string{
-		"Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)",
-		"codex-tui/0.179.0 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.179.0)",
 		"Codex Desktop/0.179.0 (Ubuntu 24.4.0; x86_64) unknown (Codex Desktop; 26.1215.22330)",
+		"codex-tui/0.179.0 (Debian 13.0.0; x86_64) tmux-256color (codex-tui; 0.179.0)",
+		"codex_cli_rs/0.179.0 (Fedora 41.0.0; x86_64) kitty",
 	} {
 		settings := `{"user_agent":"` + ua + `"}`
 		resp, err := h.ValidateSettings(settings, nil)
@@ -411,15 +453,15 @@ func TestCodexDesktopAndFirstPartyVersionAutoUpgrade(t *testing.T) {
 		wantOrig string
 	}{
 		{
-			name:     "Codex Desktop 0.177.3 auto-upgrades version preserving CalVer and derives originator",
-			credJSON: `{"access_token":"at-1","refresh_token":"rt-1","chatgpt_account_id":"acct-1","user_agent":"Codex Desktop/0.177.3 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)"}`,
-			wantUA:   "Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)",
+			name:     "Codex Desktop Linux 0.177.3 auto-upgrades version preserving CalVer and derives originator",
+			credJSON: `{"access_token":"at-1","refresh_token":"rt-1","chatgpt_account_id":"acct-1","user_agent":"Codex Desktop/0.177.3 (Ubuntu 24.4.0; x86_64) unknown (Codex Desktop; 26.1215.22330)"}`,
+			wantUA:   "Codex Desktop/0.179.0 (Ubuntu 24.4.0; x86_64) unknown (Codex Desktop; 26.1215.22330)",
 			wantOrig: "Codex Desktop",
 		},
 		{
-			name:     "Codex Desktop pinned version honors pin_user_agent_version while deriving originator",
-			credJSON: `{"access_token":"at-1","refresh_token":"rt-1","chatgpt_account_id":"acct-1","user_agent":"Codex Desktop/0.177.3 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)","pin_user_agent_version":true}`,
-			wantUA:   "Codex Desktop/0.177.3 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)",
+			name:     "Codex Desktop Linux pinned version honors pin_user_agent_version while deriving originator",
+			credJSON: `{"access_token":"at-1","refresh_token":"rt-1","chatgpt_account_id":"acct-1","user_agent":"Codex Desktop/0.177.3 (Ubuntu 24.4.0; x86_64) unknown (Codex Desktop; 26.1215.22330)","pin_user_agent_version":true}`,
+			wantUA:   "Codex Desktop/0.177.3 (Ubuntu 24.4.0; x86_64) unknown (Codex Desktop; 26.1215.22330)",
 			wantOrig: "Codex Desktop",
 		},
 		{
@@ -429,24 +471,24 @@ func TestCodexDesktopAndFirstPartyVersionAutoUpgrade(t *testing.T) {
 			wantOrig: "codex-tui",
 		},
 		{
-			name:     "codex_vscode 0.179.0-alpha.4 prerelease auto-upgrades to 0.179.0 and derives originator",
-			credJSON: `{"access_token":"at-1","refresh_token":"rt-1","chatgpt_account_id":"acct-1","user_agent":"codex_vscode/0.179.0-alpha.4 (Windows 10.0.26100; x86_64) WindowsTerminal (codex_vscode; 0.179.0-alpha.4)"}`,
-			wantUA:   "codex_vscode/0.179.0 (Windows 10.0.26100; x86_64) WindowsTerminal (codex_vscode; 0.179.0)",
+			name:     "codex_vscode Linux 0.179.0-alpha.4 prerelease auto-upgrades to 0.179.0 and derives originator",
+			credJSON: `{"access_token":"at-1","refresh_token":"rt-1","chatgpt_account_id":"acct-1","user_agent":"codex_vscode/0.179.0-alpha.4 (Debian 13.0.0; x86_64) xterm-256color (codex_vscode; 0.179.0-alpha.4)"}`,
+			wantUA:   "codex_vscode/0.179.0 (Debian 13.0.0; x86_64) xterm-256color (codex_vscode; 0.179.0)",
 			wantOrig: "codex_vscode",
 		},
 		{
-			name:     "codex_cli_rs 0.174.0 without originator auto-upgrades and derives codex_cli_rs",
-			credJSON: `{"access_token":"at-1","refresh_token":"rt-1","chatgpt_account_id":"acct-1","user_agent":"codex_cli_rs/0.174.0 (Mac OS 15.5; arm64) Apple_Terminal/455"}`,
-			wantUA:   "codex_cli_rs/0.179.0 (Mac OS 15.5; arm64) Apple_Terminal/455",
+			name:     "codex_cli_rs Linux 0.174.0 without originator auto-upgrades and derives codex_cli_rs",
+			credJSON: `{"access_token":"at-1","refresh_token":"rt-1","chatgpt_account_id":"acct-1","user_agent":"codex_cli_rs/0.174.0 (Fedora 41.0.0; x86_64) gnome-terminal"}`,
+			wantUA:   "codex_cli_rs/0.179.0 (Fedora 41.0.0; x86_64) gnome-terminal",
 			wantOrig: "codex_cli_rs",
 		},
 		{
-			name: "plugin settings Codex Desktop 0.176.0 auto-upgrades and derives Codex Desktop originator",
+			name: "plugin settings Codex Desktop Linux 0.176.0 auto-upgrades and derives Codex Desktop originator",
 			settings: map[string]string{
-				"user_agent": "Codex Desktop/0.176.0 (Windows 10.0.26100; x86_64) unknown (Codex Desktop; 26.1201.10000)",
+				"user_agent": "Codex Desktop/0.176.0 (Debian 13.0.0; x86_64) unknown (Codex Desktop; 26.1201.10000)",
 			},
 			credJSON: `{"access_token":"at-1","refresh_token":"rt-1","chatgpt_account_id":"acct-1"}`,
-			wantUA:   "Codex Desktop/0.179.0 (Windows 10.0.26100; x86_64) unknown (Codex Desktop; 26.1201.10000)",
+			wantUA:   "Codex Desktop/0.179.0 (Debian 13.0.0; x86_64) unknown (Codex Desktop; 26.1201.10000)",
 			wantOrig: "Codex Desktop",
 		},
 	}

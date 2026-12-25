@@ -163,33 +163,35 @@ func parseCodexSemver(v string) (major, minor, patch int, hasPrerelease, ok bool
 
 // Settings holds validated Codex plugin settings.
 type Settings struct {
-	UserAgent             string  `json:"user_agent"`
-	Originator            string  `json:"originator"`
-	SessionPoolSize       int     `json:"session_pool_size"`
-	SessionTTLMinutes     int     `json:"session_ttl_minutes"`
-	TurnPoolSize          int     `json:"turn_pool_size"`
-	TurnTTLMinutes        int     `json:"turn_ttl_minutes"`
-	NativeWebSocket       bool    `json:"native_websocket"`
-	WSMaxConnections      int     `json:"ws_max_connections"`
-	TelemetryEnabled      bool    `json:"telemetry_enabled"`
-	AutoResetEnabled      bool    `json:"auto_reset_enabled"`
-	AutoResetThresholdDir string  `json:"auto_reset_threshold_dir"`
-	AutoResetDays         float64 `json:"auto_reset_days"`
-	AutoCreditsEnabled    bool    `json:"auto_credits_enabled"`
+	UserAgent               string  `json:"user_agent"`
+	Originator              string  `json:"originator"`
+	SessionPoolSize         int     `json:"session_pool_size"`
+	SessionTTLMinutes       int     `json:"session_ttl_minutes"`
+	TurnPoolSize            int     `json:"turn_pool_size"`
+	TurnTTLMinutes          int     `json:"turn_ttl_minutes"`
+	NativeWebSocket         bool    `json:"native_websocket"`
+	WSMaxConnections        int     `json:"ws_max_connections"`
+	TelemetryEnabled        bool    `json:"telemetry_enabled"`
+	EncryptedRectifyEnabled bool    `json:"encrypted_rectify_enabled"`
+	AutoResetEnabled        bool    `json:"auto_reset_enabled"`
+	AutoResetThresholdDir   string  `json:"auto_reset_threshold_dir"`
+	AutoResetDays           float64 `json:"auto_reset_days"`
+	AutoCreditsEnabled      bool    `json:"auto_credits_enabled"`
 }
 
 // DefaultSettings returns a new Settings populated with official defaults.
 func DefaultSettings() *Settings {
 	return &Settings{
-		SessionPoolSize:       codexprim.DefaultSessionPoolSize,
-		SessionTTLMinutes:     codexprim.DefaultSessionTTLMinutes,
-		TurnPoolSize:          codexprim.DefaultTurnPoolSize,
-		TurnTTLMinutes:        codexprim.DefaultTurnTTLMinutes,
-		NativeWebSocket:       true,
-		WSMaxConnections:      codexprim.DefaultWSMaxConnections,
-		TelemetryEnabled:      true,
-		AutoResetThresholdDir: ThresholdDirGTE,
-		AutoResetDays:         DefaultAutoResetDays,
+		SessionPoolSize:         codexprim.DefaultSessionPoolSize,
+		SessionTTLMinutes:       codexprim.DefaultSessionTTLMinutes,
+		TurnPoolSize:            codexprim.DefaultTurnPoolSize,
+		TurnTTLMinutes:          codexprim.DefaultTurnTTLMinutes,
+		NativeWebSocket:         true,
+		WSMaxConnections:        codexprim.DefaultWSMaxConnections,
+		TelemetryEnabled:        true,
+		EncryptedRectifyEnabled: true,
+		AutoResetThresholdDir:   ThresholdDirGTE,
+		AutoResetDays:           DefaultAutoResetDays,
 	}
 }
 
@@ -198,6 +200,12 @@ func (s *Settings) EffectiveNativeWebSocket() bool { return s == nil || s.Native
 
 // EffectiveTelemetryEnabled reports whether telemetry and multi-node state sync are enabled.
 func (s *Settings) EffectiveTelemetryEnabled() bool { return s == nil || s.TelemetryEnabled }
+
+// EffectiveEncryptedRectifyEnabled reports whether the transport bridge may strip
+// encrypted content the account cannot decrypt and resend the request.
+func (s *Settings) EffectiveEncryptedRectifyEnabled() bool {
+	return s == nil || s.EncryptedRectifyEnabled
+}
 
 // EffectiveWSMaxConnections returns the effective per-account WebSocket connection cap.
 func (s *Settings) EffectiveWSMaxConnections() int {
@@ -233,19 +241,20 @@ func (s *Settings) TurnPoolValues() (poolSize, ttlMinutes int) {
 
 // SettingsRules defines the server-side fieldcheck schema for Codex plugin settings.
 var SettingsRules = fieldcheck.Fields{
-	"user_agent":               fieldcheck.String(),
-	"originator":               fieldcheck.String(),
-	"session_pool_size":        fieldcheck.Integer().Range(0, codexprim.MaxSessionPoolSize),
-	"session_ttl_minutes":      fieldcheck.Integer().Range(codexprim.MinSessionTTLMinutes, codexprim.MaxSessionTTLMinutes),
-	"turn_pool_size":           fieldcheck.Integer().Range(0, codexprim.MaxSessionPoolSize),
-	"turn_ttl_minutes":         fieldcheck.Integer().Range(codexprim.MinTurnTTLMinutes, codexprim.MaxSessionTTLMinutes),
-	"native_websocket":         fieldcheck.Bool(),
-	"ws_max_connections":       fieldcheck.Integer().Range(1, codexprim.MaxWSMaxConnections),
-	"telemetry_enabled":        fieldcheck.Bool(),
-	"auto_reset_enabled":       fieldcheck.Bool(),
-	"auto_reset_threshold_dir": fieldcheck.String().OneOf("", ThresholdDirGTE, ThresholdDirLTE),
-	"auto_reset_days":          fieldcheck.Number().Range(0, MaxAutoResetDays),
-	"auto_credits_enabled":     fieldcheck.Bool(),
+	"user_agent":                fieldcheck.String(),
+	"originator":                fieldcheck.String(),
+	"session_pool_size":         fieldcheck.Integer().Range(0, codexprim.MaxSessionPoolSize),
+	"session_ttl_minutes":       fieldcheck.Integer().Range(codexprim.MinSessionTTLMinutes, codexprim.MaxSessionTTLMinutes),
+	"turn_pool_size":            fieldcheck.Integer().Range(0, codexprim.MaxSessionPoolSize),
+	"turn_ttl_minutes":          fieldcheck.Integer().Range(codexprim.MinTurnTTLMinutes, codexprim.MaxSessionTTLMinutes),
+	"native_websocket":          fieldcheck.Bool(),
+	"ws_max_connections":        fieldcheck.Integer().Range(1, codexprim.MaxWSMaxConnections),
+	"telemetry_enabled":         fieldcheck.Bool(),
+	"encrypted_rectify_enabled": fieldcheck.Bool(),
+	"auto_reset_enabled":        fieldcheck.Bool(),
+	"auto_reset_threshold_dir":  fieldcheck.String().OneOf("", ThresholdDirGTE, ThresholdDirLTE),
+	"auto_reset_days":           fieldcheck.Number().Range(0, MaxAutoResetDays),
+	"auto_credits_enabled":      fieldcheck.Bool(),
 }
 
 // ParseAndValidateSettings validates rawJSON against SettingsRules, trims outer
@@ -280,6 +289,9 @@ func ParseAndValidateSettings(rawJSON []byte) (*Settings, json.RawMessage, error
 			msg := k + " must not contain control characters / " + k + " 不能包含控制字符"
 			return nil, nil, fieldcheck.Check(nil).Add(k, "pattern", msg).Err()
 		}
+	}
+	if ua, ok := m["user_agent"].(string); ok && ExplicitUserAgent(ua) != "" && !codexprim.IsLinuxUserAgent(ua) {
+		return nil, nil, fieldcheck.Check(nil).Add("user_agent", "linux_only", LinuxOnlyUserAgentMessage).Err()
 	}
 	s := DefaultSettings()
 	if err := json.Unmarshal(raw, s); err != nil {

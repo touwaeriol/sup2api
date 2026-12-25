@@ -36,6 +36,8 @@ const CALLBACK = 'http://127.0.0.1:1455/auth/callback'
 /** The client headers a call of a form in Global settings mode carries. */
 const NO_AGENT = { user_agent: '', originator: '' }
 const LINUX_CLI_UA = 'codex-tui/0.179.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.179.0)'
+const DEBIAN_CLI_UA = 'codex-tui/0.179.0 (Debian 13.0.0; x86_64) xterm-256color (codex-tui; 0.179.0)'
+const FEDORA_TMUX_UA = 'codex-tui/0.179.0 (Fedora 41.0.0; x86_64) tmux-256color (codex-tui; 0.179.0)'
 const MAC_DESKTOP_UA = 'Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)'
 const LINUX_DESKTOP_UA = 'Codex Desktop/0.179.0 (Ubuntu 24.4.0; x86_64) unknown (Codex Desktop; 26.1215.22330)'
 const WIN_CLI_UA = 'codex-tui/0.179.0 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.179.0)'
@@ -135,55 +137,43 @@ describe('CodexAuthForm: structured upstream identity', () => {
     expect(w.get('[data-testid="codex-ua-preview-ua"]').text()).toBe(LINUX_CLI_UA)
     expect(w.get('[data-testid="codex-ua-preview-meta"]').text()).toBe('agent.uaPreviewAuto')
 
-    // Switch preset: [0]=linux-cli, [1]=macos-desktop, [2]=macos-cli, [3]=windows-desktop, [4]=windows-cli
-    const presetSelect = w.get('[data-testid="codex-ua-preset"]')
-    await presetSelect.setValue('1') // MacOS · Desktop
+    // Switch Linux OS version ([5] = debian-13-x86_64) inside Linux · CLI
+    const versionSelect = w.get('[data-testid="codex-ua-version"]')
+    await versionSelect.setValue('5')
     expect(lastValue(w)).toEqual({
       ...loaded,
-      user_agent: MAC_DESKTOP_UA,
-      originator: 'Codex Desktop'
-    })
-    await w.setProps({ modelValue: lastValue(w) })
-    expect(w.get('[data-testid="codex-ua-preview-ua"]').text()).toBe(MAC_DESKTOP_UA)
-
-    await presetSelect.setValue('4') // Windows · CLI
-    expect(lastValue(w)).toEqual({
-      ...loaded,
-      user_agent: WIN_CLI_UA,
+      user_agent: DEBIAN_CLI_UA,
       originator: 'codex-tui'
     })
     await w.setProps({ modelValue: lastValue(w) })
-    expect(w.get('[data-testid="codex-ua-preview-ua"]').text()).toBe(WIN_CLI_UA)
+    expect(w.get('[data-testid="codex-ua-preview-ua"]').text()).toBe(DEBIAN_CLI_UA)
 
-    // Custom terminal token on Windows CLI, and leaving custom input empty falls back to WindowsTerminal
+    // Custom terminal token on Linux CLI, and leaving custom input empty falls back to xterm-256color
     const shellSelect = w.get('[data-testid="codex-ua-shell"]')
-    await shellSelect.setValue('8') // CUSTOM_SHELL_VALUE at end of Windows CLI shells
+    await shellSelect.setValue('12') // CUSTOM_SHELL_VALUE at end of Linux CLI shells
     await w.setProps({ modelValue: lastValue(w) })
     const customShellInput = w.get('[data-testid="codex-ua-shell-custom"]')
     await customShellInput.setValue('Tabby/1.0.215')
     expect(lastValue(w)).toEqual({
       ...loaded,
-      user_agent: 'codex-tui/0.179.0 (Windows 10.0.26100; x86_64) Tabby/1.0.215 (codex-tui; 0.179.0)',
+      user_agent: 'codex-tui/0.179.0 (Debian 13.0.0; x86_64) Tabby/1.0.215 (codex-tui; 0.179.0)',
       originator: 'codex-tui'
     })
     await w.setProps({ modelValue: lastValue(w) })
     await customShellInput.setValue('')
     expect(lastValue(w)).toEqual({
       ...loaded,
-      user_agent: WIN_CLI_UA,
+      user_agent: DEBIAN_CLI_UA,
       originator: 'codex-tui'
     })
 
-    // Random button picks a valid official Desktop or CLI preset and syncs originator
+    // Random button strictly picks an official Linux CLI preset and syncs originator to codex-tui
     await w.get('[data-testid="codex-ua-random"]').trigger('click')
     const randVal = lastValue(w)!
     expect(typeof randVal.user_agent).toBe('string')
-    expect(['Codex Desktop', 'codex-tui']).toContain(randVal.originator)
-    if (randVal.originator === 'Codex Desktop') {
-      expect(String(randVal.user_agent)).toMatch(/^Codex Desktop\/0\.179\.0 \(.* \(Codex Desktop; 26\.1215\.22330\)$/)
-    } else {
-      expect(String(randVal.user_agent)).toMatch(/^codex-tui\/0\.179\.0 \(.* \(codex-tui; 0\.179\.0\)$/)
-    }
+    expect(randVal.originator).toBe('codex-tui')
+    expect(String(randVal.user_agent)).toMatch(/^codex-tui\/0\.179\.0 \(.* \(codex-tui; 0\.179\.0\)$/)
+    expect(String(randVal.user_agent)).not.toMatch(/Mac OS|Windows/)
 
     // Switching back to Global settings clears both user_agent and originator to ""
     await w.setProps({ modelValue: randVal })
@@ -195,27 +185,33 @@ describe('CodexAuthForm: structured upstream identity', () => {
     })
   })
 
-  it('preserves a legacy custom User-Agent in read-only preview until the operator changes any option', async () => {
+  it('preserves a legacy non-Linux User-Agent in read-only preview on mount, rejects save until switched to Linux, and switches cleanly', async () => {
     const loaded = {
       access_token: '******',
       email: 'me@example.com',
-      user_agent: 'my-legacy-custom-ua/1.0',
-      originator: 'my-custom-orig'
+      user_agent: MAC_DESKTOP_UA,
+      originator: 'Codex Desktop'
     }
     const w = mountForm({ mode: 'edit', account: { id: 2, type: 'codex_device' }, accountType: { type: 'codex_device' }, modelValue: loaded })
 
     // Opens in Dedicated mode showing verbatim legacy UA without mutating v-model
     expect(w.emitted('update:modelValue')).toBeUndefined()
-    expect(w.get('[data-testid="codex-ua-preview-ua"]').text()).toBe('my-legacy-custom-ua/1.0')
+    expect(w.get('[data-testid="codex-ua-preview-ua"]').text()).toBe(MAC_DESKTOP_UA)
     expect(w.get('[data-testid="codex-ua-preview-meta"]').text()).toBe('agent.uaPreviewLegacyCustom')
 
-    // Changing any option above immediately auto-generates an official preset
-    await w.get('[data-testid="codex-ua-preset"]').setValue('1') // MacOS · Desktop
+    // Trying to save a non-Linux UA fails client-side linux_only validation
+    expect(await (w.vm as unknown as { validate(): Promise<boolean> }).validate()).toBe(false)
+    expect(w.get('[data-testid="codex-agent"]').text()).toContain('agent.notLinux')
+
+    // Selecting Linux · CLI ([0]) auto-generates valid Linux identity and passes validation
+    await w.get('[data-testid="codex-ua-preset"]').setValue('0')
     expect(lastValue(w)).toEqual({
       ...loaded,
-      user_agent: MAC_DESKTOP_UA,
-      originator: 'Codex Desktop'
+      user_agent: LINUX_CLI_UA,
+      originator: 'codex-tui'
     })
+    await w.setProps({ modelValue: lastValue(w) })
+    expect(await (w.vm as unknown as { validate(): Promise<boolean> }).validate()).toBe(true)
   })
 
   it('displays a previously saved Linux Codex Desktop account read-only without mutating credentials unless edited', async () => {
@@ -241,18 +237,17 @@ describe('CodexAuthForm: structured upstream identity', () => {
     })
   })
 
-  it('reverse-parses legacy stored presets without mutating on mount, shows live 0.179.0 preview when unpinned, pins version, and clears pin on latest or global', async () => {
-    const legacyUA = 'Codex Desktop/0.179.0-alpha.3 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1100.1)'
-    const liveUpgradedUA = 'Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1100.1)'
+  it('reverse-parses legacy stored Linux presets without mutating on mount, shows live 0.179.0 preview when unpinned, pins version, and clears pin on latest or global', async () => {
+    const legacyUA = 'codex-tui/0.177.3 (Debian 13.0.0; x86_64) xterm-256color (codex-tui; 0.177.3)'
     const loaded = {
       access_token: '******',
       email: 'me@example.com',
       user_agent: legacyUA,
-      originator: 'Codex Desktop'
+      originator: 'codex-tui'
     }
     const w = mountForm({ mode: 'edit', account: { id: 3, type: 'codex_device' }, accountType: { type: 'codex_device' }, modelValue: loaded })
     expect(w.emitted('update:modelValue')).toBeUndefined()
-    expect(w.get('[data-testid="codex-ua-preview-ua"]').text()).toBe(liveUpgradedUA)
+    expect(w.get('[data-testid="codex-ua-preview-ua"]').text()).toBe(DEBIAN_CLI_UA)
     expect(w.get('[data-testid="codex-ua-preview-meta"]').text()).toBe('agent.uaPreviewLegacyVersion')
 
     // Policy dropdown on legacy preset with allow-pin: [0]=stored (disabled), [1]=latest (0.179.0), [2]=pinned
@@ -265,12 +260,12 @@ describe('CodexAuthForm: structured upstream identity', () => {
     expect(w.get('[data-testid="codex-ua-preview-ua"]').text()).toBe(legacyUA)
     expect(w.get('[data-testid="codex-ua-preview-meta"]').text()).toBe('agent.uaPreviewPinned')
 
-    // Switching policy to [1]=latest upgrades stored UA to MAC_DESKTOP_UA AND clears pin_user_agent_version!
+    // Switching policy to [1]=latest upgrades stored UA to DEBIAN_CLI_UA AND clears pin_user_agent_version!
     await w.get('[data-testid="codex-ua-policy"]').setValue('1')
     expect(lastValue(w)).toEqual({
       ...loaded,
-      user_agent: MAC_DESKTOP_UA,
-      originator: 'Codex Desktop'
+      user_agent: DEBIAN_CLI_UA,
+      originator: 'codex-tui'
     })
     expect('pin_user_agent_version' in lastValue(w)!).toBe(false)
     await w.setProps({ modelValue: lastValue(w) })
@@ -289,17 +284,20 @@ describe('CodexAuthForm: structured upstream identity', () => {
     expect('pin_user_agent_version' in lastValue(w)!).toBe(false)
   })
 
-  it('refuses a control character but tab in stored client headers, as the plugin does (paramoverride.ValidHeaderValue)', async () => {
+  it('refuses control characters and non-Linux User-Agents in stored client headers, matching plugin validation', async () => {
     const loaded = { access_token: '******', email: 'me@example.com' }
-    const w = mountForm({ mode: 'edit', account: { id: 1, type: 'codex_device' }, accountType: { type: 'codex_device' }, modelValue: { ...loaded, user_agent: 'ua\tok' } })
+    const w = mountForm({ mode: 'edit', account: { id: 1, type: 'codex_device' }, accountType: { type: 'codex_device' }, modelValue: { ...loaded, user_agent: 'ua (Ubuntu 24.4.0; x86_64)\tok' } })
     expect(await (w.vm as unknown as { validate(): Promise<boolean> }).validate()).toBe(true)
+    await w.setProps({ modelValue: { ...loaded, user_agent: WIN_CLI_UA } })
+    expect(await (w.vm as unknown as { validate(): Promise<boolean> }).validate()).toBe(false)
+    expect(w.get('[data-testid="codex-agent"]').text()).toContain('agent.notLinux')
     await w.setProps({ modelValue: { ...loaded, originator: 'or\nbad' } })
     expect(await (w.vm as unknown as { validate(): Promise<boolean> }).validate()).toBe(false)
     expect(w.get('[data-testid="codex-agent"]').text()).toContain('agent.invalid')
     expect(w.find('[data-testid="codex-validate-error"]').exists()).toBe(false)
   })
 
-  it('sends the auto-generated preset headers (including Codex Desktop) with every call of a login', async () => {
+  it('sends the auto-generated Linux preset headers with every call of a login', async () => {
     answer = (path) => {
       if (path === '/auth/device/start') return { session_id: 's1', verification_url: 'https://x', user_code: 'C', interval: 5, expires_in: 900 }
       if (path === '/auth/device/poll') return { status: 'pending' }
@@ -324,26 +322,26 @@ describe('CodexAuthForm: structured upstream identity', () => {
       installation_id: id1
     })
 
-    // Switch preset to Windows · CLI ([4]) while login runs: next poll carries the new values
-    await w.get('[data-testid="codex-ua-preset"]').setValue('4')
+    // Switch Linux OS version to Debian 13 ([5]) while login runs: next poll carries the new values
+    await w.get('[data-testid="codex-ua-version"]').setValue('5')
     await w.setProps({ modelValue: lastValue(w) })
     await vi.advanceTimersByTimeAsync(5000)
     expect(calls.at(-1)?.body).toEqual({
       session_id: 's1',
       proxy_ticket: 'sealed-ticket',
-      user_agent: WIN_CLI_UA,
+      user_agent: DEBIAN_CLI_UA,
       originator: 'codex-tui',
       installation_id: id1
     })
 
     // Switch auth method to codex_oauth: its login carries them too and preserves them on completion
-    await w.setProps({ accountType: { type: 'codex_oauth' }, modelValue: { user_agent: MAC_DESKTOP_UA, originator: 'Codex Desktop', installation_id: id1 } })
+    await w.setProps({ accountType: { type: 'codex_oauth' }, modelValue: { user_agent: FEDORA_TMUX_UA, originator: 'codex-tui', installation_id: id1 } })
     await w.get('[data-testid="codex-oauth-start"]').trigger('click')
     await flushPromises()
     expect(calls.at(-1)?.body).toEqual({
       proxy_ticket: 'sealed-ticket',
-      user_agent: MAC_DESKTOP_UA,
-      originator: 'Codex Desktop',
+      user_agent: FEDORA_TMUX_UA,
+      originator: 'codex-tui',
       installation_id: id1
     })
     await w.get('[data-testid="codex-oauth-callback"]').setValue(`${CALLBACK}?code=c&state=s`)
@@ -353,14 +351,14 @@ describe('CodexAuthForm: structured upstream identity', () => {
       session_id: 'w1',
       callback_url: `${CALLBACK}?code=c&state=s`,
       proxy_ticket: 'sealed-ticket',
-      user_agent: MAC_DESKTOP_UA,
-      originator: 'Codex Desktop',
+      user_agent: FEDORA_TMUX_UA,
+      originator: 'codex-tui',
       installation_id: id1
     })
     expect(lastValue(w)).toEqual({
       ...OAUTH_CREDS,
-      user_agent: MAC_DESKTOP_UA,
-      originator: 'Codex Desktop',
+      user_agent: FEDORA_TMUX_UA,
+      originator: 'codex-tui',
       installation_id: id1
     })
   })
@@ -685,14 +683,14 @@ describe('CodexAuthForm: editing', () => {
       mode: 'edit',
       account: { id: 7, type: 'codex_oauth' },
       accountType: { type: 'codex_oauth' },
-      modelValue: { ...masked, proxy_note: 'kept', user_agent: MAC_DESKTOP_UA, originator: 'Codex Desktop' }
+      modelValue: { ...masked, proxy_note: 'kept', user_agent: FEDORA_TMUX_UA, originator: 'codex-tui' }
     })
     await w.get('[data-testid="codex-reauth"]').trigger('click')
     await w.get('[data-testid="codex-oauth-start"]').trigger('click')
     await flushPromises()
     expect(calls[0]).toEqual({
       path: '/auth/codex/start',
-      body: { proxy_ticket: 'sealed-ticket', user_agent: MAC_DESKTOP_UA, originator: 'Codex Desktop' }
+      body: { proxy_ticket: 'sealed-ticket', user_agent: FEDORA_TMUX_UA, originator: 'codex-tui' }
     })
     await w.get('[data-testid="codex-oauth-callback"]').setValue(`${CALLBACK}?code=c&state=s`)
     await w.get('[data-testid="codex-oauth-complete"]').trigger('click')
@@ -701,8 +699,8 @@ describe('CodexAuthForm: editing', () => {
       ...OAUTH_CREDS,
       email: 'old@example.com',
       proxy_note: 'kept',
-      user_agent: MAC_DESKTOP_UA,
-      originator: 'Codex Desktop'
+      user_agent: FEDORA_TMUX_UA,
+      originator: 'codex-tui'
     })
     expect(w.get('[data-testid="codex-authorized"]').text()).toContain('done.titleReauth')
 
@@ -711,8 +709,44 @@ describe('CodexAuthForm: editing', () => {
     expect(lastValue(w)).toEqual({
       ...masked,
       proxy_note: 'kept',
-      user_agent: MAC_DESKTOP_UA,
-      originator: 'Codex Desktop'
+      user_agent: FEDORA_TMUX_UA,
+      originator: 'codex-tui'
+    })
+  })
+
+  it('re-authorizing an existing empty-UA account keeps global empty identity without longitudinal jump even if exchange returns an auto preset', async () => {
+    answer = (path) => {
+      if (path === '/auth/codex/start') return { session_id: 'w3', authorize_url: 'https://auth.openai.com/a' }
+      if (path === '/auth/codex/exchange') {
+        return {
+          credentials: {
+            ...OAUTH_CREDS,
+            email: 'old@example.com',
+            user_agent: FEDORA_TMUX_UA,
+            originator: 'codex-tui'
+          }
+        }
+      }
+      throw new Error(`unexpected ${path}`)
+    }
+    const w = mountForm({
+      mode: 'edit',
+      account: { id: 8, type: 'codex_oauth' },
+      accountType: { type: 'codex_oauth' },
+      modelValue: { ...masked }
+    })
+    await w.get('[data-testid="codex-reauth"]').trigger('click')
+    await w.get('[data-testid="codex-oauth-start"]').trigger('click')
+    await flushPromises()
+    await w.get('[data-testid="codex-oauth-callback"]').setValue(`${CALLBACK}?code=c&state=s`)
+    await w.get('[data-testid="codex-oauth-complete"]').trigger('click')
+    await flushPromises()
+    const updated = lastValue(w)!
+    expect('user_agent' in updated).toBe(false)
+    expect('originator' in updated).toBe(false)
+    expect(updated).toEqual({
+      ...OAUTH_CREDS,
+      email: 'old@example.com'
     })
   })
 

@@ -68,7 +68,7 @@ import {
   setAccountAutomation,
   setAutomationDefaults
 } from './automation'
-import { HEADER_VALUE, UUID_V4 } from './settings'
+import { HEADER_VALUE, linuxUserAgentRule, UUID_V4 } from './settings'
 import { type PresetIdentity } from './presets/catalog'
 import { defaultPresetIdentity } from './presets/selector'
 import DeviceFlow from './DeviceFlow.vue'
@@ -83,8 +83,9 @@ const emit = defineEmits<{ (e: 'update:modelValue', value: Record<string, unknow
 const host = useCodexHost()
 const t = host.t
 
-/** A client header the plugin would refuse: a control character but tab. */
+/** A client header the plugin would refuse: a control character but tab; user_agent must also name Linux when non-empty. */
 const agentRule: Rule = { pattern: HEADER_VALUE, message: () => t('agent.invalid') }
+const userAgentRule: Rule = linuxUserAgentRule(() => t('agent.invalid'), () => t('agent.notLinux'))
 /** installation_id: empty (the plugin fills it in) or a UUIDv4 (Go: codex.isUUIDv4). */
 const installationRule: Rule = {
   validator: (v) => {
@@ -106,6 +107,7 @@ const autoResetDaysRule: Rule = {
 const form = useCredentialForm(props, emit, {
   rules: {
     ...Object.fromEntries(AGENT_FIELDS.map((k) => [k, agentRule])),
+    user_agent: userAgentRule,
     installation_id: installationRule,
     auto_reset_days: autoResetDaysRule
   }
@@ -294,7 +296,7 @@ function onAuthorized(creds: CodexCredentials) {
   fresh.value = creds
   flowBusy.value = false
   localError.value = ''
-  const merged = mergeCredentials(effectiveModel.value, creds)
+  const merged = mergeCredentials(effectiveModel.value, creds, { keepExistingAgent: editing.value })
   if (typeof merged.installation_id === 'string') {
     prefillInstallationId.value = merged.installation_id
   }

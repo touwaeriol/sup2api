@@ -54,7 +54,20 @@ func (o *OwnerSupervisor) WakeOrUpdate(accountID int64, auth accountAuthSnapshot
 			w.pendingAuth = auth
 		}
 	}
-	w.wakeSeq++
+	residencyExpired := cliState.ProcessResidentUntilMs > 0 && nowMs >= cliState.ProcessResidentUntilMs
+	crossedMin := w.lastSignalMs <= 0 || (nowMs/60_000) != (w.lastSignalMs/60_000)
+	var needWake bool
+	if startedNew || crossedMin || cliState.PendingFlushPersona != nil || residencyExpired {
+		needWake = true
+	} else if w.holdingOwner && (w.keepCtx == nil || w.keepCtx.Err() == nil) {
+		needWake = (!w.bootDispatched && cliState.needsColdBoot(nowMs)) || w.auth.AccessToken == ""
+	} else {
+		needWake = nowMs-w.lastSignalMs >= 2_000
+	}
+	if needWake {
+		w.lastSignalMs = nowMs
+		w.wakeSeq++
+	}
 	w.mu.Unlock()
 
 	if startedNew {
@@ -65,9 +78,11 @@ func (o *OwnerSupervisor) WakeOrUpdate(accountID int64, auth accountAuthSnapshot
 		go o.runAccountOwnerLoop(w)
 		return
 	}
-	select {
-	case w.wakeCh <- nil:
-	default:
+	if needWake {
+		select {
+		case w.wakeCh <- nil:
+		default:
+		}
 	}
 }
 

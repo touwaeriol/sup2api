@@ -53,10 +53,6 @@ type call struct {
 	stream    bool
 
 	promptCache map[int]string
-	// prompt is the local token count started once the hooks released the
-	// body (prompt_count.go); precharge joins it instead of counting on the
-	// request path. nil when not started or already joined.
-	prompt *promptCount
 	// bodyVersion counts hook body replacements. scanned/scannedBodyVersion
 	// remember the version whose referenced-model check passed, so the
 	// second checkModel can reuse it; doc caches the parsed document of that
@@ -81,7 +77,13 @@ type call struct {
 	upstreamPrimaryModel string
 
 	sticky       *stickySession
+	poolAvail    poolAvailability
 	availability map[int64]availabilityAdmission
+	// pickRefusal is why confirmPick last left a picked account, the answer
+	// when every eligible account was refused by model availability.
+	pickRefusal  *gwError
+	retryAt      int64
+	retryUnknown bool
 	// availabilityOpen marks the plugins whose availability check already
 	// failed open in this request: the guard does not ask them again.
 	availabilityOpen map[string]bool
@@ -153,9 +155,6 @@ type call struct {
 	usage *pendingExtract
 	// Context of the currently selected account's concurrency lease.
 	slotCtx context.Context
-	// queueWaited says the request already sat out a whole queue timeout, so it
-	// does not queue again (docs/GATEWAY-CONCURRENCY-DESIGN.md §3).
-	queueWaited bool
 	// accountHold and keyHold are the holds of the account last admitted by
 	// the limiter and of the API key, until their tokens settle (CONTRACTS §78).
 	accountHold, keyHold *core.RateHold
@@ -340,12 +339,6 @@ func (c *call) applyHooks(ctx context.Context) *gwError {
 // billAndDispatch prepares billing of the final model, plans the account types
 // serving the protocol and dispatches.
 func (c *call) billAndDispatch(ctx context.Context) {
-	// The body is final from here on: the local precharge estimate is the
-	// slowest part of preparing a large request, so it runs while the
-	// balance check waits on the database. The defer joins it on every path,
-	// so no goroutine outlives the handler.
-	c.startPromptCount(ctx)
-	defer c.joinPromptCount()
 	// Check the final model against the plugin's billing declaration before
 	// route planning, account scheduling or any upstream request.
 	if e := c.prepareBilling(ctx); e != nil {

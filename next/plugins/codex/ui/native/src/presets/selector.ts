@@ -1,7 +1,6 @@
 import {
   CODEX_CLI_VERSION,
   DEFAULT_CLIENT_PRESET_ID,
-  DEFAULT_DESKTOP_TERMINAL,
   findClientPreset,
   osInfoVersion,
   UA_CLIENT_PRESETS,
@@ -69,36 +68,25 @@ export function switchClientPreset(
   return formatPresetIdentity(next.id, keepVersion, nextShell)
 }
 
-const RANDOM_BUCKETS: readonly (readonly PresetIdentity[])[] = UA_CLIENT_PRESETS.map((preset) => {
-  if (preset.kind === 'desktop') {
-    return preset.versions.map((ver) => formatPresetIdentity(preset.id, ver.id, DEFAULT_DESKTOP_TERMINAL))
-  }
-  return preset.versions.flatMap((ver) =>
+const RANDOM_CANDIDATES: readonly PresetIdentity[] = UA_CLIENT_PRESETS.flatMap((preset) =>
+  preset.versions.flatMap((ver) =>
     preset.shells.map((shell) => formatPresetIdentity(preset.id, ver.id, shell.token))
   )
-})
+)
 
 /**
- * Picks a realistic `(userAgent, originator)` combination different from `currentUA`,
- * stratified evenly across all 5 official Desktop and CLI presets.
+ * Picks a realistic Linux CLI `(userAgent, originator)` combination different from `currentUA`.
  */
 export function pickRandomPresetIdentity(
   currentUA: string,
   rand: () => number = Math.random
 ): PresetIdentity {
   const trimmedCurrent = currentUA.trim()
-  const nonEmptyBuckets = RANDOM_BUCKETS.map((bucket) =>
-    bucket.filter((c) => c.userAgent !== trimmedCurrent)
-  ).filter((b) => b.length > 0)
-
-  if (!nonEmptyBuckets.length) {
+  const pool = RANDOM_CANDIDATES.filter((c) => c.userAgent !== trimmedCurrent)
+  if (!pool.length) {
     return defaultPresetIdentity()
   }
   const r = Math.min(0.999999999, Math.max(0, rand()))
-  const scaled = r * nonEmptyBuckets.length
-  const bucketIdx = Math.min(nonEmptyBuckets.length - 1, Math.floor(scaled))
-  const bucket = nonEmptyBuckets[bucketIdx]
-  const innerFrac = Math.max(0, scaled - bucketIdx)
-  const itemIdx = Math.min(bucket.length - 1, Math.floor(innerFrac * bucket.length))
-  return bucket[itemIdx]
+  const idx = Math.min(pool.length - 1, Math.floor(r * pool.length))
+  return pool[idx]
 }

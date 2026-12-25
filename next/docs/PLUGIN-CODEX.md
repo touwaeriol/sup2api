@@ -1,6 +1,6 @@
 # codex 插件：ChatGPT 账号（Codex 设备码 / Sign in with Codex）
 
-日期：2026-11-08（额度窗口 2026-11-09，官方用量重置次数 2026-11-10，官方 CLI 全链路对齐、插件自托管传输桥与反关联加固 2026-11-30，非 Codex 客户端官方双块注入与条目 ID 清洗 2026-12-01，非 Codex 客户端 `Responses Lite` 快车道、模型推理默认值、无状态会话首轮缓存锚点与 `turn_state` 同轮自动回放 2026-12-02）。状态：已实现（插件 0.1.1 已上线；0.1.2 增加 `codex_device` 的 5h / 周额度窗口，见第 9 节，需核心 ≥0.1.257；0.1.3 接入官方用量重置次数，见第 10 节，需核心 ≥0.1.269；0.1.4 随权限加固发布，只改授权相关行为，见第 11 节，需核心 ≥0.1.286；0.1.7 的用量窗口只取自响应头，见第 13 节，同版新增 Sign in with Codex（`codex_oauth`）并删除 Sign in with ChatGPT（`chatgpt_siwc`），见第 14 节，需核心 ≥0.1.297）。0.2.0 同日随核心 0.1.304 发布（需核心 ≥0.1.304、界面包 4.0（`hostUICompat` `^4.0`））：按转发 V2 改写（第 18 节；开发中曾编号 0.1.12，从未发布，因为是不兼容的契约变化，与其他平台插件一样升次版本号），并且授权请求由核心经账号表单选的代理发出，插件不再联网（第 19 节，CONTRACTS §117），以及经核心转换服务 OpenAI 生图接口（第 21 节，CONTRACTS §121）；0.2.1 是迁移一致性审核后的修复（见 CHANGELOG），0.2.2 在授权处加个人使用提示（第 23 节），0.2.3 把 `server_is_overloaded` 回成 529（第 24 节），0.2.4/0.2.5 协议对齐（第 25 节）；0.3.1 于 2026-11-30 随核心 0.1.322 部署 ec2pool（0.3.0 为合入 develop 时 CI 自动发出的首版包，不上线）：随包内置 `sub2api-codex-cli`，经极高风险宿主权限 `exec` + `net.direct` 自托管传输桥，全链路对齐官方 `openai/codex`（`codex-rs` `0.172.0`）的 HTTP/SSE 传输（严格使用操作系统原生静态 OpenSSL TLS 指纹、零 `rustls` 错误回退、zstd 请求压缩、按账号/代理/身份隔离连接池与 Cookie 池）、请求头、请求体格式、OAuth/刷新、新建表单预生成 `Installation ID` 与跨账号零关联加固，并移除 WebSocket 支持（第 26 节，CONTRACTS §143）；0.3.2 增加非 Codex 客户端官方双块注入与 `input[i].id` 规范化清洗（第 27 节）。当前版本为 0.6.0（未发布，清单 `hostCompat: ">=0.3.2 <0.4.0"`，插件协议 4：原生 Responses WebSocket 经随包辅助进程完整对齐官方 Codex 指纹、HTTP 指纹补齐，第 36 节）；它之前的 0.4.0（插件协议 3，第 35 节）；它之前的 0.3.3（未发布，`hostCompat: ">=0.1.321 <0.2.0"`）：为非 Codex 客户端自动接入官方 `Responses Lite`（`RLite`）快车道、按 `models.json` 补齐 `reasoning`（默认 `effort`、`summary: "auto"`，与真实 CLI 一致默认不注入 `stream_options`）与 `text.verbosity`、为不传 `prompt_cache_key` 的 `/v1/chat/completions` 等无状态多轮会话派生首轮会话锚点并稳定同轮工具续接 `turn_id` 及历史 `msg_input_<uuidv7>` / `fco_<uuidv7>` / `ctco_<uuidv7>`、加盐重写 `internal_chat_message_metadata_passthrough.turn_id`、按 `ResponsesApiRequest` 顶层声明顺序输出字段并对齐根轮次 `x-codex-turn-metadata`（`root_turn_id`、`agent_name`、`model`、`reasoning_effort`、`node_repl_auto_review_required`），同时在 `sub2api-codex-cli` 内按 `(account_scope, thread_id, active_user_turn_anchor)` 自动回放同一用户轮次工具续接的 `x-codex-turn-state`（第 28 节）。核心契约见 CONTRACTS §83、§112、§141、§143，额度见 §44、§69。第 4 节按演进主线写；第 6–25 节是各版本当时的记录，现状以第 26–28 节、第 35–38 节及第 53–58 节（当前开发版本 **0.8.8**，`hostCompat: ">=0.3.21 <0.4.0"`）为准。
+日期：2026-11-08（额度窗口 2026-11-09，官方用量重置次数 2026-11-10，官方 CLI 全链路对齐、插件自托管传输桥与反关联加固 2026-11-30，非 Codex 客户端官方双块注入与条目 ID 清洗 2026-12-01，非 Codex 客户端 `Responses Lite` 快车道、模型推理默认值、无状态会话首轮缓存锚点与 `turn_state` 同轮自动回放 2026-12-02）。状态：已实现（插件 0.1.1 已上线；0.1.2 增加 `codex_device` 的 5h / 周额度窗口，见第 9 节，需核心 ≥0.1.257；0.1.3 接入官方用量重置次数，见第 10 节，需核心 ≥0.1.269；0.1.4 随权限加固发布，只改授权相关行为，见第 11 节，需核心 ≥0.1.286；0.1.7 的用量窗口只取自响应头，见第 13 节，同版新增 Sign in with Codex（`codex_oauth`）并删除 Sign in with ChatGPT（`chatgpt_siwc`），见第 14 节，需核心 ≥0.1.297）。0.2.0 同日随核心 0.1.304 发布（需核心 ≥0.1.304、界面包 4.0（`hostUICompat` `^4.0`））：按转发 V2 改写（第 18 节；开发中曾编号 0.1.12，从未发布，因为是不兼容的契约变化，与其他平台插件一样升次版本号），并且授权请求由核心经账号表单选的代理发出，插件不再联网（第 19 节，CONTRACTS §117），以及经核心转换服务 OpenAI 生图接口（第 21 节，CONTRACTS §121）；0.2.1 是迁移一致性审核后的修复（见 CHANGELOG），0.2.2 在授权处加个人使用提示（第 23 节），0.2.3 把 `server_is_overloaded` 回成 529（第 24 节），0.2.4/0.2.5 协议对齐（第 25 节）；0.3.1 于 2026-11-30 随核心 0.1.322 部署 ec2pool（0.3.0 为合入 develop 时 CI 自动发出的首版包，不上线）：随包内置 `sub2api-codex-cli`，经极高风险宿主权限 `exec` + `net.direct` 自托管传输桥，全链路对齐官方 `openai/codex`（`codex-rs` `0.172.0`）的 HTTP/SSE 传输（严格使用操作系统原生静态 OpenSSL TLS 指纹、零 `rustls` 错误回退、zstd 请求压缩、按账号/代理/身份隔离连接池与 Cookie 池）、请求头、请求体格式、OAuth/刷新、新建表单预生成 `Installation ID` 与跨账号零关联加固，并移除 WebSocket 支持（第 26 节，CONTRACTS §143）；0.3.2 增加非 Codex 客户端官方双块注入与 `input[i].id` 规范化清洗（第 27 节）。当前版本为 0.6.0（未发布，清单 `hostCompat: ">=0.3.2 <0.4.0"`，插件协议 4：原生 Responses WebSocket 经随包辅助进程完整对齐官方 Codex 指纹、HTTP 指纹补齐，第 36 节）；它之前的 0.4.0（插件协议 3，第 35 节）；它之前的 0.3.3（未发布，`hostCompat: ">=0.1.321 <0.2.0"`）：为非 Codex 客户端自动接入官方 `Responses Lite`（`RLite`）快车道、按 `models.json` 补齐 `reasoning`（默认 `effort`、`summary: "auto"`，与真实 CLI 一致默认不注入 `stream_options`）与 `text.verbosity`、为不传 `prompt_cache_key` 的 `/v1/chat/completions` 等无状态多轮会话派生首轮会话锚点并稳定同轮工具续接 `turn_id` 及历史 `msg_input_<uuidv7>` / `fco_<uuidv7>` / `ctco_<uuidv7>`、加盐重写 `internal_chat_message_metadata_passthrough.turn_id`、按 `ResponsesApiRequest` 顶层声明顺序输出字段并对齐根轮次 `x-codex-turn-metadata`（`root_turn_id`、`agent_name`、`model`、`reasoning_effort`、`node_repl_auto_review_required`），同时在 `sub2api-codex-cli` 内按 `(account_scope, thread_id, active_user_turn_anchor)` 自动回放同一用户轮次工具续接的 `x-codex-turn-state`（第 28 节）。核心契约见 CONTRACTS §83、§112、§141、§143，额度见 §44、§69。第 4 节按演进主线写；第 6–25 节是各版本当时的记录，现状以第 26–28 节、第 35–38 节及第 53–61 节（当前开发版本 **0.8.12**，`hostCompat: ">=0.3.21 <0.4.0"`）为准。
 
 ## 1. 目标与边界
 
@@ -487,7 +487,7 @@
 - **客户端自建条目**（无 `encrypted_content` / `encrypted_function_args` 的 `user` / `developer` / `system` 消息、`additional_tools`、`configuration_update`）：
   - 缺失、空串或非字符串 `id` 补齐确定性官方 ID；
   - 已带类型匹配的官方前缀 + 规范 UUID（v4/v5/v7）时按原逻辑重算或加盐；
-  - 携带下游网关伪造的非标 `id`（如 `item_fake_ttft_*`、`chatcmpl-*`、类型前缀错配或非 UUID 后缀）时，按当前账号固定盐确定性哈希映射为对应类型的合法官方 ID（`user` → `msg_input_<uuidv7>`、`developer`/`system` → `msg_<uuidv5>`、`additional_tools` → `at_<uuidv5>`、`configuration_update` → `cu_<uuidv7>`），彻底消除上游 400 `"Expected an ID that begins with 'msg'"`。
+  - 携带下游网关伪造的非标 `id`（如 `item_fake_ttft_*`、`chatcmpl-*`、类型前缀错配或非 UUID 后缀）时，按当前账号固定盐确定性哈希映射为对应类型的合法官方 ID（`user` → `msg_input_<uuidv7>`【注：`0.8.11` 起修正为官方常规会话前缀 `msg_<uuidv7>`，见第 60.3 节】、`developer`/`system` → `msg_<uuidv5>`、`additional_tools` → `at_<uuidv5>`、`configuration_update` → `cu_<uuidv7>`），彻底消除上游 400 `"Expected an ID that begins with 'msg'"`。
 - **服务端回放条目**（`assistant` 消息、`reasoning`、`function_call`、`function_call_output`、`custom_tool_call`、`tool_search_call`、`web_search_call`、`compaction_summary`、`image_generation_call` 等）：
   - 满足上游命名空间前缀（`msg` / `rs` / `fc` / `ctc` / `tsc` / `ws` / `cmp` / `ig`）且长度 `<= 64` 的合法 ID 原样保留（其中 `reasoning` 在 `store: false` 下须同时带非空 `encrypted_content`，否则重放裸 `rs_*` 会触发上游 404）；
   - 前缀不符（如 `item_fake_ttft_*`）、超长（`> 64`）、非字符串或无 `encrypted_content` 的 `rs_*` 一律直接剥离 `id`（保留工具配对所需的 `call_id`），同时剥离 `message` / `reasoning` / `image_generation_call` 上误带的 `call_id`。
@@ -1031,7 +1031,7 @@
 ## 50. 0.8.0：升级对齐官方 `codex-rs` `rust-v0.179.0`、裁剪 `sub2api-codex-cli` 为纯指纹传输层、跨协议会话伪装防限流、多节点状态同步与全量客户端/请求遥测模拟（2026-12-19，用户要求；核心契约见 CONTRACTS §172；`hostCompat` `>=0.3.21 <0.4.0`，`hostUICompat` `"^4.0"`；无数据库迁移，可滚动）
 
 - **官方 `codex-rs` `rust-v0.179.0` 全面对齐与结构化上游身份预设**：
-  1. `codex` 插件升至 `0.8.0`，随包 `sub2api-codex-cli` 升至 `0.179.0`，出站权威头 `version` 升为 `"0.179.0"`（含 `GET /backend-api/codex/models?client_version=0.179.0`）；账号编辑页（`CodexAuthForm`，`全局配置 / 独立配置`）与插件设置页（`CodexSettings`，`跟随运行主机 / 指定客户端预设`）统一移除手工 `User-Agent` / `Originator` 原始文本框，补齐 `MacOS · Desktop`、`MacOS · CLI`、`Linux · Desktop`、`Linux · CLI`、`Windows · Desktop`、`Windows · CLI` 六大官方客户端预设、系统/架构下拉与可选终端标识并自动生成 `user_agent` + `originator`（`Desktop` 为 `Codex Desktop/0.179.0 (…) unknown (Codex Desktop; 26.1215.22330)`、遥测 `rpc_transport: "stdio"`、OTLP `originator: "codex_desktop"`；`CLI` 为 `codex-tui/0.179.0 (…) <terminal> (codex-tui; 0.179.0)`、遥测 `rpc_transport: "in_process"`、OTLP `originator: "codex-tui"`；存量第一方预设 UA 读取时默认自动升级内核版本至 `0.179.0`）；
+  1. `codex` 插件升至 `0.8.0`，随包 `sub2api-codex-cli` 升至 `0.179.0`，出站权威头 `version` 升为 `"0.179.0"`（含 `GET /backend-api/codex/models?client_version=0.179.0`）；账号编辑页（`CodexAuthForm`，`全局配置 / 独立配置`）与插件设置页（`CodexSettings`，`跟随运行主机 / 指定客户端预设`）统一移除手工 `User-Agent` / `Originator` 原始文本框，补齐 `MacOS · Desktop`、`MacOS · CLI`、`Linux · Desktop`、`Linux · CLI`、`Windows · Desktop`、`Windows · CLI` 六大官方客户端预设【注：`0.8.11` 起为对齐随包 Linux 静态 OpenSSL TLS 指纹，前后端重新锁死 `linux_only`，预设目录移除 macOS、Windows 与 `Linux · Desktop`，仅保留 `Linux · CLI`（30 组预设），见第 60.2 节】、系统/架构下拉与可选终端标识并自动生成 `user_agent` + `originator`（`Desktop` 为 `Codex Desktop/0.179.0 (…) unknown (Codex Desktop; 26.1215.22330)`、遥测 `rpc_transport: "stdio"`、OTLP `originator: "codex_desktop"`；`CLI` 为 `codex-tui/0.179.0 (…) <terminal> (codex-tui; 0.179.0)`、遥测 `rpc_transport: "in_process"`、OTLP `originator: "codex-tui"`；存量第一方预设 UA 读取时默认自动升级内核版本至 `0.179.0`）；
   2. 对齐 `0.179.0` 全字段白名单、缺省补齐与非法值改写：`sandbox` 严格对齐官方 7 值集合 `{"none","external","seatbelt","seccomp","windows_sandbox","windows_elevated","windows_mxc"}`（Linux 默认 `"seccomp"`、Windows 默认 `"windows_sandbox"`、macOS 默认 `"seatbelt"`，自动改写旧版 `"landlock"`/`"windows"` 及跨 OS/非法值）；剥离未知顶层 JSON 字段，校验并修复 `reasoning`（未知 `effort` 回退模型默认值、剥离未知子键）、`text`、`include`、`stream_options`（仅保留 `"sequential_cutoff"`）、`parallel_tool_calls`、非数组 `tools` 及 `x-codex-turn-metadata`（补齐 `subagent_kind`、子代理默认 `/root` `agent_name`、`memory` 与 `guardian` 专属字段，拦截 `> now + 5m` 的未来时间戳 UUIDv7 与 `turn_started_at_unix_ms`）；单遍 `jsonedit` 原位校准或合成 `input[i].internal_chat_message_metadata_passthrough` 四键白名单（历史轮次保留原 `turn_id`，工具输出仅含 `{"turn_id","create_time"}`，非 `Responses Lite` 剥离 `content_item_metadata`，零重复键）。
 - **跨协议客户端伪装、`>4` 会话隔离、会话级 `TurnEpochs` 与防 `429 turn_rate_limit_exceeded` 限流**：
   1. **双层外源请求头防漏**：核心网关仅在原生未转换路由透传粘性规则 `pass_headers`（CONTRACTS §112.4），同时 `sub2api-codex-cli` 在 HTTP 与 WebSocket 出站侧兜底剥离 `x-claude-*`、`anthropic-*`、`x-stainless-*`、`x-goog-*` 外源 SDK 头；
@@ -1083,7 +1083,7 @@
   2. **单遍 `O(N)` 零 DOM 字节扫描器、顶层重复键防走私与 64B SSE `[DONE]` 异步排空**：独立 `json_scan.rs` / `sse_terminal.rs` / `header_order.rs` 模块，对 9 个路由/安全敏感顶层键做位掩码重复键检测（歧义帧自动回退 DOM 去重，杜绝跨租户 `previous_response_id` 走私；空 `client_metadata` 整键省略），拦截入站 WS `Message::Binary`；`sse_terminal.rs` 在流式分块或 HTTP/2 的终态边界（含 `response.done`）0ms 结束下游响应流，并在 `100ms` 后台任务排空最多 64 字节 `data: [DONE]` 尾部确保干净 TCP `FIN`；
   3. **流首帧 `turn_started`、WhatWG 多行 `data:` 拼合、`ttfm_ms`/`ws_pending_key` 与 Go/Rust 工具分类 100% 对称**：WS 握手回传精确 `ws_pending_key`；按响应头到达时刻初始化首帧耗时、拼合多行 `data:` 并记录 `[DONE]`、`web.run`/`image_gen.imagegen` 调用与首条助手消息 `ttfm_ms`；`bgtelemetry/tool_classify.go` 与 `wire_tap/tool_classify.rs` 保持 100% 对称——优先匹配 `mcp__*`（归一化缺省 `"functions"` 命名空间），对齐 Multi-Agent `collab` 与内置 `control` 工具，并将 `request_permissions`、`tool_suggest`（`RequestPermissionsHandler` 未覆写 `is_builtin_control_tool()`）、`"stop_agent"` 以及全部 15 个 `MessageBoardTool` 线级工具名（`get_channels`、`subscribed_channels`、`create_channel`、`upsert_channel`、`append`、`list_threads`、`search_posts`、`read_thread`、`read_post`、`subscribe`、`unsubscribe`、`post`、`get_channel_names`、`read_board`、`list_channels`）严格归类为 `"builtin_harness"`（绝不误归为 `control`、`collab` 或 `dynamic`）。
 - **`internal/kvstore` + `internal/simstate` + `internal/bgtelemetry` 多节点单客户端不变式（`F-01`..`F-12`）**：
-  1. **带版本单调广播 `kvstore.Store`（`F-03`）与严格 RFC 6265 `CookieJar`（零 `>=400`/`529` 误踢）**：`kvstore.Store` 以 `ioMu` + 单调 `keySeq` 与带版本号单调广播合并器（`AcceptBroadcast`）防止乱序广播、慢 RPC 或冷读回滚最新状态，24 次抖动退避 CAS 重试且绝不对 CAS 聚合键排队 `stageDirty` 盲覆写，并在 `PrepareTurnState` 单次 `KVGetMany` 搭载热键 20s 软重验（`F-04`）；`CookieJar` 完整实现官方共享 `reqwest::cookie::Jar` RFC 6265 语义（限定 `*.chatgpt.com` 与 `(*)chatgpt-staging.com` 并排除 `(*)ab.chatgpt.com`、等长 Path 确定性优先 `HostOnly`、SipHash-2-4 罐序），对 HTTP `>= 400` / `529` 零淘汰共享 `__oailb`/`__cflb`；
+  1. **带版本单调广播 `kvstore.Store`（`F-03`）与严格 RFC 6265 `CookieJar`（零 `>=400`/`529` 误踢）**：`kvstore.Store` 以 64 分片按键互斥锁 `keyLocks`（0.8.9 起取代全局 `ioMu`，多键操作按分片升序位掩码加锁）+ 单调 `keySeq` 与带版本号单调广播合并器（`AcceptBroadcast`）防止乱序广播、慢 RPC 或冷读回滚最新状态，24 次抖动退避 CAS 重试（支持 `InitialKnown` 复用预取字节省去首轮 `KV.Get`）且绝不对 CAS 聚合键排队 `stageDirty` 盲覆写，并在 `PrepareTurnState` 单次 `KVGetMany` 搭载热键 20s 软重验（`F-04`）；`CookieJar` 完整实现官方共享 `reqwest::cookie::Jar` RFC 6265 语义（限定 `*.chatgpt.com` 与 `(*)chatgpt-staging.com` 并排除 `(*)ab.chatgpt.com`、等长 Path 确定性优先 `HostOnly`、SipHash-2-4 罐序），对 HTTP `>= 400` / `529` 零淘汰共享 `__oailb`/`__cflb`；
   2. **`TurnRoutes` 双索引（`F-01`）、`IsAuxHelper` 全链路隔离（`F-02`）、`IsProbe` 零槽位旁路、不可变 10m `RootTurnSlot.ID`、多键跨账号归属预检与 4 会话槽全在途零碰撞隔离**：`ProbeAccountModel`（`probe-*`）走 100% 确定性 10m `(probeThreadID, probeTurnID)` 旁路（`0` 槽占用、`0` CAS、`0` 遥测、`analytics_enabled: false`）；无状态多步工具续传在入池前由预取 `thr:meta.LastTurnID` 还原同轮 `turn_id` 且 `TurnRoutes` 同时按 `turn:<final_turn_id>` 与逻辑键双索引（`F-01`，5 个根槽占满且含并行子代理时多步工具循环仍 100% 命中原轮次，CAS 耗尽降级只读借槽 `F-11`）；`PrecheckRequestFull` 在单次 `KVGetMany` 中同时预检主会话归属键（支持 36 位 UUID 与非 UUIDv7 会话的 `"ck_<32hex>"` `ClientOwnerKey`）、只读校验 `RawClientParentUUID` 与 `RawClientForkedUUID` 父/分叉跨账号归属以及 `resp:<acct>:<prev_id>`，任一命中异号即触发跨账号盐化隔离；`allocateFreeSessionSlot` 与 `mintUserRootTurnID` 拦截快钟客户端未来时间戳 UUIDv7 防止污染 `SessionLastTs`/`TurnLastTs`；空闲 `SessionSlot` 被新会话淘汰时清理陈旧 `SessionRoutes` 并推进 `SessionSlot.MaxWindowNumber++` 与 `HistoryInit = "cleared"` 开启干净新窗口，而当全部 4 个 `SessionSlots` 均在途（`nowMs < InFlightUntilMs`）到达第 5+ 并发根会话时自动转为借用父槽 `collab_spawn` + 独立 `sub_thr:<logical>` 子线程并复用已有 `RootTurnSlot`，杜绝双在途流共享同一 `thread-id`；统一谓词 `IsAuxHelper`（`F-02`）使 `thread_title`/Haiku/`memory` 辅助调用使用临时非占槽线程 + 共享 10m `HelperTurn` 且全链路绝不预取、创建或污染主对话 `thr:meta`；`RootTurnSlot.ID` 在 10m 窗口内不可变（全集群 10m 不同 `root_turn_id` 严格 `<= 5`），跨轮重复助手文本按步有序 `Occurrences` 精确回填 `reasoning.encrypted_content`；
   3. **零前台热路径锁（`F-06`）、8 分片观测摄取（`F-08`）、精确配对 WS 租约与纯 CAS 差量扣减分片收割**：前台请求热路径彻底移除同步 `TryAcquireLock` 值班锁竞争（`F-06`，0 额外锁 RPC 唤醒后台 `OwnerSupervisor`），`stdout` NDJSON 观测经按 `AccountID` 哈希的 8 路分片有界 worker 池 `IngestPool` 并发保序摄取（`F-08`）；`cli:ws` 采用 45s 短租约 + 15s 续期、同 `NodeID` 重启幽灵租约自清理（`F-10`）与 `ws_pending_key` 精确配对的 15s 握手预留；Persona 轮换在网关热路径零 HTTP 阻塞（`PendingFlushPersona` 异步串行收割），冷启动 30s 自动续租 `LockTTLBoot` 下每步发送前实时拉取 `cli:auth` 最新非退役令牌；OTLP 分片按账号互斥双 POST 导出成功后再经 8 次纯 CAS 条件删除或直方图/计数器差量扣减（零无条件 `DEL`）；`Shutdown` 按 `sim.StopBackground()` → `bridge.Close()` → `sim.Shutdown(ctx)` 顺序在 `1.5s` 内有界释放全部 WS 租约与 90s 值班锁。
 - **官方 `rust-v0.179.0` 遥测（`DaemonAutoStart = true`）与线级/伪装逐项对齐**（更新 §50–§52）：
@@ -1236,7 +1236,7 @@
 
 - **触发条件**：仅当生效 `effective_auto_reset == true` 且 **`7d` 周窗口 `utilization >= 100`、`resets_at > now`** 并满足 `gte`/`lte` 剩余天数阈值时触发（仅 `5h` 满而 `7d < 100%` 绝不消耗整包重置卡）。支持从 `sub2api-codex-cli` HTTP 200 / WS `codex.rate_limits` 被动观测、`wham/usage` 查询、`CheckModelAvailability` 与 429 `ClassifyError` 触发。
 - **两级跨节点防重（`internal/account/auto_reset.go`）**：
-  1. KV `auto_reset/<account_id>` `KVCompareAndSwap` 抢占 95s `inflight` 租约（带 `attempt_id` 与 CAS 超时回读校验防假阴性）：同周期 `|cycle_reset_at - reset_7d_unix| <= 120s` 内，`no_credit` / `nothing_to_reset` 直接跳过；`done` 在 `<= 120s` 防重窗内或尚未实测到 `7d < 100%`（`!quota_recovered`）时跳过，一旦实测配额回落（`quota_recovered = true`）且已过 `120s` 防抖窗，同周再次把 `7d` 打满 `100%` 时允许生成新 `redeem_request_id` 自动核销第 2 张重置卡；`failed` 在 30s 退避后允许 `CheckModelAvailability` 与 `MaybeTriggerAutoReset` 对称自动重试 1 次（`fail_count >= 2` 终止）；崩溃租约过期接管时**复用原 `redeem_request_id`** 保证上游 `/wham/rate-limit-reset-credits/consume` 幂等不双扣；
+  1. KV `auto_reset/<account_id>` `KVCompareAndSwap` 抢占 95s `inflight` 租约（带 `attempt_id` 与 CAS 超时回读校验防假阴性）：同周期 `|cycle_reset_at - reset_7d_unix| <= 240s`（两次观测各自最多偏离周锚点 ±120s，`autoResetCycleJitterSec`）内，`no_credit` / `nothing_to_reset` 直接跳过；`done` 在 `<= 120s` 防重窗内或尚未实测到 `7d < 100%`（`!quota_recovered`）时跳过，一旦实测配额回落（`quota_recovered = true`）且已过 `120s` 防抖窗，同周再次把 `7d` 打满 `100%` 时允许生成新 `redeem_request_id` 自动核销第 2 张重置卡；`failed` 在 30s 退避后允许 `CheckModelAvailability` 与 `MaybeTriggerAutoReset` 对称自动重试 1 次（`fail_count >= 2` 终止）；崩溃租约过期接管时**复用原 `redeem_request_id`** 保证上游 `/wham/rate-limit-reset-credits/consume` 幂等不双扣；
   2. `Host.Locks("codex-reset:<account_id>", 90s)` 与管理员手动点击「使用官方重置」严格互斥。
 - **结果联动**：
   - `reset` / `already_redeemed`（手动与自动共享后置清理 `onResetConsumed`）：删除 `reset_count` 缓存并清理内存 `observedWindows` → 刷新 `wham/usage` 并 `LiftUsageLimit()` → 回调 `RotateSessionSlots` 轮换该账号 `simstate` 会话槽位（规避官方 `openai/codex#68592` 旧会话粘滞扣积分问题，同时完整保留 Cookie 罐与后台遥测心跳；手动重置额外清理旧 `auto_reset/<id>` 记录） → 自动重置标记 `done` 并写入 `auto_history` `reset_ok`；
@@ -1255,3 +1255,142 @@
 
 - `ParseJWTIdentity(idToken, accessToken)` 同时读取 `id_token` 与 `access_token` 的 `https://api.openai.com/auth.chatgpt_subscription_active_until`（均合法时取**较新时间戳**，FedRAMP 仍严格只读 `id_token`），并提取令牌 `iat`（缺失时按 `exp - 10d` 保守下界推算）为 `IssuedAt`；`ParseRefreshResponse` 在无新 `id_token` 但新 `access_token` 携带更新 `active_until` 时同步写回凭证补丁。
 - `Subscription` 新增 `verified_at`（Unix 秒），在四个既有零额外请求时机自动维护：① 存量凭证首次 `fill` 补读取 JWT `IssuedAt`（双掩码时取 `expires_at - 10d`）；② 令牌刷新成功取 `max(IssuedAt, now)`；③ `wham/usage` 2xx 成功合并最新 `plan_type` 与 `now`；④ 后台 `bgtelemetry` `wham/accounts/check` 2xx 成功回调 `RecordVerifiedPlan` 更新实时 `plan`（保留 `active_until`）与 `now`。前端据此在 `verified_at >= active_until` 时展示低调常规「生效中」而非琥珀色警告「待核验」。
+
+## 59. 0.8.9：`kvstore` 64 分片键锁与预取直通 CAS、热态鉴权摘要与值班唤醒收敛、`auto_reset` L1 正/负缓存与广播失效（2026-12-24；仅优化插件热路径并发与 KV 往返，线级报文、伪装头序、宿主权限与 `hostCompat: ">=0.3.21 <0.4.0"` 均不变，无迁移，可热升级）
+
+1. **`kvstore` 64 分片按键互斥锁与预取直通 `CASUpdateJSON`（`internal/kvstore`、`internal/simstate`）**：
+   - 将 `kvstore.Store` 串行化全账号/全会话后端写入的单把 `ioMu` 替换为按 64 位 FNV-1a 哈希取模的 `[64]sync.Mutex`（多键写入/删除按 `uint64` 分片位掩码严格升序 `0..63` 加锁，每次加锁只有返回的解锁闭包 1 次堆分配、严格保持 `keyLocks -> mu` 锁层级）；
+   - `CASOptions[T]` 新增 `InitialKnown` / `InitialRaw`（及 `ClaimOrUpdateRawCASWithInitial`），`resolveAccountPools`、`prepareThreadMeta`、`ClearPoolSlotInFlight`、`claimThreadOwner` 与 `ingestTurnDone` 直接传入已由 `batchPrefetchTurnKeys` 或单次后端读取拿到的字节，省去 CAS 前冗余的 `KV.Get`（若尝试 0 未修改则不刷新 L1 `cachedAtMs` 软重验年龄；若对端并发修改触发 CAS 不匹配则自动按返回的权威 `Current` 重试）；冷读刚从后端拉取过 `thr:rs` 时不再在 `BackfillReasoningContext` 中重复 `GetFresh`。
+2. **修复热态请求每轮重写 `cli:auth` 与唤醒值班协程读 `cli:state`（`internal/bgtelemetry`）**：
+   - 热态请求（`needStateCAS == false` 且 `curTokHash == cliState.LastTokenHash`）将 `cliState.TokenGeneration` 同步至 `effAuth.TokenGeneration`，消除因代次为 `0` 与内存 `memo` 摘要失配而在 100% 热请求上重复执行 `SaveClientAuth`（`KV.Get` + `KVCompareAndSwap` + 广播）的缺陷；OAuth 令牌发生轮换时仍 100% 立即同步；
+   - `OwnerSupervisor.WakeOrUpdate` 在值班协程已持锁且完成冷启动（`holdingOwner && bootDispatched`）、未跨分钟边界、无待刷写 `PendingFlushPersona` 且未过常驻期时跳过重复唤醒，消除每笔前台请求触发后台 `GetFresh("cli:state:<acct>")` 的额外往返。
+3. **`auto_reset` 有界 L1 正/负缓存与跨节点广播失效（`internal/account/auto_reset_cache.go`、`internal/codex/routes.go`）**：
+   - 为 `auto_reset/<id>` 增加上限 16,384 条、带单调 `resetSeq` + `resetEpoch` 栅栏的内存 L1 缓存，同时缓存有记录（正缓存）与确认无记录（负缓存），常规 TTL 3 秒（无本机 flight 的远端 `inflight` 条目 250 ms），使稳态 `CheckModelAvailability` 批次从每次 `KVGetMany` 降至 **0 次 KV 调用**；单候选 `waitSingleCandidateInflight` 轮询继续直读 KV（50 ms 粒度）；
+   - 所有 `auto_reset` 状态写入/释放/删除广播主题 `"codex.auto_reset.v1"`，对端节点 `OnBroadcast` 立即作废对应账号 L1 条目（清空旧记录并在满容量淘汰时以 `resetEpoch` + `seq` 阻止在途旧 `KVGetMany` 回写）。
+
+### 59.1 0.8.10：接管后的唤醒节流与广播丢失时的重置判断（2026-12-24，讨论串 #108；未发布，无迁移，`hostCompat` 与宿主权限不变）
+
+1. **值班唤醒节流在重启或接管后也生效，且同节点冷启动在途标志在握手结束时复位**：0.8.9 的节流只看本进程是否派发过冷启动（`bootDispatched`）。插件升级、节点重启或换节点接管时，账号的冷启动早已由前一个值班节点做完，本进程不会再派发，于是每个请求仍唤醒一次并读 `cli:state`；反过来在本节点已完成首次冷启动后，`bootDispatched` 之前一直保持为 `true`，若 8 小时常驻期到期或 `accounts/check` 退避到期时由请求线程先推进了 `ProcessResidentUntilMs`，同节点重跑冷启动反而会被挡住。现在“是否还有冷启动步骤没做”统一由 `ClientState.needsColdBoot` 判断（值班协程派发与 `WakeOrUpdate` 唤醒共用），而 `bootDispatched` 只标记当前正在队列/执行中的冷启动并在结束或丢弃时复位：已完成冷启动时 `needsColdBoot` 为假（稳态 0 次唤醒、0 次 `cli:state` 读取），同节点或接管节点后续常驻期过期、`accounts/check` 到期、模型 / 设置 / 托管配置没取过、有待刷写的旧身份、值班协程手里没有令牌、跨分钟这些情况都照旧立即唤醒并重跑；令牌轮换在节流判断之前就写进值班协程，不依赖唤醒。
+2. **没抢到重置时按刚读到的记录重新判断**：对端刚完成重置、本节点没收到广播且“无记录”缓存还没过期时，抢占会从 KV 读到 `done`。0.8.9 不用这条记录，仍按重置前的满额快照回答 `credits_disabled`、`retry_at` 指向周重置时间，误拒一次请求。现在 `CheckModelAvailability` 用这条记录重算一次窗口，命中第 58.4 节的 `<= 15s` 过渡窗就放行。不增加 KV 往返（稳态仍为 0 次，抢占仍只有它自己的那次直读）；KV 读失败时没有记录可用，维持原来的 `credits_disabled`，不抢占也不用卡；第 58.4 节的防误停用规则不变。
+
+**重置状态的陈旧上限（0.8.9 起）**：
+
+- 正常情况下对端写入后靠广播立即失效。广播丢失时，本节点最多晚 **3 秒**看到别的节点的 `auto_reset` 状态（对端 `inflight` 条目为 250 ms）。这段时间里可能把请求发给正在重置的账号，收到的 429 由 `ClassifyError` 直读 KV 判定，只换号、不停用。抢占一律直读 KV 加 CAS，不看缓存，所以陈旧缓存不会造成重复用卡。
+- **与 0.8.8 混跑**（滚动升级期间）：0.8.8 不发 `"codex.auto_reset.v1"` 广播，收到时也会忽略；它自己每次直读 KV，不受影响。0.8.9 及以上节点看 0.8.8 节点的重置状态，等同于广播一直丢失，按上面的 3 秒上限处理。全部升级后恢复为广播即时失效。
+
+**回退**：没有迁移，`auto_reset`、`cli:state`、`cli:auth` 等 KV 记录格式与 0.8.8、0.8.9 相同，可以直接退回其中任一版本，不需要清理 KV。退回后第 1、2 点的问题会重新出现（0.8.8 没有第 2 点的问题，但每次可用性检查都读一次 KV）。
+
+## 60. 0.8.11：单客户端特征全链路收敛与请求体清洗（2026-12-25，讨论串 #112；server + ec2pool 上线，无迁移，hostCompat 与宿主权限不变）
+
+围绕“每个上游 Codex 账号在传输层、身份层、请求体线级字段、会话槽池与后台遥测上严格呈现单一、自洽、无跨号/跨协议染色的官方 Linux Codex CLI 客户端”目标，完成全链路收敛（`manifest.json` 升至 `0.8.11`，`hostCompat` 仍为 `>=0.3.21 <0.4.0`，`hostUICompat` 仍为 `"^4.0"`，随包 `sub2api-codex-cli` 模拟版本保持 `0.179.0`）。
+
+### 60.1 传输层（`next/codex-cli`）：同 Turn 连接复用与 `<context_note>` 续接锚点
+
+1. **`POST /backend-api/codex/responses` 同 Turn HTTP 连接复用（`src/http_client/mod.rs`）**：
+   - `accounts/check`、`models`、`analytics-events`、OAuth 鉴权与 `spec.ephemeral == true` 的一次性请求继续走独立短连接 `reqwest::Client`；
+   - 对非 `ephemeral` 且出站头携带非空 `turn_id` 的 `POST /backend-api/codex/responses` 请求，启用 `mini_moka::sync::Cache<(PoolKey, String), reqwest::Client>`（`max_capacity(512)`，`time_to_idle(60s)`），使同一用户轮次（`turn_id`）的多步工具调用续接复用同一条底层 TCP/TLS 连接，不同 `turn_id` 或不同账号/代理（`PoolKey`）严格物理隔离，缺省或空 `turn_id` 自动回退短连接；代理协议严格保持用户配置的 `socks5://` / `socks5h://` 原样不自动改写。
+2. **`<context_note>` 合成块续接锚点（`src/turn_anchor.rs`）**：`SYNTHETIC_DELIMITED_PAIRS` 新增 `("<context_note>", "</context_note>")`，确保 `<system-reminder>` 等被替换为 `<context_note>` 后，独立 CLI 与桥接锚点提取仍将尾随提示块识别为同一轮工具续接而非新用户轮次。
+
+### 60.2 身份层：前后端 `linux_only` 强校验、存量老号纵向保护与新号确定性 Linux 预设
+
+1. **前后端统一锁死 `linux_only`（`internal/persona`、`internal/account`、`ui/native`）**：
+   - 随包 `sub2api-codex-cli` 在 Linux 节点固定输出 Linux 原生静态 OpenSSL TLS 1.3 指纹；为消除“Linux TLS 指纹 + macOS/Windows User-Agent”矛盾，`ValidateCredentials`、`ParseAndValidateSettings` 及四个登录路由（`/auth/device/{start,poll}`、`/auth/codex/{start,exchange}`）对任何非空非 Linux `user_agent` 统一返回 `field: "user_agent", code: "linux_only"`；
+   - 原生前端 `ui/native/src/presets/` 移除 `MacOS · *`、`Windows · *` 与 `Linux · Desktop` 预设，仅保留 `Linux · CLI`（30 组发行版 × 终端预设）；若读取到历史遗留的非 Linux UA，界面将其标记为不支持并拦截保存，提示切换为 Linux 预设。
+2. **存量空 UA 老账号纵向不跳变 vs 新授权账号确定性多样化**：
+   - 数据库中 `user_agent` 为空的存量老账号在 `ValidateCredentials`、`ParseRefreshResponse`、控制台编辑页“重新授权（Re-authorize）”以及运行时 `ResolveAgent` 中**绝不自动回填改写 `user_agent`**，继续解析为 `DefaultUserAgent`（`Ubuntu 24.4.0; x86_64; xterm-256color`），保证在用老号指纹零纵向跳变；`0.8.0`–`0.8.10` 期间曾保存过 macOS/Windows 预设的账号请在控制台切换为 Linux 预设；
+   - 通过设备码（`HandleDevicePoll`）或 PKCE 浏览器登录（`HandleCodexExchange`）**新建授权换码**且表单未显式指定 `user_agent` 时，按账号 `installation_id` 经 `DeterministicLinuxUserAgent(installationID)`（HMAC-SHA256）从 6 种官方常见 Linux 发行版（Ubuntu 24.4.0 / 22.4.0、Debian 12.0.0 / 13.0.0、Fedora 41.0.0、Arch Linux Unknown）× 5 种常见终端（`xterm-256color`、`tmux-256color`、`Alacritty`、`kitty`、`WezTerm/20240203-110809-5046fc22`）共 **30 组官方 Linux `codex-tui` 预设**中确定性绑定一组写入凭证（若在控制台显式选择“全局”模式，则保存空 `user_agent` 继承插件全局设置）。
+
+### 60.3 请求体 7 项共享/异构特征清洗与替换（`internal/wiredisguise`）
+
+1. **常规根轮次 `x-codex-turn-metadata` 对齐账号 Persona（`turn_metadata.go`）**：保留 `thread_title` 辅助请求原语义；其余常规根轮次按账号生效 `Originator` 强制校准 `thread_source="user"`、`turn_trigger`（`codex-tui` → `"user"`，`codex_cli_rs`/`codex_exec` → `"exec"`，其余删除）、`workspace_kind`（仅 `codex-tui` → `"projectless"`，其余删除）、`sandbox`（与账号 Linux UA 对齐为 `"seccomp"`）与 `sandbox_mode`（`sandbox=="none"` 时 `"danger-full-access"`，否则 `"workspace-write"`）、`auto_review_enabled=false`、`node_repl_disabled=false`、`node_repl_auto_review_required=ModelProfileFor(model).NodeReplAutoReviewRequired`，并删除 `history_ingest_requested`。
+2. **`tool_namespaces_info` 实时合成防私有 MCP 泄露（`tool_namespaces.go`）**：一律丢弃入站携带的 `tool_namespaces_info`；当 `responsesLite == true` 时由最终出站 `additional_tools` 实时合成，且**仅写入请求体 `client_metadata["x-codex-turn-metadata"]`、出站 HTTP 头省略**（`tool_search` 映射为 `tool_search.functions.tool_search_tool`，`web_search` 省略，无模型可见函数时整键省略；仅官方 `"codex_tui"` / `"codex_apps"` 命名空间保留 `{"kind":"mcp","server_name":...}`，租户私有 `mcp__*` 等其余函数一律归入 `{"kind":"harness"}`，同时保持 `additional_tools` 中的函数定义与调用功能 100% 不变）。
+3. **无条件剥离地理位置与内测染色顶层字段（`body_fields.go`）**：出站请求体无条件删除 `request_country`（含 `null`）与 `access_programs`，避免与账号代理出口 IP 或订阅权限冲突。
+4. **`<environment_context>` 宿主敏感子标签清洗与 UTC 时间归一化（`env_context_scrub.go`）**：仅在 `user` 文本含 `<environment_context>` 时剥离泄露下游客户端非 Linux/非默认特征的 `<shell_version>`（含自闭合）与重复 `<current_date_utc>`，并将已有的 `<timezone>` 与 `<current_date>` 统一归一化为 `UTC` 与请求时刻对应的 UTC `YYYY-MM-DD` 日期（既消除多租户宿主机横向时区漂移，又对齐官方 `defaults.toml` `include_environment_context_time = true`），完整保留 `<cwd>`、`<shell>`、`<filesystem>`、`<network>`、`<subagents>`。
+5. **指令溯源精确分类与常规消息 `msg_` 前缀（`item_fragments.go`、`item_id.go`、`item_passthrough.go`）**：
+   - 顶层 `instructions` 迁入 `developer` 消息时，仅以官方基座前缀（`"You are Codex"` 词边界或 `"You are a coding agent running in the Codex"`）开头才标为 `model.base_instructions` + `provenance: {"type":"harness","hook":false}`；其余第三方或用户自定义指令一律标为 `generic.developer_instructions` + `provenance: {"type":"developer_instructions","from_additional_requirements":false}`；
+   - 删除将 `<system-reminder>` / `<context_note>` 用户消息错标为 `environments.environment_context` 的旧分支（统一标为 `user.text` + `{"type":"user"}`），且跨号 `ForceSalted` 时对 `user`/`developer`/`system` 历史消息重算覆写 `content_item_kinds` 与 `content_item_metadata`；
+   - 合成或重映射常规 `user` 消息 ID 的前缀由旧版误用的语音前缀 `"msg_input_"` 修正为官方常规会话前缀 `"msg_"`（`msg_<uuidv7>`，长 40），同时兼容 `x-claude-code-parent-agent-id` 子代理父会话头关联与剥离。
+6. **跨号/未知孤儿 `reasoning.encrypted_content` 安全过滤（`item_replay.go`、`internal/simstate/reasoning_ids.go`）**：在 `ReasoningCacheChecked == true`（或无缓存时的 `ForceSalted == true`）下，对照**当前账号自身** `thr:rs:<account_id>:<logical_thread_id>` 已观测条目与 ID 绑定表校验每条 `reasoning` 回放项：同账号已观测或由 `BackfillReasoningContext` 自动回填的密文原样保留（有 50 位 Flake `rs_*` 绑定时自动修复外层 `id`，无 Flake `id` 时仅剥离外层 `id` 保留密文）；未命中当前账号缓存的跨号/外源孤儿密文置 `encrypted_content: null`，若同时无有效 `summary` 与 `content` 则整条安全过滤删除，杜绝跨号发送他号密文触发上游解密告警。
+7. **第三方 CLI 计费头剥离、标签中性化与品牌句替换（`text_scrub.go`）**：
+   - 在 `InspectInbound`（锚点提取前）与 `ShapeRequest` 双路径对顶层 `instructions` 及 `developer`/`system` 消息剥离 `x-anthropic-billing-header:...` 行（剥离后为空的 `developer`/`system` 条目或文本分片自动移除，使每轮变化的 `cch=` 绝不破坏会话锚点）；
+   - 将 `instructions` 与消息文本中成对的 `<system-reminder>…</system-reminder>`、`<local-command-caveat>…</local-command-caveat>` 替换为中性 `<context_note>…</context_note>`，并将固定品牌首句 `"You are Claude Code, Anthropic's official CLI for Claude."` 替换为 `"You are an interactive CLI coding agent."`；工作区真实文件名（`CLAUDE.md`、`.claude/*`）、代码片段与用户指令 100% 原样保留。
+
+### 60.4 会话池与遥测层（`internal/simstate`、`internal/bgtelemetry`）
+
+1. **严守 4 根会话槽上限，彻底移除非子代理假 `collab_spawn`（`simstate/pool_sessions.go`、`pool_turns.go`）**：
+   - 非子代理请求（`!p.IsSubagent`）无论 `SessionSlots`（默认 4 槽）还是 `RootTurnSlots`（默认 5 槽/10m）满载溢出，均不再伪造 `x-openai-subagent: "collab_spawn"` 或 `x-codex-parent-thread-id`：会话槽满载未命中路由时直接通过 `pickEvictableSessionSlot` 复用根槽，轮次槽满载时优先同槽借用 `RootTurnSlot`（跨槽借配额同样保持根会话身份）；真实子代理请求（`p.IsSubagent == true`）照常保留完整 `collab_spawn` 血缘；
+   - 根槽换绑新 `logical_thread_id` 时：未完成首轮（`!FirstTurnClaimed`）不递增 `MaxWindowNumber`；已完成首轮则递增 `MaxWindowNumber++` 并按入站 `HistoryInit`（缺省为 `"new"`，不再硬写 `"cleared"`）设置 `history_initialization`。
+2. **外源动态工具与私有 MCP 中间步遥测折叠（`bgtelemetry/turn_aggregate.go`）**：`PendingTurnStats` 新增 `LastStepHadReportableWork`；首步置 `sampling_request_count = 1`，后续工具续接步仅当当前步为 `compaction` 或上一步含官方可上报动作（官方内置工具、`codex_apps`/`codex_tui` 第一方 MCP、`web_search`、`image_generation`、`compaction`）时才递增 `sampling_request_count` 与 `tool_blocking_ms`，同时每步照常累加完整 Token `usage`、`sampling_ms` 与 `first_ttft_ms`，消除“`dynamic_tool_call_count == 0` 却上报 `sampling_request_count == 10`”的统计矛盾。
+3. **5 分钟窗口 `codex.transport.fallback_to_http`、`/wham/config/bundle` UA 统一、`accounts/check` 周期复查与 `PreferBorrow` 闭环**：
+   - 对照官方 `codex-rs 0.179.0`（`core/src/client.rs:3145-3153`）新增 `codex.transport.fallback_to_http` OTLP 计数器（5 个标准会话标签 + 官方必选三标签 `from_wire_api="responses_websocket"`、`reason`、`http_status_code`），仅在真实观测到 WebSocket 握手非 101 失败（如 `426 Upgrade Required`）或流异常中断回退 HTTP 时按账号 5 分钟节流窗口记录 1 次（纯 HTTP 请求不凭空打点）；
+   - `/wham/config/bundle` 冷启动（`"startup"`）与 15 分钟刷新（`"refresh"`）统一发送官方 `BackendClient` User-Agent；
+   - `/wham/accounts/check` 成功后将 `AccountsCheckDueMs` 设为 `nowMs + jitter(30m..60m)` 周期复查（取代旧版 `1<<60` 永久哨兵）；
+   - `PreferBorrow` 辅助请求（非 `memory_consolidation`，如标题生成）在 `TelemetryEnabled` 且正常完成时闭环上报单轮 `codex_turn_event`，同时不发 `codex_thread_initialized`、不触碰主会话 `thr:meta`。
+
+### 60.5 探针与账号测试无痕化（`internal/simstate`、`internal/clientsim`）
+
+1. **废除静态 `DeterministicProbeIDs`，改为单调实时 UUIDv7 + 只读借槽 + 遥测闭环**：
+   - 删除按固定哈希生成静态 `thread_id`/`turn_id` 的 `DeterministicProbeIDs`；`IsProbe`（如 `modelcheck` `ProbeAccountModel`）改为走 `resolveReadOnlyProbeLineage`：只读窥探当前账号 `cli:pool`（绝不写入或挤占会话槽），若账号已有活跃会话/根轮次槽位则只读借用其 `thread-id` 与 `root_turn_id` 并按 `probeTurnClock` 派生严格递增的实时 UUIDv7 `turn_id`（冷账号则直接生成单调实时 UUIDv7），同时 `analytics_enabled` 跟随 `EffectiveTelemetryEnabled()` 并闭环上报遥测；
+   - 裸单句 `IsProbe` 请求与 `SimulateTest`（`BuildTestRequest`）均自动前置注入与账号生效身份自洽的最小 `<environment_context>` 用户消息（Linux 默认为 `<cwd>/home/user</cwd>` + `<shell>bash</shell>`，`input` 为 2 条 `user` 消息）；未入库临时测试（`AccountID <= 0`）仅发单次请求、不写入任何 `cli:*` KV 键、不拉起后台值班协程。
+
+### 60.6 兼容与回退
+
+- 无数据库迁移，不新增宿主权限或用户权限，`hostCompat`（`>=0.3.21 <0.4.0`）与 `hostUICompat`（`"^4.0"`）不变，可随核心 `rolling-v1` 零中断滚动升级。
+- `thr:meta`、`thr:rs`、`cli:pool`、`cli:state` 等 KV 结构对 `0.8.10` / `0.8.9` 向后兼容（新增 JSON `omitempty` 布尔字段 `last_step_reportable` 旧版本解码自动忽略）；如需单退插件，可直接 `POST /api/v1/plugins/codex/upgrade {"version":"0.8.10"}` 回退，无需清理 KV 或恢复数据库备份。
+
+## 61. 0.8.12：加密内容整流（2026-12-25，讨论串 #115；未发布，无迁移，hostCompat 与宿主权限不变）
+
+会话换到另一个 ChatGPT 账号后，新账号解不开历史里由旧账号加密的内容，上游返回 400（`The encrypted content for item … could not be verified`）。第 60.3 节第 6 条只清洗 `reasoning` 的密文，`agent_message` 等条目 `content[]` 里的密文仍会原样发出。0.8.12 起，随包 `sub2api-codex-cli` 遇到这个 400 时去掉解不开的密文，用同一账号重发。对平台来说仍是一次请求、一个账号、一条用量记录，不触发平台的重试或换号。
+
+### 61.1 设置
+
+- `encrypted_rectify_enabled`（布尔，默认 `true`），控制台名称“加密内容整流”，与“客户端遥测”同级。旧设置没有这个键时按打开处理；显式 `false` 保持关闭；非布尔值保存时报 `type` 错误。
+- 保存后对新请求生效，不用重启。
+- 关闭后不重发，也不提前去除，400 原样返回。`reasoning` 的现有清洗不受这个开关影响。
+
+### 61.2 插件与传输桥的约定
+
+- 内部头 `x-sub2api-codex-rectify-encrypted: 1`（`wiredisguise.RectifyEncryptedHeader`）。值是 `1` 才启用，没有或为其他值都按关闭处理。
+- 只有三个条件都满足时插件才加这个头：开关打开、传输桥可用、请求是 HTTP Responses。WebSocket 握手和没有桥时都不加，所以它不会直达上游。
+- 头只由插件生成，客户端传入的同名头无效。传输桥在出站前移除它。
+
+### 61.3 处理流程（`next/codex-cli/src/encrypted_rectify/`）
+
+1. 账号有效（`account_id > 0`）且本节点有该账号的失效密文记录时，发送前先去掉命中的密文；若预剥离会让 `input` 变空则不剥离、仍发原请求体。没有该账号记录时不解析请求体；请求体已带 `Content-Encoding` 或不是合法顶层 JSON 对象（或含重复 `input` 键）时不整流。
+2. 响应不是 400 时立刻按原流程流式返回，不缓冲。是 400 时有界读取错误体（超限不截断，把已读部分与剩余流拼接原样返回；`gzip`/`zstd` 解压副本同样限制输出大小）：错误码为 `invalid_encrypted_content`，或错误信息同时包含 `encrypted content`（或 `encrypted function output content`）与“无法验证、解密、解码、`hydration failed`”之一才算命中；其他 400 原样返回。
+3. 第一次重发：错误点名的条目 id 能在请求里找到且该条确有非空密文可去时，只去掉那一条的密文；找不到或该条没有可去密文时，直接转为去掉全部密文。
+4. 第二次重发：点名剥离重发后仍是同类 400，就去掉剩余全部密文。
+5. **最多重发 2 次**。重发得到非 400 响应（如 2xx、429、5xx）时直接返回该响应，且仅在重发返回 2xx 时写入失效密文记录；没有可去掉的非空密文、去掉后 `input` 为空、或重发时传输失败，都返回手里最近一次的 400。中间的 400 不进 `wire_tap` 观测，只有最终响应照常上报。
+
+### 61.4 去除规则
+
+| 内容 | 处理 |
+|---|---|
+| `reasoning` | 去掉顶层非空 `encrypted_content`（置为 `null`）并删 `id`，缺 `summary` 数组时补 `[]`（与 `wiredisguise/item_replay.go` 对不可信密文结果一致）；没有明文摘要和内容时删除整条 |
+| `agent_message` | 删顶层 `encrypted_content` 及 `content[]` 里的密文片段，保留明文；除密文外没有剩余内容时删除整条 |
+| 工具输出 | 删顶层 `encrypted_content` 及 `output[]`、`content_items[]` 里的密文片段；整条保留，变空时 `output` 置为空字符串 |
+| `function_call` | 删顶层 `encrypted_content`；`encrypted_function_args` 列出的非空字符串参数清空并将该列表置为 `[]`，保留 `call_id`、名称和其他参数（`arguments` 无法解析为 JSON 对象时保留 `arguments` 与 `encrypted_function_args` 不改，顶层 `encrypted_content` 仍删） |
+| `compaction`、`compaction_summary`、`context_compaction` | 带非空顶层 `encrypted_content` 时删除整条 |
+| 其他类型 | 只删非空顶层 `encrypted_content` |
+
+空字符串密文或 `encrypted_function_args` 列出的参数都不是非空字符串时一律视为没有密文，不改动、不重发。不加占位说明；没有涉及的条目与字节逐字节不变。
+
+### 61.5 失效密文记录
+
+- 重发成功（2xx）后，按账号记下去掉的全部密文摘要（走到“去掉全部”时连带删除的密文摘要也会一并记下 1 小时），之后的请求提前去掉。只存摘要，不存也不打印正文或密文。按账号隔离，会话回到原账号时原密文不会被误删。
+- 1 小时过期；最多 256 个账号，每个账号最多 2048 条。超过每账号 2048 条上限时，旧摘要会被挤出，后续每轮若仍携带它可能多一次重发。
+- **只在本节点内存里**，不跨节点同步。换节点或重启后，最多多一次“失败再重发”，不影响正确性。
+
+### 61.6 限制与代价
+
+- **仅 HTTP**：WebSocket 不处理；HTTP 200 之后在流里才报出的同类错误也不处理。
+- **去掉的内容无法恢复**：没有旧账号的密钥，正文找不回来；压缩记录被删时，模型可能忘记部分早期内容。
+- 走到“去掉全部”时无法判断哪几段仍有效，可能连带删掉少量有效密文，且重发成功后这些密文摘要也会在本节点被记住 1 小时。
+- 触发整流的请求会多等 1 至 2 次上游往返。
+- 中间的 400 不进观测，最终响应照常上报，整流成功的请求在使用记录里是一次普通的 200。每次整流由传输桥向 stderr 记一行日志（仅含账号 id、阶段 `remembered`/`targeted`/`full` 和去掉的条数，不含正文、密文或条目 id）；线上宿主按 Debug 级别转发桥日志，默认看不到。
+
+### 61.7 兼容与回退
+
+- 没有数据库迁移，不新增宿主权限或用户权限，`hostCompat`（`>=0.3.21 <0.4.0`）与 `hostUICompat`（`"^4.0"`）不变。
+- 需要停用时关闭开关即可，不用回退版本。
+- 退回 0.8.11 或更早之前，如果保存过插件设置，要先从设置里去掉 `encrypted_rectify_enabled`：旧版本不认识这个键，会拒绝整份设置（`unknown`）。

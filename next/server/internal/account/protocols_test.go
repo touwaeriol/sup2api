@@ -741,7 +741,7 @@ func TestGroupSnapshotProtocolRules(t *testing.T) {
 		map[string]any{"models": []any{"gpt-5.6"}, "protocols": []any{"openai.chat"}},
 		map[string]any{"models": []any{"*"}, "protocols": []any{"anthropic.messages"}}}})
 
-	snap, err := readGroupSnap(store.G(ctx, e.db.Gorm), group)
+	snap, err := readGroupSnap(store.G(ctx, e.db.Gorm), e.gen, group)
 	require.NoError(t, err)
 	rules := map[int64]*core.ProtocolRules{}
 	for _, r := range snap.refs {
@@ -957,4 +957,125 @@ func TestAccountRuleOneMovesDeclaredExtras(t *testing.T) {
 	require.Equal(t, []any{}, data(out)["protocols"])
 	require.Equal(t, []any{"openai.chat"}, data(out)["extra_protocols"])
 	require.False(t, opened(), "unticked: closed, nothing carries it back")
+}
+
+// A setting an account type declares as a protocol switch closes the
+// protocol when it is false, whatever the plugin and the field are called,
+// while the generation protocol stays open, across the account view, the
+// directory snapshots, the group counts and the converting accounts.
+func TestAccountProtocolSwitch(t *testing.T) {
+	for _, tc := range []struct{ plugin, typ, field string }{
+		{"anthropic", "apikey", "count_tokens"},
+		{"relay", "relay_key", "forward_counts"},
+	} {
+		t.Run(tc.plugin, func(t *testing.T) { testProtocolSwitch(t, tc.plugin, tc.typ, tc.field) })
+	}
+}
+
+const countTokens = "anthropic.count_tokens"
+
+func testProtocolSwitch(t *testing.T, plugin, typ, field string) {
+	e := setup(t)
+	ctx := context.Background()
+	group := testutil.InsertGroup(t, e.db, "count-switch")
+
+	create := func(name string, creds map[string]any) (int64, map[string]any) {
+		creds["api_key"] = "sk-good-key-123"
+		code, out := e.do("POST", "/accounts", map[string]any{"name": name, "plugin_key": plugin, "type": typ,
+			"group_ids": []int64{group}, "credentials": creds, "extra_protocols": []string{"openai.chat"}})
+		require.Equal(t, 201, code, fmt.Sprint(out))
+		return int64(data(out)["id"].(float64)), data(out)
+	}
+	served := func(d map[string]any) []string {
+		var out []string
+		for _, item := range d["served_protocols"].([]any) {
+			out = append(out, item.(map[string]any)["protocol"].(string))
+		}
+		return out
+	}
+	// closed is what the scheduler sees: the group's snapshot, the account's.
+	closed := func(id int64) bool {
+		t.Helper()
+		refs, err := e.svc.Candidates(ctx, group, nil)
+		require.NoError(t, err)
+		i := slices.IndexFunc(refs, func(r core.AccountRef) bool { return r.ID == id })
+		require.GreaterOrEqual(t, i, 0)
+		acc, err := e.svc.Load(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, acc.ProtocolRules, refs[i].ProtocolRules)
+		_, ok := refs[i].ProtocolRules.Serves("claude-sonnet-4-6", "anthropic.messages", false)
+		require.True(t, ok)
+		reason, ok := refs[i].ProtocolRules.Serves("claude-sonnet-4-6", countTokens, false)
+		require.Equal(t, !ok, reason == core.SchedProtocolClosed)
+		return !ok
+	}
+	counted := func() int {
+		gp, err := e.svc.GroupServedProtocols(ctx, []int64{group})
+		require.NoError(t, err)
+		i := slices.IndexFunc(gp[group], func(p core.GroupServedProtocol) bool { return p.Protocol == countTokens })
+		if i < 0 {
+			return 0
+		}
+		return gp[group][i].Accounts
+	}
+
+	offID, off := create("off", map[string]any{field: false})
+	onID, on := create("on", map[string]any{field: true})
+	absentID, absent := create("absent", map[string]any{})
+	require.NotContains(t, served(off), countTokens)
+	require.Contains(t, served(off), "anthropic.messages")
+	require.Contains(t, served(on), countTokens)
+	require.Contains(t, served(absent), countTokens)
+	require.Equal(t, []bool{true, false, false}, []bool{closed(offID), closed(onID), closed(absentID)})
+	require.Equal(t, 2, counted())
+
+	// The accounts of a protocol are judged by the same binding.
+	var rows []convertingRow
+	require.NoError(t, convertingAccounts(store.G(ctx, e.db.Gorm), e.gen).Find(&rows).Error)
+	require.Len(t, rows, 3)
+	for _, r := range rows {
+		require.Equal(t, r.ID == offID, slices.Contains(r.binding(e.gen).closed, countTokens))
+		if r.ID == absentID {
+			require.Nil(t, r.Settings, "an account without a switch sends no settings")
+		}
+	}
+
+	// Turning it back on drops the snapshots at once.
+	code, out := e.do("PATCH", fmt.Sprintf("/accounts/%d", offID), map[string]any{
+		"credentials": map[string]any{"api_key": "****", field: true}})
+	require.Equal(t, 200, code, fmt.Sprint(out))
+	require.Contains(t, served(data(out)), countTokens)
+	require.False(t, closed(offID))
+	require.Equal(t, 3, counted())
+}
+
+// The cached snapshots follow the declaration of the plugin generation: a
+// plugin that starts (or stops) declaring a switch changes what its accounts
+// serve at once, without the accounts being saved again.
+func TestProtocolSwitchFollowsGeneration(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	group := testutil.InsertGroup(t, e.db, "switch-generation")
+	declaring, silent := e.gen, testGen(e.plat)
+	silent.types[0].Type.Platforms[0].ProtocolSwitches = nil
+	e.reg.publish(silent)
+	code, out := e.do("POST", "/accounts", map[string]any{"name": "off", "plugin_key": "anthropic", "type": "apikey",
+		"group_ids": []int64{group}, "credentials": map[string]any{"api_key": "sk-good-key-123", "count_tokens": false}})
+	require.Equal(t, 201, code, fmt.Sprint(out))
+	id := int64(data(out)["id"].(float64))
+	serves := func() []bool {
+		refs, err := e.svc.Candidates(ctx, group, nil)
+		require.NoError(t, err)
+		require.Len(t, refs, 1)
+		acc, err := e.svc.Load(ctx, id)
+		require.NoError(t, err)
+		_, group := refs[0].ProtocolRules.Serves("m", countTokens, false)
+		_, account := acc.ProtocolRules.Serves("m", countTokens, false)
+		return []bool{group, account}
+	}
+	require.Equal(t, []bool{true, true}, serves())
+	e.reg.publish(declaring)
+	require.Equal(t, []bool{false, false}, serves())
+	e.reg.publish(silent)
+	require.Equal(t, []bool{true, true}, serves())
 }

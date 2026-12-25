@@ -45,7 +45,7 @@ CCGateway 插件（Claude Code 托管账号、它的 companions 与 `cli-reverse
 ### 核心（`next/server`）
 
 - HTTP 用 Gin（`internal/httpapi`）。控制台接口在 `/api/v1`，网关在 `/v1` 等平台声明的端点，插件路由在 `/api/v1/p/:key/*`。路由用 `r.Public` / `r.Self` / `r.Perm` / `r.PermAny` / `r.PermScoped` 注册，启动时 `httpapi.CheckRoutes` 自检路由表（CONTRACTS §3.3）。
-- 模块化单体：`internal/` 下每个业务模块（`iam`、`authz`、`apikey`、`group`、`account`、`billing`、`usage`、`gateway`、`plugin`、`event`、`job`、`task`、`cluster` 等）只暴露构造函数、实现 `core` 接口的类型和 `RegisterRoutes`。**模块之间只通过 `internal/core` 里的接口依赖**，不 import 别人的包（`core`、`store`、`httpapi`、`config`、`testutil`，以及 Redis 限流工具包 `ratelimit`（`Minute` 窗口、`Lockout` 失败或次数锁定）、请求路径的缓存组件 `snapshot`（过期先用旧值后台刷新、单飞、失效后同步重读，CONTRACTS §167）除外），组装在 `internal/app`（CONTRACTS §1）。`core` 自己不 import `store`（gormguard `[core-store]`）。
+- 模块化单体：`internal/` 下每个业务模块（`iam`、`authz`、`apikey`、`group`、`account`、`billing`、`usage`、`gateway`、`plugin`、`event`、`job`、`task`、`cluster` 等）只暴露构造函数、实现 `core` 接口的类型和 `RegisterRoutes`。**模块之间只通过 `internal/core` 里的接口依赖**，不 import 别人的包（`core`、`store`、`httpapi`、`config`、`testutil`，以及 Redis 限流工具包 `ratelimit`（`Minute` 窗口、`Lockout` 失败或次数锁定）、请求路径的缓存组件 `snapshot`（`Map`/`Value`：过期先用旧值后台刷新、单飞、失效后同步重读；`Shared`：同节点的请求共用 Redis 实时状态的批量读取，最多旧 200 毫秒，过期必等新值，CONTRACTS §167）除外），组装在 `internal/app`（CONTRACTS §1）。`core` 自己不 import `store`（gormguard `[core-store]`）。
 - 改 `CONTRACTS.md`、`sdk/proto`、`sdk/manifest`、`server/internal/core`、核心迁移，属于改契约，要在交付说明里写清楚并同步文档。
 
 ### 数据库：PostgreSQL 16 + GORM
@@ -97,7 +97,7 @@ CCGateway 插件（Claude Code 托管账号、它的 companions 与 `cli-reverse
 ### 前端（`next/web`）
 
 - 控制台构建产物输出到 `server/web/dist`，由核心用 `embed` 嵌入。`server/web/dist/index.html` 是被跟踪的占位文件，本地 `npm run build` 会覆盖它，**提交前 `git checkout` 还原**。
-- 插件的原生界面在各插件的 `ui/native/`，依赖 `@sub2api/ui`、`@sub2api/host`。改这三个包的公开接口要同步升级它们的版本（目前 4.4.0，`HOST_UI_VERSION`；带原生界面的插件声明 `hostUICompat: "^4.0"`，用到 4.1–4.4 新增接口的声明 `"^4.1"`、`"^4.2"`、`"^4.3"`、`"^4.4"`；4.3 是 `STabs #end`、`SAutoRefresh button`，4.4 是 `useUrlState` 与 `useList(..., { url })`（表格筛选与分页 URL 同步，CONTRACTS §23.8、§173））和 CONTRACTS §23、`web/packages/ui/README.md`。表单用 `@sub2api/ui` 的 `useForm`/`SForm`、`createApiKeyForm`、`usePluginSettings` 等写成代码，多个标签页一次请求保存的编辑弹窗用 `STabbedForm`/`useTabbedForm`（CONTRACTS §23.6；账号、账号分组、用户分组的编辑器都用它），测试辅助在 `@sub2api/ui/testing`（只能在 spec 里引用）。
+- 插件的原生界面在各插件的 `ui/native/`，依赖 `@sub2api/ui`、`@sub2api/host`。改这三个包的公开接口要同步升级它们的版本（目前 4.6.0，`HOST_UI_VERSION`；带原生界面的插件声明 `hostUICompat: "^4.0"`，用到 4.1–4.6 新增接口的声明 `"^4.1"` 到 `"^4.6"`；4.3 是 `STabs #end`、`SAutoRefresh button`，4.4 是 `useUrlState` 与 `useList(..., { url })`（表格筛选与分页 URL 同步，CONTRACTS §23.8、§173），4.5 是 `ui.accountActions[].component`（§174），4.6 是 `createApiKeyForm` 的 `countTokens` 与 `defaultOn`（§176））和 CONTRACTS §23、`web/packages/ui/README.md`。表单用 `@sub2api/ui` 的 `useForm`/`SForm`、`createApiKeyForm`、`usePluginSettings` 等写成代码，多个标签页一次请求保存的编辑弹窗用 `STabbedForm`/`useTabbedForm`（CONTRACTS §23.6；账号、账号分组、用户分组的编辑器都用它），测试辅助在 `@sub2api/ui/testing`（只能在 spec 里引用）。
 - 插件 UI 与控制台的写法约定见 CONTRACTS §23.4：用 `@sub2api/ui` 组件，不用控制台全局类和 Tailwind 工具类，颜色只用契约里的 8 个 CSS 变量，操作按钮写文字，私有样式以插件 key 为前缀，接口走 `host.api` / `host.pluginApi`（原始字节类请求用 `fetchWithSession`）。
 
 ## 开发规则

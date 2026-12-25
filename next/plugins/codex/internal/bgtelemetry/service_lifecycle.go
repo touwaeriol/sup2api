@@ -14,18 +14,6 @@ import (
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk"
 )
 
-// BackfillReasoningContext splices missing cached reasoning.encrypted_content blocks into rawBody
-// using pre-scanned missingCalls and missingMsgs targets without re-scanning rawBody ([P1-3]).
-func (s *Service) BackfillReasoningContext(
-	ctx context.Context,
-	rawBody []byte,
-	accountID int64,
-	logicalThreadID string,
-	missingCalls, missingMsgs []string,
-) []byte {
-	return s.stateMgr.BackfillReasoningContext(ctx, rawBody, accountID, logicalThreadID, missingCalls, missingMsgs)
-}
-
 // SyncActiveTurn updates post-rewrite model, service_tier, effort, summary, and request_kind,
 // strictly isolating AuxHelper requests from main conversation L1 thr:meta and fallback TurnRecords ([P1-3]).
 func (s *Service) SyncActiveTurn(
@@ -40,7 +28,7 @@ func (s *Service) SyncActiveTurn(
 	if isAux && cleanFinalThr != "" {
 		metaThreadID = cleanFinalThr
 	}
-	if accountID <= 0 || metaThreadID == "" || isProbeOrTestRequestKind(reqKind) {
+	if accountID <= 0 || metaThreadID == "" || isTestRequestKind(reqKind) {
 		return
 	}
 	s.turns.SyncFields(accountID, metaThreadID, cleanFinalThr, cleanFinalTurn, model, serviceTier, effort, summary, reqKind, isAux)
@@ -220,6 +208,7 @@ func (s *Service) NotifyAccountChanged(ctx context.Context, accountID int64, cre
 		oldPersona = snap.Persona
 	}
 	s.stateMgr.PurgeAccountRuntimeState(ctx, accountID)
+	s.ingest.ResetAccountFallback(accountID)
 	_, _ = s.auth.MutateClientState(ctx, accountID, simstate.BroadcastEventClientStateSync, func(cur *ClientState, exists bool) bool {
 		if !exists {
 			return false

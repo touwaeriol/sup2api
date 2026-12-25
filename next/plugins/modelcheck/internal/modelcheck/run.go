@@ -63,13 +63,10 @@ const batchKey = "batch"
 // (a manual re-check, the periodic batch) while its verifications go on.
 const pollInterval = 3 * time.Second
 
-// runWindow is how long before its deadline a run stops starting
-// verifications: the longest one takes, so that one started in time is
-// never cut by the run's end. A verification sends its probes at once and
-// replenishes missing slots up to ikale.MaxRetries waves (each wave at most
-// probeTimeoutMax), plus a minute for the analysis and probeStoreMargin to
-// store it. The run then continues in a new run (ContinueAfter) with the
-// pairs left running.
+// runWindow is how long before its deadline a run stops starting new
+// verifications so in-flight work finishes cleanly before taskTimeout and
+// remaining running pairs hand off via ContinueAfter (any verification queued
+// behind an active same-account probe also exits early via runEnding).
 const runWindow = (1+ikale.MaxRetries)*probeTimeoutMax + time.Minute + probeStoreMargin
 
 // enqueue marks the pairs running and queues the JobManual run that
@@ -120,15 +117,16 @@ func (p *Plugin) runPeriodic(ctx context.Context, _ pluginsdk.JobRun) (pluginsdk
 	return pluginsdk.JobResult{Count: n, Message: fmt.Sprintf("queued %d verification(s)", n)}, nil
 }
 
-// runManual verifies every pair in the running state, each on its own
-// goroutine as soon as it is seen, none waiting for another (the models of
-// an account too); the run's arguments are ignored (a 0.1.0 run names one
-// pair, which is running too). While verifications go on it looks for
-// newly marked pairs every pollInterval; it ends once none is in flight
-// and none is left. runWindow before its deadline it stops starting
-// verifications and, once those in flight are done, continues in a new
-// run. A verdict that cannot be stored leaves its pair running and fails
-// the run once the rest is done, so the retry verifies only what is left.
+// runManual verifies every pair in the running state: different accounts run
+// concurrently while probes targeting the same account_id are serialized so
+// at most one upstream probe is in flight per account at any moment; the run's
+// arguments are ignored (a 0.1.0 run names one pair, which is running too).
+// While verifications go on it looks for newly marked pairs every
+// pollInterval; it ends once none is in flight and none is left. runWindow
+// before its deadline it stops starting verifications and, once those in
+// flight are done, continues in a new run. A verdict that cannot be stored
+// leaves its pair running and fails the run once the rest is done, so the
+// retry verifies only what is left.
 func (p *Plugin) runManual(ctx context.Context, _ pluginsdk.JobRun) (pluginsdk.JobResult, error) {
 	s, err := p.store(ctx)
 	if err != nil {
@@ -151,7 +149,7 @@ func (p *Plugin) runManual(ctx context.Context, _ pluginsdk.JobRun) (pluginsdk.J
 			b, err := p.nextBatch(ctx, s, skip(f.mark()))
 			if b != nil {
 				for _, k := range b.keys {
-					f.start(k, func() { p.verifyOne(ctx, b, k, t) })
+					f.start(k, func() { p.verifyOne(ctx, stopAt, b, k, t) })
 				}
 				continue // look again at once: nothing new is the usual answer
 			}
@@ -300,8 +298,8 @@ func (p *Plugin) nextBatch(ctx context.Context, s store, skip func(pairKey) bool
 }
 
 // verifyOne verifies pair k of the batch and counts it.
-func (p *Plugin) verifyOne(ctx context.Context, b *batch, k pairKey, t *tally) {
-	state, err := p.verifyPair(ctx, b, k)
+func (p *Plugin) verifyOne(ctx context.Context, stopAt time.Time, b *batch, k pairKey, t *tally) {
+	state, err := p.verifyPairAt(ctx, stopAt, b, k)
 	if err != nil {
 		p.log.Warn("modelcheck: store a verification failed", "account_id", k.AccountID, "model", k.Model, "error", err.Error())
 	}
@@ -380,6 +378,10 @@ const (
 // stateSkipped returned. It returns the state stored; an error means
 // nothing was stored.
 func (p *Plugin) verifyPair(ctx context.Context, b *batch, k pairKey) (string, error) {
+	return p.verifyPairAt(ctx, time.Time{}, b, k)
+}
+
+func (p *Plugin) verifyPairAt(ctx context.Context, stopAt time.Time, b *batch, k pairKey) (string, error) {
 	acct := b.cat.byID[k.AccountID]
 	if acct != nil && !b.cfg.Verifies(acct.GetStatus()) {
 		return stateSkipped, b.s.setError(ctx, k, "skipped: the account is "+acct.GetStatus())
@@ -393,11 +395,11 @@ func (p *Plugin) verifyPair(ctx context.Context, b *batch, k pairKey) (string, e
 		// The configuration or the account changed since it was queued.
 		return model.StateError, b.s.setError(ctx, k, "no longer verified by the configuration")
 	}
-	done := p.verify(ctx, mt, k.AccountID)
+	done := p.verifyAt(ctx, stopAt, mt, k.AccountID)
 	// The verdict is stored even when the run's context ends meanwhile.
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	if done.result.State == model.StateError && runEnding(ctx) {
+	if done.cut || (done.result.State == model.StateError && runEnding(ctx)) {
 		// Cut by the run's end, not failed: its probes go into the history
 		// and the pair stays running, verified again by the next run.
 		if done.run != nil {
@@ -426,6 +428,7 @@ type verification struct {
 	result model.Result
 	run    *model.Run
 	trace  *verifier.Trace
+	cut    bool
 }
 
 // runSummary is the verdict of a run of the history (model.Run.Summary).
@@ -440,11 +443,56 @@ type runSummary struct {
 	Message           string               `json:"message"`
 }
 
-// verify runs the verifier of mt on the account. The result keeps the
-// columns of the rounds of 0.3.0–0.3.3 as one round: rounds_planned 1,
-// rounds_completed 1 when the answers were ranked; the votes columns stay
-// 0 (nothing reads them).
+// accountGate serializes verifications and probes targeting one account_id so
+// at most one ProbeAccountModel call is in flight per account while different
+// accounts run concurrently.
+type accountGate struct {
+	sem  chan struct{}
+	refs int
+}
+
+func (p *Plugin) acquireAccount(ctx context.Context, accountID int64) (func(), error) {
+	p.gateMu.Lock()
+	g := p.gates[accountID]
+	if g == nil {
+		g = &accountGate{sem: make(chan struct{}, 1)}
+		p.gates[accountID] = g
+	}
+	g.refs++
+	p.gateMu.Unlock()
+
+	releaseRef := func() {
+		p.gateMu.Lock()
+		g.refs--
+		if g.refs == 0 {
+			delete(p.gates, accountID)
+		}
+		p.gateMu.Unlock()
+	}
+
+	select {
+	case g.sem <- struct{}{}:
+		return func() {
+			<-g.sem
+			releaseRef()
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
+}
+
+// verify runs the verifier of mt on the account. Verifications targeting the
+// same accountID are serialized per account (and probes within one Verify call
+// are also gated) so at most one upstream ProbeAccountModel request is ever in
+// flight per account. The result keeps the columns of the rounds of 0.3.0–0.3.3
+// as one round: rounds_planned 1, rounds_completed 1 when the answers were
+// ranked; the votes columns stay 0 (nothing reads them).
 func (p *Plugin) verify(ctx context.Context, mt rules.ModelTarget, accountID int64) verification {
+	return p.verifyAt(ctx, time.Time{}, mt, accountID)
+}
+
+func (p *Plugin) verifyAt(ctx context.Context, stopAt time.Time, mt rules.ModelTarget, accountID int64) verification {
 	now := p.now().UTC()
 	r := model.Result{AccountID: accountID, Model: mt.Model, Verifier: mt.Verifier, State: model.StateError, CheckedAt: &now}
 	v, err := p.verifiers.Get(mt.Verifier)
@@ -452,17 +500,35 @@ func (p *Plugin) verify(ctx context.Context, mt rules.ModelTarget, accountID int
 		r.Message = err.Error()
 		return verification{result: r}
 	}
-	var mu sync.Mutex // the probes run at once
+	releaseAcct, err := p.acquireAccount(ctx, accountID)
+	if err != nil {
+		r.Message = err.Error()
+		return verification{result: r}
+	}
+	defer releaseAcct()
+	if due(stopAt) || runEnding(ctx) {
+		r.Message = context.DeadlineExceeded.Error()
+		return verification{result: r, cut: true}
+	}
+	checkedAt := p.now().UTC()
+	r.CheckedAt = &checkedAt
+
+	probeGate := make(chan struct{}, 1)
 	var protocol string
 	probe := func(ctx context.Context, prompt string) (verifier.Answer, error) {
+		select {
+		case probeGate <- struct{}{}:
+		case <-ctx.Done():
+			return verifier.Answer{}, ctx.Err()
+		}
+		defer func() { <-probeGate }()
+
 		resp, err := pluginsdk.ProbeAccountModel(ctx, p.host, probeRequest(accountID, mt.Model, prompt, probeTimeout(ctx, time.Now())))
 		if err != nil {
 			return verifier.Answer{}, probeCallError(err)
 		}
 		if resp.GetProtocol() != "" {
-			mu.Lock()
 			protocol = resp.GetProtocol()
-			mu.Unlock()
 		}
 		ans := answerOf(resp)
 		if !resp.GetOk() {

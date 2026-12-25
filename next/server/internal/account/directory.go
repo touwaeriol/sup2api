@@ -37,7 +37,12 @@ func (s *Service) Candidates(ctx context.Context, groupID int64, types []core.Ac
 			out = append(out, *r)
 		}
 	}
-	cooling, err := s.coolingDown(ctx, out)
+	cooling, err := s.coolingDown(ctx, out, s.cooldowns.Get)
+	if err == nil && len(cooling) > 0 && !slices.Contains(cooling, false) {
+		// Another node may have just ended one of them: only what cools down
+		// now leaves the request without an account.
+		cooling, err = s.coolingDown(ctx, out, s.cooldowns.Fresh)
+	}
 	if err != nil {
 		// Serving a cooling account is better than serving nothing; the
 		// gateway will classify the upstream error again.
@@ -49,7 +54,7 @@ func (s *Service) Candidates(ctx context.Context, groupID int64, types []core.Ac
 	}
 	kept := out[:0]
 	for i, r := range out {
-		if cooling[i].Val() == 0 {
+		if !cooling[i] {
 			kept = append(kept, r)
 		}
 	}
@@ -76,12 +81,12 @@ func (s *Service) Resting(ctx context.Context, groupID int64, types []core.Accou
 			live = append(live, *r)
 		}
 	}
-	cooling, err := s.coolingDown(ctx, live)
+	cooling, err := s.coolingDown(ctx, live, s.cooldowns.Get)
 	if err != nil {
 		return nil, err
 	}
 	for i := range cooling {
-		if cooling[i].Val() != 0 {
+		if cooling[i] {
 			out = append(out, live[i])
 		}
 	}
@@ -101,21 +106,54 @@ func ofTypes(r *core.AccountRef, types []core.AccountTypeKey) bool {
 	return len(types) == 0 || slices.Contains(types, core.AccountTypeKey{PluginKey: r.PluginKey, Type: r.Type})
 }
 
-// coolingDown reads in one pipeline whether each of refs has a cooldown
-// (Val() != 0); nil when there is nothing to read.
-func (s *Service) coolingDown(ctx context.Context, refs []core.AccountRef) ([]*redis.IntCmd, error) {
+// coolingDown reports whether each of refs has a cooldown, by the ends read
+// returns; nil when there is nothing to read.
+func (s *Service) coolingDown(ctx context.Context, refs []core.AccountRef, read func(context.Context, []int64) ([]time.Time, error)) ([]bool, error) {
 	if len(refs) == 0 || s.d.Redis == nil {
 		return nil, nil
 	}
-	pipe := s.d.Redis.Pipeline()
-	cmds := make([]*redis.IntCmd, len(refs))
+	ids := make([]int64, len(refs))
 	for i := range refs {
-		cmds[i] = pipe.Exists(ctx, cooldownKey(refs[i].ID))
+		ids[i] = refs[i].ID
+	}
+	until, err := read(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	out := make([]bool, len(until))
+	for i := range until {
+		out[i] = now.Before(until[i])
+	}
+	return out, nil
+}
+
+// endlessCooldown stands for the end of a cooldown without one.
+const endlessCooldown = 100 * 365 * 24 * time.Hour
+
+// readCooldowns reads in one pipeline until when each of ids cools down, on
+// this node's clock; zero without a cooldown. An end, unlike a yes or no,
+// stays right while the answer is shared.
+func (s *Service) readCooldowns(ctx context.Context, ids []int64) ([]time.Time, error) {
+	began := time.Now()
+	pipe := s.d.Redis.Pipeline()
+	cmds := make([]*redis.DurationCmd, len(ids))
+	for i, id := range ids {
+		cmds[i] = pipe.PTTL(ctx, cooldownKey(id))
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		return nil, err
 	}
-	return cmds, nil
+	out := make([]time.Time, len(ids))
+	for i, cmd := range cmds {
+		switch ttl := cmd.Val(); {
+		case ttl == -1: // the key has no expiry
+			out[i] = began.Add(endlessCooldown)
+		case ttl > 0:
+			out[i] = began.Add(ttl)
+		}
+	}
+	return out, nil
 }
 
 // GroupHasType reports whether the group holds an account of one of types,
@@ -204,9 +242,11 @@ func (g groupSnap) holds(id int64) bool {
 
 // readGroupSnap reads the group's snapshot: its schedulable accounts in
 // scheduling order, the active ones and those under a timed automatic
-// disable with its release time. A node's first read of the group runs it
-// on a gateway request: its rows are scanned by position.
-func readGroupSnap(db *gorm.DB, groupID int64) (groupSnap, error) {
+// disable with its release time. Their protocol rules are those of plugin
+// generation g; a later one drops the snapshot (pluginsChanged). A node's
+// first read of the group runs it on a gateway request: its rows are scanned
+// by position.
+func readGroupSnap(db *gorm.DB, g core.Generation, groupID int64) (groupSnap, error) {
 	snap := groupSnap{refs: []core.AccountRef{}}
 	// The columns that are no field of an AccountRef. Every row replaces
 	// them, so one set serves the whole read instead of one per row.
@@ -216,13 +256,13 @@ func readGroupSnap(db *gorm.DB, groupID int64) (groupSnap, error) {
 		until           *time.Time
 		// The protocol binding: NULL in each column for an account without
 		// one, which is then neither transferred nor parsed.
-		protocols, extra []string
-		modelProtocols   []byte
+		protocols, extra         []string
+		modelProtocols, switches []byte
 	}
 	err := store.EachRow(db.Table("accounts a").Select(`a.id, a.name, a.plugin_key, a.type, a.priority, a.weight,
 			a.max_concurrency, a.proxy_id, a.models, a.model_mapping, a.rpm_limit, a.tpm_limit, a.spm_limit, a.spm_window_seconds, a.model_limits, a.environment,
 			COALESCE(a.conversion_loss_policy, ''), CASE WHEN a.status = 'auto_disabled' THEN a.auto_disabled_until END,
-			a.protocols, NULLIF(a.extra_protocols, '{}'), NULLIF(a.model_protocols, '[]'::jsonb)`).
+			a.protocols, NULLIF(a.extra_protocols, '{}'), NULLIF(a.model_protocols, '[]'::jsonb), `+switchSettings, switchFields(g)).
 		Joins("JOIN account_groups ag ON ag.account_id = a.id").
 		Where(`ag.group_id = ? AND a.deleted_at IS NULL AND a.schedulable
 			AND (a.status = 'active' OR a.status = 'auto_disabled' AND a.auto_disabled_until IS NOT NULL)`, groupID).
@@ -230,7 +270,7 @@ func readGroupSnap(db *gorm.DB, groupID int64) (groupSnap, error) {
 		var a core.AccountRef
 		if err := rows.Scan(&a.ID, &a.Name, &a.PluginKey, &a.Type, &a.Priority, &a.Weight, &a.MaxConcurrency, &a.ProxyID,
 			(*store.Strings)(&a.Models), &col.mapping, &a.RPMLimit, &a.TPMLimit, &a.SPMLimit, &a.SPMWindowSeconds, &col.limits, &col.env, &a.ConversionLossPolicy, &col.until,
-			(*store.Strings)(&col.protocols), (*store.Strings)(&col.extra), &col.modelProtocols); err != nil {
+			(*store.Strings)(&col.protocols), (*store.Strings)(&col.extra), &col.modelProtocols, &col.switches); err != nil {
 			return err
 		}
 		if len(col.mapping) > 0 {
@@ -243,7 +283,8 @@ func readGroupSnap(db *gorm.DB, groupID int64) (groupSnap, error) {
 			snap.releases[a.ID] = *col.until
 		}
 		a.ModelLimits, a.Environment = parseModelLimits(col.limits), col.env.V
-		a.ProtocolRules = core.NewProtocolRules(col.protocols, col.extra, parseModelProtocols(col.modelProtocols))
+		a.ProtocolRules = BindingColumns{PluginKey: a.PluginKey, Type: a.Type, Protocols: col.protocols, ExtraProtocols: col.extra,
+			ModelProtocols: col.modelProtocols, Settings: col.switches}.binding(g).compile()
 		snap.refs = append(snap.refs, a)
 		return nil
 	})
@@ -279,6 +320,7 @@ func (s *Service) readAccount(ctx context.Context, id int64) (*core.Account, err
 		return nil, err
 	}
 	acc := a.coreAccount(plain)
+	acc.ProtocolRules = a.protocolBinding(s.gen()).compile()
 	return &acc, nil
 }
 
@@ -347,13 +389,17 @@ func (s *Service) liveRow(ctx context.Context, id int64) (*row, error) {
 	return scanRow(selectRows(store.G(ctx, s.d.DB.Gorm)).Where("a.id = ? AND a.deleted_at IS NULL", id).Row())
 }
 
-// IsCoolingDown reports whether the account has an active cooldown.
+// IsCoolingDown implements core.AccountDirectory. The next Candidates sees
+// what it read.
 func (s *Service) IsCoolingDown(ctx context.Context, id int64) (bool, error) {
 	if s.d.Redis == nil {
 		return false, nil
 	}
-	n, err := s.d.Redis.Exists(ctx, cooldownKey(id)).Result()
-	return n > 0, err
+	until, err := s.cooldowns.Fresh(ctx, []int64{id})
+	if err != nil {
+		return false, err
+	}
+	return time.Now().Before(until[0]), nil
 }
 
 // SetCooldown excludes the account from scheduling until the given time. The
@@ -373,6 +419,7 @@ func (s *Service) SetCooldown(ctx context.Context, id int64, until time.Time, re
 		return nil
 	}
 	first, err := extendCooldown.Run(ctx, s.d.Redis, []string{cooldownKey(id)}, until.UnixMilli(), reason).Int()
+	s.cooldowns.Invalidate(id) // on an error too: the write may have landed
 	if err != nil {
 		return err
 	}

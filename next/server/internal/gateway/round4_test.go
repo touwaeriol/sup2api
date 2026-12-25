@@ -372,7 +372,7 @@ func TestGatewaySettingsAPI(t *testing.T) {
 	}
 	if store.v == nil || !reflect.DeepEqual(*store.v, GatewaySettings{MaxAttempts: 5, PlatformCallTimeoutMs: 2000, DefaultHookTimeoutMs: 800,
 		PlatformHotpathTimeoutMs: 300, QueueStickyMaxWaiting: 8, QueueStickyWaitSeconds: 120,
-		QueueFallbackMaxWaiting: 100, QueueFallbackWaitSecond: 30, MediaDownloadMaxMB: 64, MaxRequestBodyMB: 128}) || store.by != 7 {
+		MediaDownloadMaxMB: 64, MaxRequestBodyMB: 128}) || store.by != 7 {
 		t.Fatalf("stored %+v by %d", store.v, store.by)
 	}
 	if _, cached := g.settings.snap.Peek(); cached {

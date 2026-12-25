@@ -17,6 +17,7 @@ use super::{
     full_body, redact_url_userinfo, sanitize_bridge_error_ascii, BoxBody, BridgeState,
     HEADER_BRIDGE_RESP, HEADER_BRIDGE_TOKEN, LOCAL_CAPACITY_PREFIX, MAX_WS_RELAYS,
 };
+use crate::encrypted_rectify;
 use crate::http_client::{response_headers_vec, HttpRequestSpec, HttpResponseMeta};
 use crate::sse_terminal::{spawn_sse_tail_drain, SseTerminal, SSE_TAIL_DRAIN_MAX_BYTES};
 use crate::turn_anchor::is_codex_responses_endpoint;
@@ -363,6 +364,7 @@ async fn proxy_http_inner(
     req: Request<Incoming>,
 ) -> Result<Response<BoxBody>, (StatusCode, String)> {
     let raw_spec: HttpRequestSpec = decode_meta(&req).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let rectify_enabled = encrypted_rectify::is_rectify_enabled(&raw_spec.headers);
     let (spec, obs_ctx) = build_bridge_request_spec(raw_spec, true);
     let is_codex_post = spec.method.trim().eq_ignore_ascii_case("POST")
         && url::Url::parse(&spec.url).is_ok_and(|u| is_codex_responses_endpoint(&u));
@@ -373,7 +375,16 @@ async fn proxy_http_inner(
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("read body: {e}")))?;
 
     let started_at = std::time::Instant::now();
-    let upstream_resp = match state.pool.execute(&spec, collected.to_bytes()).await {
+    let upstream_resp = match encrypted_rectify::execute(
+        &state.pool,
+        &state.rectify_memory,
+        &spec,
+        collected.to_bytes(),
+        rectify_enabled && is_codex_post,
+        obs_ctx.account_id,
+    )
+    .await
+    {
         Ok(resp) => resp,
         Err(e) => {
             if is_codex_post {

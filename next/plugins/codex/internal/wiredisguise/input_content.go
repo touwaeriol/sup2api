@@ -134,13 +134,17 @@ func rewriteInputElement(
 	responsesLite, emulateClient bool,
 	profile ModelProfile,
 	mappableCallIDs map[string]bool,
-) {
+) bool {
 	if role := item.Get("role"); role.Type == gjson.String && role.Str == "system" {
 		d.Replace(role, []byte(`"developer"`))
 	}
 	normTools := expandEasyInputMessageAndSanitizeContent(d, src, item, responsesLite, emulateClient, profile)
-	finalID := rewriteInputItemID(d, src, item, idx, ids, mappableCallIDs, normTools)
+	finalID, dropItem := rewriteInputItemID(d, src, item, idx, ids, mappableCallIDs, normTools)
+	if dropItem {
+		return true
+	}
 	rewriteInputPassthrough(d, item, idx, finalID, effTurnID, ids, responsesLite, mappableCallIDs)
+	return false
 }
 
 func rewriteOneInputObject(
@@ -152,11 +156,19 @@ func rewriteOneInputObject(
 	profile ModelProfile,
 	mappableCallIDs map[string]bool,
 ) []byte {
-	edited, err := jsonedit.Edit(elemSlice, func(sub *jsonedit.Doc) {
-		rewriteInputElement(sub, elemSlice, sub.Root(), idx, effTurnID, ids, responsesLite, emulateClient, profile, mappableCallIDs)
+	scrubbedSlice, dropScrubbed := preScrubInputObject(elemSlice, ids.NowMs)
+	if dropScrubbed {
+		return nil
+	}
+	var dropItem bool
+	edited, err := jsonedit.Edit(scrubbedSlice, func(sub *jsonedit.Doc) {
+		dropItem = rewriteInputElement(sub, scrubbedSlice, sub.Root(), idx, effTurnID, ids, responsesLite, emulateClient, profile, mappableCallIDs)
 	})
+	if dropItem {
+		return nil
+	}
 	if err != nil {
-		return elemSlice
+		return scrubbedSlice
 	}
 	return ensureOuterTypeAndIDFirst(edited)
 }

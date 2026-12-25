@@ -141,30 +141,69 @@ func modelProtocolsJSON(in []core.ModelProtocolRule) string { return listJSON(in
 
 // protocolBinding is what decides the protocols an account serves: its
 // model list (empty = all models), protocols (nil = all its type declares),
-// extra_protocols and model_protocols.
+// extra_protocols, model_protocols and closed, the protocols its settings
+// turn off.
 type protocolBinding struct {
 	models    []string
 	protocols []string
 	extra     []string
 	rules     []core.ModelProtocolRule
+	closed    []string
 }
 
-func (a *row) protocolBinding() protocolBinding {
-	return protocolBinding{models: a.Models, protocols: a.Protocols, extra: a.ExtraProtocols, rules: parseModelProtocols(a.ModelProtocols)}
+// BindingColumns are the columns of an account its protocol binding is made
+// of. Of the settings only the protocol switches matter (switchSettings).
+type BindingColumns struct {
+	PluginKey      string        `gorm:"column:plugin_key"`
+	Type           string        `gorm:"column:type"`
+	Models         store.Strings `gorm:"column:models"`
+	Protocols      store.Strings `gorm:"column:protocols"`
+	ExtraProtocols store.Strings `gorm:"column:extra_protocols"`
+	ModelProtocols []byte        `gorm:"column:model_protocols"`
+	Settings       []byte        `gorm:"column:settings"`
 }
 
-// savedBinding is the binding of a saved account, none for nil (a create).
+// switchSettings selects the settings of accounts a that hold a protocol
+// switch, NULL for an account that set none: its argument is
+// switchFields(g), g the generation the rows are bound with.
+const switchSettings = `(SELECT jsonb_object_agg(f, a.settings->f) FROM unnest(?::text[]) f WHERE a.settings->f IS NOT NULL)`
+
+func switchFields(g core.Generation) store.Strings {
+	return store.Strings(core.ProtocolSwitchFields(g))
+}
+
+// binding is the protocol binding of the account under generation g, whose
+// account type declares the protocols its settings turn off (nil g: none).
+// Every binding of a saved account is built here.
+func (c BindingColumns) binding(g core.Generation) protocolBinding {
+	b := protocolBinding{models: c.Models, protocols: c.Protocols, extra: c.ExtraProtocols, rules: parseModelProtocols(c.ModelProtocols)}
+	if g != nil {
+		if bt, ok := g.AccountType(c.PluginKey, c.Type); ok {
+			b.closed = bt.SwitchedOff(c.Settings)
+		}
+	}
+	return b
+}
+
+func (a *row) protocolBinding(g core.Generation) protocolBinding {
+	return BindingColumns{PluginKey: a.PluginKey, Type: a.Type, Models: a.Models, Protocols: a.Protocols,
+		ExtraProtocols: a.ExtraProtocols, ModelProtocols: a.ModelProtocols, Settings: a.Settings}.binding(g)
+}
+
+// savedBinding is what the administrator bound a saved account to, none for
+// nil (a create): the lists a request edits, without the switched off
+// protocols, which are no part of them.
 func (a *row) savedBinding() protocolBinding {
 	if a == nil {
 		return protocolBinding{}
 	}
-	return a.protocolBinding()
+	return a.protocolBinding(nil)
 }
 
 // compile is the binding as the scheduler judges it; nil when the account
-// has none of protocols, extra_protocols and model_protocols.
+// has none of protocols, extra_protocols, model_protocols and closed.
 func (b protocolBinding) compile() *core.ProtocolRules {
-	return core.NewProtocolRules(b.protocols, b.extra, b.rules)
+	return core.NewProtocolRules(b.protocols, b.extra, b.rules).Close(b.closed...)
 }
 
 // setsProtocols reports a request carrying protocols, extra_protocols or
@@ -561,8 +600,9 @@ var _ core.GroupProtocols = (*Service)(nil)
 // its type is not registered), followed by the extra protocols nothing
 // serves now (stale).
 func (s *Service) accountProtocolsView(a *row) []ServedProtocol {
+	g := s.gen()
 	bt, _ := s.accountType(a.PluginKey, a.Type)
-	b, served := a.protocolBinding(), typeProtocols(s.gen(), bt, s.d.Converters)
+	b, served := a.protocolBinding(g), typeProtocols(g, bt, s.d.Converters)
 	return append(b.servedProtocols(served), b.staleProtocols(served)...)
 }
 
@@ -579,16 +619,11 @@ func (s *Service) GroupServedProtocols(ctx context.Context, groupIDs []int64) (m
 		return out, nil
 	}
 	var members []struct {
-		GroupID        int64         `gorm:"column:group_id"`
-		PluginKey      string        `gorm:"column:plugin_key"`
-		Type           string        `gorm:"column:type"`
-		Models         store.Strings `gorm:"column:models"`
-		Protocols      store.Strings `gorm:"column:protocols"`
-		ExtraProtocols store.Strings `gorm:"column:extra_protocols"`
-		ModelProtocols []byte        `gorm:"column:model_protocols"`
+		GroupID int64 `gorm:"column:group_id"`
+		BindingColumns
 	}
 	if err := store.G(ctx, s.d.DB.Gorm).Table("accounts a").
-		Select("ag.group_id, a.plugin_key, a.type, a.models, a.protocols, a.extra_protocols, NULLIF(a.model_protocols, '[]'::jsonb) AS model_protocols").
+		Select("ag.group_id, a.plugin_key, a.type, a.models, a.protocols, a.extra_protocols, NULLIF(a.model_protocols, '[]'::jsonb) AS model_protocols, "+switchSettings+" AS settings", switchFields(g)).
 		Joins("JOIN account_groups ag ON ag.account_id = a.id").
 		Where("ag.group_id = ANY(?) AND a.deleted_at IS NULL", store.Int64s(groupIDs)).Scan(&members).Error; err != nil {
 		return nil, err
@@ -607,8 +642,7 @@ func (s *Service) GroupServedProtocols(ctx context.Context, groupIDs []int64) (m
 		if counts[m.GroupID] == nil {
 			counts[m.GroupID] = map[string]int{}
 		}
-		b := protocolBinding{models: m.Models, protocols: m.Protocols, extra: m.ExtraProtocols, rules: parseModelProtocols(m.ModelProtocols)}
-		for _, sp := range b.servedProtocols(served) {
+		for _, sp := range m.binding(g).servedProtocols(served) {
 			counts[m.GroupID][sp.Protocol]++
 		}
 	}

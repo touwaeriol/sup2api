@@ -8,6 +8,7 @@ import { setHost } from './host'
 type M = Record<string, any>
 
 const LINUX_CLI_UA = 'codex-tui/0.179.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.179.0)'
+const DEBIAN_CLI_UA = 'codex-tui/0.179.0 (Debian 13.0.0; x86_64) xterm-256color (codex-tui; 0.179.0)'
 const MAC_DESKTOP_UA = 'Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)'
 const WIN_DESKTOP_UA = 'Codex Desktop/0.179.0 (Windows 10.0.26100; x86_64) unknown (Codex Desktop; 26.1215.22330)'
 
@@ -39,6 +40,7 @@ describe('CodexSettings', () => {
       native_websocket: true,
       ws_max_connections: 8,
       telemetry_enabled: true,
+      encrypted_rectify_enabled: true,
       auto_reset_enabled: false,
       auto_reset_threshold_dir: 'gte',
       auto_reset_days: 3,
@@ -54,6 +56,7 @@ describe('CodexSettings', () => {
     await input(w, 'native-websocket').setValue(false)
     await input(w, 'ws-max-connections').setValue('4')
     await input(w, 'telemetry-enabled').setValue(false)
+    await input(w, 'encrypted-rectify-enabled').setValue(false)
     await input(w, 'auto-reset-enabled').setValue(true)
     await w.get('[data-testid="codex-settings-auto-reset-dir"] input[value="lte"]').setValue(true)
     await input(w, 'auto-reset-days').setValue('2.5')
@@ -71,6 +74,7 @@ describe('CodexSettings', () => {
         native_websocket: false,
         ws_max_connections: 4,
         telemetry_enabled: false,
+        encrypted_rectify_enabled: false,
         auto_reset_enabled: true,
         auto_reset_threshold_dir: 'lte',
         auto_reset_days: 2.5,
@@ -100,6 +104,8 @@ describe('CodexSettings', () => {
       'settings.wsMaxConnectionsHint',
       'settings.telemetryEnabled',
       'settings.telemetryEnabledHint',
+      'settings.encryptedRectifyEnabled',
+      'settings.encryptedRectifyEnabledHint',
       'settings.automationGroup',
       'settings.automationGroupHint',
       'settings.autoResetEnabled',
@@ -123,8 +129,23 @@ describe('CodexSettings', () => {
     expect(input(w, 'auto-reset-days').attributes('placeholder')).toBe('3')
     expect((input(w, 'native-websocket').element as HTMLInputElement).checked).toBe(true)
     expect((input(w, 'telemetry-enabled').element as HTMLInputElement).checked).toBe(true)
+    expect((input(w, 'encrypted-rectify-enabled').element as HTMLInputElement).checked).toBe(true)
     expect((input(w, 'auto-reset-enabled').element as HTMLInputElement).checked).toBe(false)
     expect((input(w, 'auto-credits-enabled').element as HTMLInputElement).checked).toBe(false)
+  })
+
+  it('encrypted rectify: missing key loads on, and saving another setting keeps the stored value', async () => {
+    const legacy = await mountSettings({ telemetry_enabled: false })
+    expect((input(legacy.w, 'encrypted-rectify-enabled').element as HTMLInputElement).checked).toBe(true)
+    await input(legacy.w, 'session-pool-size').setValue('6')
+    expect(await legacy.settings.save()).toBe(true)
+    expect(legacy.core.puts.at(-1)).toMatchObject({ session_pool_size: 6, encrypted_rectify_enabled: true })
+
+    const off = await mountSettings({ encrypted_rectify_enabled: false })
+    expect((input(off.w, 'encrypted-rectify-enabled').element as HTMLInputElement).checked).toBe(false)
+    await input(off.w, 'session-pool-size').setValue('6')
+    expect(await off.settings.save()).toBe(true)
+    expect(off.core.puts.at(-1)).toMatchObject({ session_pool_size: 6, encrypted_rectify_enabled: false })
   })
 
   it('without edit rights every control is disabled and there is no save bar', async () => {
@@ -133,7 +154,7 @@ describe('CodexSettings', () => {
     expect(w.find('[data-testid="settings-save-bar"]').exists()).toBe(false)
   })
 
-  it('auto-generates User-Agent and Originator across Desktop/CLI presets, custom shell token, and Follow host OS reset', async () => {
+  it('auto-generates Linux User-Agent and Originator across Linux distros, shells, custom shell token, and Built-in default reset', async () => {
     const { w, core, settings } = await mountSettings({})
 
     // Switch from Built-in default -> Client preset (defaults to Linux · CLI)
@@ -142,36 +163,29 @@ describe('CodexSettings', () => {
     expect(settings.value().originator).toBe('codex-tui')
     expect(w.get('[data-testid="codex-settings-ua-preview-ua"]').text()).toBe(LINUX_CLI_UA)
 
-    // Switch to Windows · Desktop ([3]) -> Originator: Codex Desktop, default terminal unknown
-    const presetSelect = w.get('[data-testid="codex-settings-ua-preset"]')
-    await presetSelect.setValue('3')
-    expect(settings.value().user_agent).toBe(WIN_DESKTOP_UA)
-    expect(settings.value().originator).toBe('Codex Desktop')
-
-    // Switch to Windows · CLI ([4]) -> Originator: codex-tui, default terminal WindowsTerminal
-    await presetSelect.setValue('4')
-    expect(settings.value().user_agent).toBe(
-      'codex-tui/0.179.0 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.179.0)'
-    )
+    // Switch Linux OS version to Debian 13 ([5]) -> Originator: codex-tui, default terminal xterm-256color
+    const versionSelect = w.get('[data-testid="codex-settings-ua-version"]')
+    await versionSelect.setValue('5')
+    expect(settings.value().user_agent).toBe(DEBIAN_CLI_UA)
     expect(settings.value().originator).toBe('codex-tui')
 
-    // Switch Windows CLI shell to powershell (index 1) and custom token (index 8)
+    // Switch Linux CLI shell to bash (index 1) and custom token (index 12)
     const shellSelect = w.get('[data-testid="codex-settings-ua-shell"]')
     await shellSelect.setValue('1')
     expect(settings.value().user_agent).toBe(
-      'codex-tui/0.179.0 (Windows 10.0.26100; x86_64) powershell (codex-tui; 0.179.0)'
+      'codex-tui/0.179.0 (Debian 13.0.0; x86_64) bash (codex-tui; 0.179.0)'
     )
-    await shellSelect.setValue('8')
+    await shellSelect.setValue('12')
     const customShell = w.get('[data-testid="codex-settings-ua-shell-custom"]')
     await customShell.setValue('Tabby/1.0.215')
     expect(settings.value().user_agent).toBe(
-      'codex-tui/0.179.0 (Windows 10.0.26100; x86_64) Tabby/1.0.215 (codex-tui; 0.179.0)'
+      'codex-tui/0.179.0 (Debian 13.0.0; x86_64) Tabby/1.0.215 (codex-tui; 0.179.0)'
     )
     expect(settings.value().originator).toBe('codex-tui')
 
     expect(await settings.save()).toBe(true)
     expect(core.puts.at(-1)).toEqual({
-      user_agent: 'codex-tui/0.179.0 (Windows 10.0.26100; x86_64) Tabby/1.0.215 (codex-tui; 0.179.0)',
+      user_agent: 'codex-tui/0.179.0 (Debian 13.0.0; x86_64) Tabby/1.0.215 (codex-tui; 0.179.0)',
       originator: 'codex-tui',
       session_pool_size: 4,
       session_ttl_minutes: 240,
@@ -180,13 +194,14 @@ describe('CodexSettings', () => {
       native_websocket: true,
       ws_max_connections: 8,
       telemetry_enabled: true,
+      encrypted_rectify_enabled: true,
       auto_reset_enabled: false,
       auto_reset_threshold_dir: 'gte',
       auto_reset_days: 3,
       auto_credits_enabled: false
     })
 
-    // Switch back to Follow host OS -> clears user_agent and originator to ""
+    // Switch back to Built-in default -> clears user_agent and originator to ""
     await pickMode(w, 'host')
     expect(settings.value().user_agent).toBe('')
     expect(settings.value().originator).toBe('')
@@ -241,9 +256,11 @@ describe('CodexSettings', () => {
 describe('CodexSettings rules', () => {
   const cases: Array<{ name: string; set: M; ok: boolean }> = [
     { name: 'defaults', set: {}, ok: true },
-    { name: 'both set', set: { user_agent: MAC_DESKTOP_UA, originator: 'Codex Desktop' }, ok: true },
-    { name: 'a tab is allowed', set: { user_agent: 'a\tb' }, ok: true },
-    { name: 'a line break in the User-Agent', set: { user_agent: 'a\nb' }, ok: false },
+    { name: 'both set (Linux)', set: { user_agent: DEBIAN_CLI_UA, originator: 'codex-tui' }, ok: true },
+    { name: 'macOS User-Agent rejected', set: { user_agent: MAC_DESKTOP_UA, originator: 'Codex Desktop' }, ok: false },
+    { name: 'Windows User-Agent rejected', set: { user_agent: WIN_DESKTOP_UA, originator: 'Codex Desktop' }, ok: false },
+    { name: 'a tab is allowed in Linux UA', set: { user_agent: 'ua (Ubuntu 24.4.0; x86_64)\tb' }, ok: true },
+    { name: 'a line break in the User-Agent', set: { user_agent: 'a (Ubuntu)\nb' }, ok: false },
     { name: 'a NUL in the originator', set: { originator: 'a\u0000' }, ok: false },
     { name: 'DEL in the originator', set: { originator: 'a\u007f' }, ok: false },
     { name: 'a unit separator in the User-Agent', set: { user_agent: '\u001f' }, ok: false },
@@ -273,6 +290,8 @@ describe('CodexSettings rules', () => {
     { name: 'ws connections over 1024', set: { ws_max_connections: 1025 }, ok: false },
     { name: 'telemetry disabled', set: { telemetry_enabled: false }, ok: true },
     { name: 'telemetry not a boolean', set: { telemetry_enabled: 'yes' }, ok: false },
+    { name: 'encrypted rectify disabled', set: { encrypted_rectify_enabled: false }, ok: true },
+    { name: 'encrypted rectify not a boolean', set: { encrypted_rectify_enabled: 'yes' }, ok: false },
     { name: 'auto reset enabled', set: { auto_reset_enabled: true }, ok: true },
     { name: 'auto reset not a boolean', set: { auto_reset_enabled: 'yes' }, ok: false },
     { name: 'auto reset threshold dir gte', set: { auto_reset_threshold_dir: 'gte' }, ok: true },
@@ -301,6 +320,7 @@ describe('CodexSettings rules', () => {
         native_websocket: true,
         ws_max_connections: 8,
         telemetry_enabled: true,
+        encrypted_rectify_enabled: true,
         auto_reset_enabled: false,
         auto_reset_threshold_dir: 'gte',
         auto_reset_days: 3,
