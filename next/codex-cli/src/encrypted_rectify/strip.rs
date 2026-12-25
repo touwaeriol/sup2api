@@ -1,13 +1,16 @@
-//! Span-based surgical stripping of encrypted items and fragments from Codex
-//! `/responses` JSON request bodies without re-serializing untouched bytes (design §5).
+//! Item-level encrypted content stripping rules for Codex `/responses` requests
+//! built on zero-DOM `json_scan` spans (design §5).
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 
+use super::json_splice::{
+    decode_json_string_bytes, extend_unique_digests, extract_ciphertext_digest,
+    find_last_member_str, rebuild_compound_spans, rebuild_object_members, replace_member_val,
+    SpanAction,
+};
 use crate::json_scan::{
     scan_json_array_elements, scan_json_object_members, skip_json_ws, JsonObjectMember,
 };
-use crate::scope::short_sha256_hex;
 
 const COMPACTION_TYPES: &[&str] = &["compaction", "compaction_summary", "context_compaction"];
 
@@ -22,33 +25,24 @@ const TOOL_OUTPUT_TYPES: &[&str] = &[
     "apply_patch_call_output",
 ];
 
-const PART_PLAINTEXT_KEYS: &[&str] = &[
-    "text",
-    "refusal",
-    "image_url",
-    "file_id",
-    "file_data",
-    "input_audio",
-];
-
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum StripScope<'a> {
+pub(super) enum StripScope<'a> {
     Targeted(&'a str),
     Full,
     Remembered(&'a HashSet<String>),
 }
 
 impl StripScope<'_> {
-    fn allows_digest(self, digest: Option<&str>) -> bool {
+    fn allows_digest(self, digest: &str) -> bool {
         match self {
             Self::Targeted(_) | Self::Full => true,
-            Self::Remembered(set) => digest.is_some_and(|d| set.contains(d)),
+            Self::Remembered(set) => set.contains(digest),
         }
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum StripOutcome {
+pub(super) enum StripOutcome {
     InvalidJson,
     Unchanged,
     InputBecameEmpty,
@@ -57,12 +51,6 @@ pub(crate) enum StripOutcome {
         stripped_items: usize,
         digests: Vec<String>,
     },
-}
-
-enum SpanAction {
-    Keep,
-    Replace(Vec<u8>),
-    Delete,
 }
 
 enum ItemAction {
@@ -78,7 +66,7 @@ enum ItemAction {
 
 /// Strips encrypted content from `body` according to `scope`, re-generating only
 /// modified `input` items while copying all other bytes verbatim.
-pub(crate) fn strip_encrypted_content(body: &[u8], scope: StripScope<'_>) -> StripOutcome {
+pub(super) fn strip_encrypted_content(body: &[u8], scope: StripScope<'_>) -> StripOutcome {
     if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_err() {
         return StripOutcome::InvalidJson;
     }
@@ -142,10 +130,8 @@ fn strip_input_array(
             }
             ItemAction::Delete { digests: d } => {
                 stripped_items += 1;
-                push_unique_digests(&mut digests, d);
-                if matches!(scope, StripScope::Targeted(_)) {
-                    targeted_done = true;
-                }
+                extend_unique_digests(&mut digests, d);
+                targeted_done = matches!(scope, StripScope::Targeted(_));
                 actions.push(SpanAction::Delete);
             }
             ItemAction::Replace {
@@ -154,10 +140,8 @@ fn strip_input_array(
             } => {
                 stripped_items += 1;
                 kept_count += 1;
-                push_unique_digests(&mut digests, d);
-                if matches!(scope, StripScope::Targeted(_)) {
-                    targeted_done = true;
-                }
+                extend_unique_digests(&mut digests, d);
+                targeted_done = matches!(scope, StripScope::Targeted(_));
                 actions.push(SpanAction::Replace(new_bytes));
             }
         }
@@ -219,10 +203,12 @@ fn strip_item_object(
     if scanned_end != item_end {
         return ItemAction::Unchanged;
     }
-
     if let StripScope::Targeted(target_id) = scope {
-        let item_id = find_last_member_str(body, &members, "id");
-        if item_id.as_deref().map(str::trim) != Some(target_id) {
+        if find_last_member_str(body, &members, "id")
+            .as_deref()
+            .map(str::trim)
+            != Some(target_id)
+        {
             return ItemAction::Unchanged;
         }
     }
@@ -245,9 +231,95 @@ fn strip_item_object(
     }
 }
 
+struct ItemEditPlan {
+    actions: Vec<SpanAction>,
+    digests: Vec<String>,
+}
+
+impl ItemEditPlan {
+    fn new(member_count: usize) -> Self {
+        Self {
+            actions: (0..member_count).map(|_| SpanAction::Keep).collect(),
+            digests: Vec::new(),
+        }
+    }
+
+    /// Marks every top-level `encrypted_content` member carrying a non-empty
+    /// ciphertext allowed by `scope` for deletion and records its digest.
+    fn strip_top_level_encrypted_content(
+        &mut self,
+        body: &[u8],
+        members: &[JsonObjectMember<'_>],
+        scope: StripScope<'_>,
+    ) -> bool {
+        let mut stripped = false;
+        for (idx, m) in members.iter().enumerate() {
+            if m.key == "encrypted_content" {
+                if let Some(d) = match_strippable_ciphertext(body, m.val_span, scope) {
+                    self.actions[idx] = SpanAction::Delete;
+                    extend_unique_digests(&mut self.digests, [d]);
+                    stripped = true;
+                }
+            }
+        }
+        stripped
+    }
+
+    fn strip_part_array_member(
+        &mut self,
+        body: &[u8],
+        idx: usize,
+        m: &JsonObjectMember<'_>,
+        scope: StripScope<'_>,
+        empty_replacement: &[u8],
+    ) -> (bool, bool) {
+        if let Some(res) = strip_encrypted_parts_from_array(body, m.val_span, scope) {
+            extend_unique_digests(&mut self.digests, res.digests);
+            let (rep, has_remaining) = if res.kept_count > 0 {
+                (res.rebuilt_array.as_slice(), true)
+            } else {
+                (empty_replacement, false)
+            };
+            self.actions[idx] = SpanAction::Replace(replace_member_val(body, m, rep));
+            (true, has_remaining)
+        } else {
+            (false, !is_json_value_empty_or_null(body, m.val_span))
+        }
+    }
+
+    fn finish_replace(
+        self,
+        body: &[u8],
+        item_start: usize,
+        item_end: usize,
+        members: &[JsonObjectMember<'_>],
+        extra_members: &[&[u8]],
+    ) -> ItemAction {
+        let new_bytes = rebuild_object_members(
+            body,
+            item_start,
+            item_end,
+            members,
+            &self.actions,
+            extra_members,
+        );
+        ItemAction::Replace {
+            new_bytes,
+            digests: self.digests,
+        }
+    }
+}
+
+fn match_strippable_ciphertext(
+    body: &[u8],
+    val_span: (usize, usize),
+    scope: StripScope<'_>,
+) -> Option<String> {
+    let digest = extract_ciphertext_digest(body, val_span)?;
+    scope.allows_digest(&digest).then_some(digest)
+}
+
 /// Rule 1 (`reasoning`): matches `wiredisguise/item_replay.go` for untrusted ciphertext.
-/// Drops the entire item when both `summary` and `content` have no plaintext;
-/// otherwise sets `encrypted_content: null`, removes `id`, and ensures `summary` is an array.
 fn strip_reasoning_item(
     body: &[u8],
     item_start: usize,
@@ -255,32 +327,48 @@ fn strip_reasoning_item(
     members: &[JsonObjectMember<'_>],
     scope: StripScope<'_>,
 ) -> ItemAction {
-    let Some(enc_idx) = rfind_non_null_member(body, members, "encrypted_content") else {
-        return ItemAction::Unchanged;
-    };
-    let digest = digest_json_value(body, members[enc_idx].val_span);
-    if !scope.allows_digest(digest.as_deref()) {
+    let mut digests = Vec::new();
+    let mut matched_enc_indices = Vec::new();
+    let mut has_unstripped_enc = false;
+
+    for (idx, m) in members.iter().enumerate() {
+        if m.key == "encrypted_content" {
+            if let Some(d) = extract_ciphertext_digest(body, m.val_span) {
+                if scope.allows_digest(&d) {
+                    matched_enc_indices.push(idx);
+                    extend_unique_digests(&mut digests, [d]);
+                } else {
+                    has_unstripped_enc = true;
+                }
+            }
+        }
+    }
+    if matched_enc_indices.is_empty() {
         return ItemAction::Unchanged;
     }
 
-    let mut digests = Vec::new();
-    if let Some(d) = digest {
-        digests.push(d);
+    if has_unstripped_enc {
+        let mut actions: Vec<SpanAction> = (0..members.len()).map(|_| SpanAction::Keep).collect();
+        for idx in matched_enc_indices {
+            actions[idx] = SpanAction::Delete;
+        }
+        let new_bytes = rebuild_object_members(body, item_start, item_end, members, &actions, &[]);
+        return ItemAction::Replace { new_bytes, digests };
     }
 
     if is_empty_reasoning_summary_and_content(body, members) {
         return ItemAction::Delete { digests };
     }
 
+    let last_enc_idx = members.iter().rposition(|m| m.key == "encrypted_content");
     let last_summary_idx = members.iter().rposition(|m| m.key == "summary");
-    let has_summary_member = last_summary_idx.is_some();
 
     let mut actions = Vec::with_capacity(members.len());
     for (idx, m) in members.iter().enumerate() {
         if m.key == "id" {
             actions.push(SpanAction::Delete);
         } else if m.key == "encrypted_content" {
-            if idx == enc_idx {
+            if Some(idx) == last_enc_idx {
                 actions.push(SpanAction::Replace(replace_member_val(body, m, b"null")));
             } else {
                 actions.push(SpanAction::Delete);
@@ -292,7 +380,7 @@ fn strip_reasoning_item(
         }
     }
 
-    let extra: &[&[u8]] = if has_summary_member {
+    let extra: &[&[u8]] = if last_summary_idx.is_some() {
         &[]
     } else {
         &[b"\"summary\":[]"]
@@ -303,12 +391,11 @@ fn strip_reasoning_item(
 
 fn is_empty_reasoning_summary_and_content(body: &[u8], members: &[JsonObjectMember<'_>]) -> bool {
     if let Some(sum_m) = members.iter().rev().find(|m| m.key == "summary") {
-        if body.get(sum_m.val_span.0) == Some(&b'[') {
-            if let Some((_, elems)) = scan_json_array_elements(body, sum_m.val_span.0) {
-                if !elems.is_empty() {
-                    return false;
-                }
-            }
+        if body.get(sum_m.val_span.0) == Some(&b'[')
+            && scan_json_array_elements(body, sum_m.val_span.0)
+                .is_some_and(|(_, elems)| !elems.is_empty())
+        {
+            return false;
         }
     }
 
@@ -323,36 +410,24 @@ fn is_empty_reasoning_summary_and_content(body: &[u8], members: &[JsonObjectMemb
             let Some((_, parts)) = scan_json_array_elements(body, cnt_m.val_span.0) else {
                 return true;
             };
-            for (ps, pe) in parts {
-                match body.get(ps) {
-                    Some(b'"') => {
-                        if decode_json_string_bytes(body, (ps, pe))
-                            .is_some_and(|s| !s.trim().is_empty())
-                        {
-                            return false;
-                        }
-                    }
-                    Some(b'{') => {
-                        if let Some((end, pm)) = scan_json_object_members(body, ps) {
-                            if end == pe
-                                && find_last_member_str(body, &pm, "text")
-                                    .is_some_and(|t| !t.trim().is_empty())
-                            {
-                                return false;
-                            }
-                        }
-                    }
-                    _ => {}
+            !parts.into_iter().any(|(ps, pe)| match body.get(ps) {
+                Some(b'"') => {
+                    decode_json_string_bytes(body, (ps, pe)).is_some_and(|s| !s.trim().is_empty())
                 }
-            }
-            true
+                Some(b'{') => scan_json_object_members(body, ps).is_some_and(|(end, pm)| {
+                    end == pe
+                        && find_last_member_str(body, &pm, "text")
+                            .is_some_and(|t| !t.trim().is_empty())
+                }),
+                _ => false,
+            })
         }
         _ => true,
     }
 }
 
-/// Rule 2 (`agent_message`): strips encrypted fragments from `content[]`, preserving
-/// plaintext envelope parts; deletes the entire item if no content parts remain.
+/// Rule 2 (`agent_message`): strips top-level `encrypted_content` and encrypted
+/// fragments inside `content[]`; deletes the entire item when no content remains.
 fn strip_agent_message_item(
     body: &[u8],
     item_start: usize,
@@ -360,35 +435,33 @@ fn strip_agent_message_item(
     members: &[JsonObjectMember<'_>],
     scope: StripScope<'_>,
 ) -> ItemAction {
-    let Some(content_idx) = members.iter().rposition(|m| m.key == "content") else {
-        return ItemAction::Unchanged;
-    };
-    let content_span = members[content_idx].val_span;
-    let Some(arr_strip) = strip_encrypted_parts_from_array(body, content_span, scope) else {
-        return ItemAction::Unchanged;
-    };
+    let mut plan = ItemEditPlan::new(members.len());
+    let stripped_top = plan.strip_top_level_encrypted_content(body, members, scope);
 
-    if arr_strip.kept_count == 0 {
+    let mut stripped_parts = false;
+    let mut has_remaining_content = false;
+    for (idx, m) in members.iter().enumerate() {
+        if m.key == "content" {
+            let (s, r) = plan.strip_part_array_member(body, idx, m, scope, b"[]");
+            stripped_parts |= s;
+            has_remaining_content |= r;
+        }
+    }
+
+    if !stripped_top && !stripped_parts {
+        return ItemAction::Unchanged;
+    }
+    if !has_remaining_content {
         return ItemAction::Delete {
-            digests: arr_strip.digests,
+            digests: plan.digests,
         };
     }
-
-    let mut new_bytes = Vec::with_capacity(
-        (item_end - item_start) - (content_span.1 - content_span.0) + arr_strip.rebuilt_array.len(),
-    );
-    new_bytes.extend_from_slice(&body[item_start..content_span.0]);
-    new_bytes.extend_from_slice(&arr_strip.rebuilt_array);
-    new_bytes.extend_from_slice(&body[content_span.1..item_end]);
-
-    ItemAction::Replace {
-        new_bytes,
-        digests: arr_strip.digests,
-    }
+    plan.finish_replace(body, item_start, item_end, members, &[])
 }
 
-/// Rule 3 (tool outputs): strips encrypted fragments from `output[]` and `content_items[]`.
-/// Never deletes the item; sets `output` to `""` whenever stripping leaves no content.
+/// Rule 3 (tool outputs): strips top-level `encrypted_content` and encrypted fragments
+/// in `output[]` and `content_items[]`; always keeps the item, setting `output` to `""`
+/// when emptied.
 fn strip_tool_output_item(
     body: &[u8],
     item_start: usize,
@@ -396,47 +469,39 @@ fn strip_tool_output_item(
     members: &[JsonObjectMember<'_>],
     scope: StripScope<'_>,
 ) -> ItemAction {
-    let output_idx = members.iter().rposition(|m| m.key == "output");
-    let ci_idx = members.iter().rposition(|m| m.key == "content_items");
+    let mut plan = ItemEditPlan::new(members.len());
+    let stripped_top = plan.strip_top_level_encrypted_content(body, members, scope);
 
-    let output_strip = output_idx
-        .and_then(|idx| strip_encrypted_parts_from_array(body, members[idx].val_span, scope));
-    let ci_strip =
-        ci_idx.and_then(|idx| strip_encrypted_parts_from_array(body, members[idx].val_span, scope));
+    let mut stripped_parts = false;
+    let mut has_remaining_payload = false;
+    let mut last_output_idx: Option<usize> = None;
 
-    if output_strip.is_none() && ci_strip.is_none() {
+    for (idx, m) in members.iter().enumerate() {
+        if m.key == "output" {
+            last_output_idx = Some(idx);
+            let (s, r) = plan.strip_part_array_member(body, idx, m, scope, b"\"\"");
+            stripped_parts |= s;
+            has_remaining_payload |= r;
+        } else if m.key == "content_items" {
+            let (s, r) = plan.strip_part_array_member(body, idx, m, scope, b"[]");
+            stripped_parts |= s;
+            has_remaining_payload |= r;
+        }
+    }
+
+    if !stripped_top && !stripped_parts {
         return ItemAction::Unchanged;
     }
 
-    let mut digests = Vec::new();
-    let mut actions: Vec<SpanAction> = (0..members.len()).map(|_| SpanAction::Keep).collect();
-
-    if let (Some(idx), Some(res)) = (output_idx, output_strip) {
-        push_unique_digests(&mut digests, res.digests);
-        let replacement = if res.kept_count == 0 {
-            b"\"\"".as_slice()
-        } else {
-            res.rebuilt_array.as_slice()
-        };
-        actions[idx] = SpanAction::Replace(replace_member_val(body, &members[idx], replacement));
-    }
-
     let mut append_empty_output = false;
-    if let (Some(idx), Some(res)) = (ci_idx, ci_strip) {
-        push_unique_digests(&mut digests, res.digests);
-        actions[idx] =
-            SpanAction::Replace(replace_member_val(body, &members[idx], &res.rebuilt_array));
-        if res.kept_count == 0 {
-            match output_idx {
-                None => append_empty_output = true,
-                Some(o_idx) if matches!(actions[o_idx], SpanAction::Keep) => {
-                    if is_json_value_empty_or_null(body, members[o_idx].val_span) {
-                        actions[o_idx] =
-                            SpanAction::Replace(replace_member_val(body, &members[o_idx], b"\"\""));
-                    }
-                }
-                Some(_) => {}
+    if !has_remaining_payload {
+        match last_output_idx {
+            Some(o_idx) if matches!(plan.actions[o_idx], SpanAction::Keep) => {
+                plan.actions[o_idx] =
+                    SpanAction::Replace(replace_member_val(body, &members[o_idx], b"\"\""));
             }
+            None => append_empty_output = true,
+            Some(_) => {}
         }
     }
 
@@ -445,27 +510,13 @@ fn strip_tool_output_item(
     } else {
         &[]
     };
-    let new_bytes = rebuild_object_members(body, item_start, item_end, members, &actions, extra);
-    ItemAction::Replace { new_bytes, digests }
+    plan.finish_replace(body, item_start, item_end, members, extra)
 }
 
-fn is_json_value_empty_or_null(body: &[u8], span: (usize, usize)) -> bool {
-    let raw = &body[span.0..span.1];
-    if raw == b"null" || raw == b"\"\"" {
-        return true;
-    }
-    if raw.first() == Some(&b'[') {
-        if let Some((_, elems)) = scan_json_array_elements(body, span.0) {
-            return elems.is_empty();
-        }
-    }
-    false
-}
-
-/// Rule 4 (`function_call`): clears non-empty string arguments listed in
-/// `encrypted_function_args` and sets `encrypted_function_args` to `[]`.
-/// Leaves both `arguments` and `encrypted_function_args` untouched if `arguments`
-/// fails to parse as a JSON object.
+/// Rule 4 (`function_call`): strips top-level `encrypted_content` and clears non-empty
+/// string arguments listed in `encrypted_function_args`. If `arguments` fails to parse,
+/// keeps `arguments` and `encrypted_function_args` untouched while still deleting top-level
+/// `encrypted_content`.
 fn strip_function_call_item(
     body: &[u8],
     item_start: usize,
@@ -473,151 +524,144 @@ fn strip_function_call_item(
     members: &[JsonObjectMember<'_>],
     scope: StripScope<'_>,
 ) -> ItemAction {
+    let mut plan = ItemEditPlan::new(members.len());
+    let stripped_top = plan.strip_top_level_encrypted_content(body, members, scope);
+    let stripped_args = mark_function_call_encrypted_args(body, members, scope, &mut plan);
+
+    if !stripped_top && !stripped_args {
+        return ItemAction::Unchanged;
+    }
+    plan.finish_replace(body, item_start, item_end, members, &[])
+}
+
+fn mark_function_call_encrypted_args(
+    body: &[u8],
+    members: &[JsonObjectMember<'_>],
+    scope: StripScope<'_>,
+    plan: &mut ItemEditPlan,
+) -> bool {
     let Some(efa_idx) = members
         .iter()
         .rposition(|m| m.key == "encrypted_function_args")
     else {
-        return ItemAction::Unchanged;
+        return false;
     };
     let efa_raw = &body[members[efa_idx].val_span.0..members[efa_idx].val_span.1];
-    if efa_raw == b"null" {
-        return ItemAction::Unchanged;
-    }
     let Ok(listed_names) = serde_json::from_slice::<Vec<String>>(efa_raw) else {
-        return ItemAction::Unchanged;
+        return false;
     };
     if listed_names.is_empty() {
-        return ItemAction::Unchanged;
+        return false;
     }
 
     let Some(args_idx) = members.iter().rposition(|m| m.key == "arguments") else {
-        return ItemAction::Unchanged;
+        return false;
     };
     let Some(args_str) = decode_json_string_bytes(body, members[args_idx].val_span) else {
-        return ItemAction::Unchanged;
+        return false;
     };
-    let args_bytes = args_str.as_bytes();
-    if serde_json::from_slice::<serde::de::IgnoredAny>(args_bytes).is_err() {
-        return ItemAction::Unchanged;
-    }
-    let args_obj_start = skip_json_ws(args_bytes, 0);
-    let Some((args_obj_end, args_members)) = scan_json_object_members(args_bytes, args_obj_start)
+    let Some((encoded_args, new_efa, arg_digests)) =
+        clear_listed_encrypted_args(&args_str, &listed_names, scope)
     else {
-        return ItemAction::Unchanged;
+        return false;
     };
-    if skip_json_ws(args_bytes, args_obj_end) != args_bytes.len() {
-        return ItemAction::Unchanged;
+
+    plan.actions[args_idx] =
+        SpanAction::Replace(replace_member_val(body, &members[args_idx], &encoded_args));
+    plan.actions[efa_idx] =
+        SpanAction::Replace(replace_member_val(body, &members[efa_idx], &new_efa));
+    extend_unique_digests(&mut plan.digests, arg_digests);
+    true
+}
+
+fn clear_listed_encrypted_args(
+    args_str: &str,
+    listed_names: &[String],
+    scope: StripScope<'_>,
+) -> Option<(Vec<u8>, Vec<u8>, Vec<String>)> {
+    let args_bytes = args_str.as_bytes();
+    serde_json::from_slice::<serde::de::IgnoredAny>(args_bytes).ok()?;
+    let obj_start = skip_json_ws(args_bytes, 0);
+    let (obj_end, args_members) = scan_json_object_members(args_bytes, obj_start)?;
+    if skip_json_ws(args_bytes, obj_end) != args_bytes.len() {
+        return None;
     }
 
     let mut args_actions = Vec::with_capacity(args_members.len());
     let mut digests = Vec::new();
-    let mut any_arg_cleared = false;
-    let mut remaining_encrypted_names: Vec<&str> = Vec::new();
+    let mut remaining_names: Vec<&str> = Vec::new();
 
     for m in &args_members {
         let is_listed = listed_names.iter().any(|name| name == m.key.as_ref());
-        if !is_listed || args_bytes.get(m.val_span.0) != Some(&b'"') {
-            args_actions.push(SpanAction::Keep);
-            continue;
-        }
-        let Some(val_str) = decode_json_string_bytes(args_bytes, m.val_span) else {
-            args_actions.push(SpanAction::Keep);
-            continue;
-        };
-        if val_str.is_empty() {
-            args_actions.push(SpanAction::Keep);
-            continue;
-        }
+        let str_digest = (is_listed && args_bytes.get(m.val_span.0) == Some(&b'"'))
+            .then(|| extract_ciphertext_digest(args_bytes, m.val_span))
+            .flatten();
 
-        let digest = digest_non_empty_str(&val_str);
-        if scope.allows_digest(Some(&digest)) {
-            any_arg_cleared = true;
-            if !digests.contains(&digest) {
-                digests.push(digest);
+        match str_digest {
+            Some(digest) if scope.allows_digest(&digest) => {
+                extend_unique_digests(&mut digests, [digest]);
+                args_actions.push(SpanAction::Replace(replace_member_val(
+                    args_bytes, m, b"\"\"",
+                )));
             }
-            args_actions.push(SpanAction::Replace(replace_member_val(
-                args_bytes, m, b"\"\"",
-            )));
-        } else {
-            if !remaining_encrypted_names.contains(&m.key.as_ref()) {
-                remaining_encrypted_names.push(m.key.as_ref());
+            Some(_) => {
+                if !remaining_names.contains(&m.key.as_ref()) {
+                    remaining_names.push(m.key.as_ref());
+                }
+                args_actions.push(SpanAction::Keep);
             }
-            args_actions.push(SpanAction::Keep);
+            None => args_actions.push(SpanAction::Keep),
         }
     }
 
-    if matches!(scope, StripScope::Remembered(_)) && !any_arg_cleared {
-        return ItemAction::Unchanged;
+    if digests.is_empty() {
+        return None;
     }
 
-    let new_efa_bytes = if remaining_encrypted_names.is_empty() {
+    let rebuilt_obj = rebuild_object_members(
+        args_bytes,
+        obj_start,
+        obj_end,
+        &args_members,
+        &args_actions,
+        &[],
+    );
+    let mut full_inner = Vec::with_capacity(args_bytes.len());
+    full_inner.extend_from_slice(&args_bytes[..obj_start]);
+    full_inner.extend_from_slice(&rebuilt_obj);
+    full_inner.extend_from_slice(&args_bytes[obj_end..]);
+
+    let encoded_args = serde_json::to_vec(std::str::from_utf8(&full_inner).ok()?).ok()?;
+    let new_efa = if remaining_names.is_empty() {
         b"[]".to_vec()
     } else {
         let kept: Vec<&String> = listed_names
             .iter()
-            .filter(|n| remaining_encrypted_names.contains(&n.as_str()))
+            .filter(|n| remaining_names.contains(&n.as_str()))
             .collect();
         serde_json::to_vec(&kept).unwrap_or_else(|_| b"[]".to_vec())
     };
-
-    let mut item_actions: Vec<SpanAction> = (0..members.len()).map(|_| SpanAction::Keep).collect();
-    if any_arg_cleared {
-        let rebuilt_inner = rebuild_object_members(
-            args_bytes,
-            args_obj_start,
-            args_obj_end,
-            &args_members,
-            &args_actions,
-            &[],
-        );
-        let mut full_inner = Vec::with_capacity(args_bytes.len());
-        full_inner.extend_from_slice(&args_bytes[..args_obj_start]);
-        full_inner.extend_from_slice(&rebuilt_inner);
-        full_inner.extend_from_slice(&args_bytes[args_obj_end..]);
-        let Ok(full_inner_str) = std::str::from_utf8(&full_inner) else {
-            return ItemAction::Unchanged;
-        };
-        let Ok(encoded_args_literal) = serde_json::to_vec(full_inner_str) else {
-            return ItemAction::Unchanged;
-        };
-        item_actions[args_idx] = SpanAction::Replace(replace_member_val(
-            body,
-            &members[args_idx],
-            &encoded_args_literal,
-        ));
-    }
-    item_actions[efa_idx] =
-        SpanAction::Replace(replace_member_val(body, &members[efa_idx], &new_efa_bytes));
-
-    let new_bytes = rebuild_object_members(body, item_start, item_end, members, &item_actions, &[]);
-    ItemAction::Replace { new_bytes, digests }
+    Some((encoded_args, new_efa, digests))
 }
 
 /// Rule 5 (`compaction`, `compaction_summary`, `context_compaction`):
-/// deletes the entire item when it carries encrypted content.
+/// deletes the entire item when it carries non-empty encrypted content.
 fn strip_compaction_item(
     body: &[u8],
     members: &[JsonObjectMember<'_>],
     scope: StripScope<'_>,
 ) -> ItemAction {
-    let Some(enc_idx) = rfind_non_null_member(body, members, "encrypted_content") else {
-        return ItemAction::Unchanged;
-    };
-    if &body[members[enc_idx].val_span.0..members[enc_idx].val_span.1] == b"\"\"" {
-        return ItemAction::Unchanged;
+    let mut plan = ItemEditPlan::new(members.len());
+    if plan.strip_top_level_encrypted_content(body, members, scope) {
+        ItemAction::Delete {
+            digests: plan.digests,
+        }
+    } else {
+        ItemAction::Unchanged
     }
-    let digest = digest_json_value(body, members[enc_idx].val_span);
-    if !scope.allows_digest(digest.as_deref()) {
-        return ItemAction::Unchanged;
-    }
-    let mut digests = Vec::new();
-    if let Some(d) = digest {
-        digests.push(d);
-    }
-    ItemAction::Delete { digests }
 }
 
-/// Rule 6 (all other types): deletes only top-level `encrypted_content`.
+/// Rule 6 (all other types): deletes only non-empty top-level `encrypted_content`.
 fn strip_other_item(
     body: &[u8],
     item_start: usize,
@@ -625,30 +669,11 @@ fn strip_other_item(
     members: &[JsonObjectMember<'_>],
     scope: StripScope<'_>,
 ) -> ItemAction {
-    let Some(enc_idx) = rfind_non_null_member(body, members, "encrypted_content") else {
-        return ItemAction::Unchanged;
-    };
-    let digest = digest_json_value(body, members[enc_idx].val_span);
-    if !scope.allows_digest(digest.as_deref()) {
+    let mut plan = ItemEditPlan::new(members.len());
+    if !plan.strip_top_level_encrypted_content(body, members, scope) {
         return ItemAction::Unchanged;
     }
-
-    let mut digests = Vec::new();
-    if let Some(d) = digest {
-        digests.push(d);
-    }
-    let actions: Vec<SpanAction> = members
-        .iter()
-        .map(|m| {
-            if m.key == "encrypted_content" {
-                SpanAction::Delete
-            } else {
-                SpanAction::Keep
-            }
-        })
-        .collect();
-    let new_bytes = rebuild_object_members(body, item_start, item_end, members, &actions, &[]);
-    ItemAction::Replace { new_bytes, digests }
+    plan.finish_replace(body, item_start, item_end, members, &[])
 }
 
 struct PartArrayStripResult {
@@ -676,32 +701,20 @@ fn strip_encrypted_parts_from_array(
     let mut digests = Vec::new();
 
     for &(ps, pe) in &part_spans {
-        match strip_single_content_part(body, ps, pe, scope) {
-            ItemAction::Unchanged => {
-                actions.push(SpanAction::Keep);
-                kept_count += 1;
-            }
-            ItemAction::Delete { digests: d } => {
-                changed = true;
-                push_unique_digests(&mut digests, d);
-                actions.push(SpanAction::Delete);
-            }
-            ItemAction::Replace {
-                new_bytes,
-                digests: d,
-            } => {
-                changed = true;
-                kept_count += 1;
-                push_unique_digests(&mut digests, d);
-                actions.push(SpanAction::Replace(new_bytes));
-            }
+        let part_digests = match_encrypted_array_part(body, ps, pe, scope);
+        if part_digests.is_empty() {
+            actions.push(SpanAction::Keep);
+            kept_count += 1;
+        } else {
+            changed = true;
+            extend_unique_digests(&mut digests, part_digests);
+            actions.push(SpanAction::Delete);
         }
     }
 
     if !changed {
         return None;
     }
-
     let rebuilt_array = rebuild_compound_spans(
         body,
         array_span.0,
@@ -718,231 +731,37 @@ fn strip_encrypted_parts_from_array(
     })
 }
 
-fn strip_single_content_part(
+fn match_encrypted_array_part(
     body: &[u8],
     part_start: usize,
     part_end: usize,
     scope: StripScope<'_>,
-) -> ItemAction {
+) -> Vec<String> {
     if body.get(part_start) != Some(&b'{') {
-        return ItemAction::Unchanged;
+        return Vec::new();
     }
     let Some((end, members)) = scan_json_object_members(body, part_start) else {
-        return ItemAction::Unchanged;
+        return Vec::new();
     };
     if end != part_end {
-        return ItemAction::Unchanged;
+        return Vec::new();
     }
-
-    let part_type = find_last_member_str(body, &members, "type");
-    let is_enc_type = part_type
-        .as_deref()
-        .is_some_and(|t| t.trim() == "encrypted_content");
-    let enc_idx = rfind_non_null_member(body, &members, "encrypted_content");
-
-    if is_enc_type {
-        let digest = match enc_idx {
-            Some(idx) => digest_json_value(body, members[idx].val_span),
-            None => Some(short_sha256_hex(&body[part_start..part_end])),
-        };
-        if !scope.allows_digest(digest.as_deref()) {
-            return ItemAction::Unchanged;
-        }
-        return ItemAction::Delete {
-            digests: digest.into_iter().collect(),
-        };
-    }
-
-    let Some(idx) = enc_idx else {
-        return ItemAction::Unchanged;
-    };
-    let digest = digest_json_value(body, members[idx].val_span);
-    if !scope.allows_digest(digest.as_deref()) {
-        return ItemAction::Unchanged;
-    }
-
-    let has_plaintext = members
-        .iter()
-        .any(|m| PART_PLAINTEXT_KEYS.contains(&m.key.as_ref()));
-    if !has_plaintext {
-        return ItemAction::Delete {
-            digests: digest.into_iter().collect(),
-        };
-    }
-
-    let actions: Vec<SpanAction> = members
-        .iter()
-        .map(|m| {
-            if m.key == "encrypted_content" {
-                SpanAction::Delete
-            } else {
-                SpanAction::Keep
+    let mut digests = Vec::new();
+    for m in &members {
+        if m.key == "encrypted_content" {
+            if let Some(d) = match_strippable_ciphertext(body, m.val_span, scope) {
+                extend_unique_digests(&mut digests, [d]);
             }
-        })
-        .collect();
-    let new_bytes = rebuild_object_members(body, part_start, part_end, &members, &actions, &[]);
-    ItemAction::Replace {
-        new_bytes,
-        digests: digest.into_iter().collect(),
+        }
     }
+    digests
 }
 
-fn rfind_non_null_member(
-    body: &[u8],
-    members: &[JsonObjectMember<'_>],
-    key: &str,
-) -> Option<usize> {
-    members
-        .iter()
-        .rposition(|m| m.key == key && &body[m.val_span.0..m.val_span.1] != b"null")
-}
-
-fn find_last_member_str<'a>(
-    body: &'a [u8],
-    members: &[JsonObjectMember<'_>],
-    key: &str,
-) -> Option<Cow<'a, str>> {
-    let m = members.iter().rev().find(|m| m.key == key)?;
-    decode_json_string_bytes(body, m.val_span)
-}
-
-fn decode_json_string_bytes(body: &[u8], span: (usize, usize)) -> Option<Cow<'_, str>> {
-    let (s, e) = span;
-    if e < s + 2 || body.get(s) != Some(&b'"') || body.get(e - 1) != Some(&b'"') {
-        return None;
-    }
-    if !body[s + 1..e - 1].contains(&b'\\') {
-        return std::str::from_utf8(&body[s + 1..e - 1])
-            .ok()
-            .map(Cow::Borrowed);
-    }
-    serde_json::from_slice::<String>(&body[s..e])
-        .ok()
-        .map(Cow::Owned)
-}
-
-fn digest_non_empty_str(s: &str) -> String {
-    let trimmed = s.trim();
-    let bytes = if trimmed.is_empty() {
-        s.as_bytes()
-    } else {
-        trimmed.as_bytes()
-    };
-    short_sha256_hex(bytes)
-}
-
-fn digest_json_value(body: &[u8], span: (usize, usize)) -> Option<String> {
+fn is_json_value_empty_or_null(body: &[u8], span: (usize, usize)) -> bool {
     let raw = &body[span.0..span.1];
-    if raw.is_empty() || raw == b"null" {
-        return None;
+    if raw == b"null" || raw == b"\"\"" {
+        return true;
     }
-    if raw.first() == Some(&b'"') {
-        let decoded = decode_json_string_bytes(body, span)?;
-        if decoded.is_empty() {
-            return None;
-        }
-        return Some(digest_non_empty_str(&decoded));
-    }
-    Some(short_sha256_hex(raw))
-}
-
-fn push_unique_digests(dst: &mut Vec<String>, src: Vec<String>) {
-    for d in src {
-        if !d.is_empty() && !dst.contains(&d) {
-            dst.push(d);
-        }
-    }
-}
-
-fn replace_member_val(body: &[u8], m: &JsonObjectMember<'_>, new_val: &[u8]) -> Vec<u8> {
-    let prefix = &body[m.member_span.0..m.val_span.0];
-    let mut out = Vec::with_capacity(prefix.len() + new_val.len());
-    out.extend_from_slice(prefix);
-    out.extend_from_slice(new_val);
-    out
-}
-
-fn rebuild_object_members(
-    body: &[u8],
-    open_pos: usize,
-    close_exclusive: usize,
-    members: &[JsonObjectMember<'_>],
-    actions: &[SpanAction],
-    appended_members: &[&[u8]],
-) -> Vec<u8> {
-    let spans: Vec<(usize, usize)> = members.iter().map(|m| m.member_span).collect();
-    rebuild_compound_spans(
-        body,
-        open_pos,
-        close_exclusive,
-        &spans,
-        actions,
-        appended_members,
-        b"{}",
-    )
-}
-
-fn rebuild_compound_spans(
-    src: &[u8],
-    open_pos: usize,
-    close_exclusive: usize,
-    spans: &[(usize, usize)],
-    actions: &[SpanAction],
-    appended_entries: &[&[u8]],
-    empty_delimiters: &[u8; 2],
-) -> Vec<u8> {
-    if spans.is_empty() {
-        if appended_entries.is_empty() {
-            return src[open_pos..close_exclusive].to_vec();
-        }
-        return build_only_appended(appended_entries, empty_delimiters);
-    }
-
-    let kept: Vec<usize> = (0..spans.len())
-        .filter(|&i| !matches!(actions[i], SpanAction::Delete))
-        .collect();
-    if kept.is_empty() {
-        return build_only_appended(appended_entries, empty_delimiters);
-    }
-
-    let mut out = Vec::with_capacity(close_exclusive - open_pos);
-    out.extend_from_slice(&src[open_pos..spans[0].0]);
-    emit_span_entry(&mut out, src, spans[kept[0]], &actions[kept[0]]);
-
-    for pair in kept.windows(2) {
-        let curr = pair[1];
-        out.extend_from_slice(&src[spans[curr - 1].1..spans[curr].0]);
-        emit_span_entry(&mut out, src, spans[curr], &actions[curr]);
-    }
-
-    for extra in appended_entries {
-        out.push(b',');
-        out.extend_from_slice(extra);
-    }
-    out.extend_from_slice(&src[spans[spans.len() - 1].1..close_exclusive]);
-    out
-}
-
-fn build_only_appended(appended_entries: &[&[u8]], empty_delimiters: &[u8; 2]) -> Vec<u8> {
-    if appended_entries.is_empty() {
-        return empty_delimiters.to_vec();
-    }
-    let mut out = Vec::new();
-    out.push(empty_delimiters[0]);
-    for (idx, extra) in appended_entries.iter().enumerate() {
-        if idx > 0 {
-            out.push(b',');
-        }
-        out.extend_from_slice(extra);
-    }
-    out.push(empty_delimiters[1]);
-    out
-}
-
-fn emit_span_entry(out: &mut Vec<u8>, src: &[u8], span: (usize, usize), action: &SpanAction) {
-    match action {
-        SpanAction::Keep => out.extend_from_slice(&src[span.0..span.1]),
-        SpanAction::Replace(rep) => out.extend_from_slice(rep),
-        SpanAction::Delete => {}
-    }
+    raw.first() == Some(&b'[')
+        && scan_json_array_elements(body, span.0).is_some_and(|(_, elems)| elems.is_empty())
 }

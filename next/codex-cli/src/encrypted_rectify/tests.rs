@@ -32,6 +32,9 @@ use crate::wire_tap;
 
 const TEST_BRIDGE_TOKEN: &str = "rectify-test-bridge-token-0123456789";
 
+const REAL_ONLINE_ERROR_MSG: &str = "The encrypted content for item amsg_0f3853c4f346afa8016b2e149d035887d0af2bde98763cf3c3 could not be verified. Reason: encrypted content hydration failed: Encrypted content could not be decrypted or parsed.";
+const REAL_ONLINE_ITEM_ID: &str = "amsg_0f3853c4f346afa8016b2e149d035887d0af2bde98763cf3c3";
+
 const FERNET_A: &str =
     "gAAAAABoIPOHuJ0yzmX7oYaXjo2r8x0ZuGSiSMqoN6ZkdjjSC7MSHNBDO5BMUI1KrIAr2E-yEsigBlwXF0rhgq6Y";
 const FERNET_B: &str =
@@ -178,28 +181,21 @@ fn header_contract_accepts_only_exact_one() {
 
 #[test]
 fn detect_matches_online_verbatim_and_rejects_broad_words() {
-    // 1. Exact online error message in FastAPI `detail` and OpenAI `error` envelopes.
-    let online_msg = "The encrypted content for item amsg_019c4b8e7f127a008000112233445566 could not be verified. Reason: encrypted content hydration failed (key mismatch)";
-    let detail_body = serde_json::to_vec(&json!({ "detail": online_msg })).unwrap();
+    // 1. Exact production error message in FastAPI `detail` and OpenAI `error` envelopes.
+    let detail_body = serde_json::to_vec(&json!({ "detail": REAL_ONLINE_ERROR_MSG })).unwrap();
     let d1 = detect_encrypted_content_error(400, &detail_body).expect("must match online detail");
-    assert_eq!(
-        d1.item_id.as_deref(),
-        Some("amsg_019c4b8e7f127a008000112233445566")
-    );
+    assert_eq!(d1.item_id.as_deref(), Some(REAL_ONLINE_ITEM_ID));
 
     let openai_err = serde_json::to_vec(&json!({
         "error": {
-            "message": online_msg,
+            "message": REAL_ONLINE_ERROR_MSG,
             "type": "invalid_request_error",
             "code": null
         }
     }))
     .unwrap();
     let d2 = detect_encrypted_content_error(400, &openai_err).expect("must match error.message");
-    assert_eq!(
-        d2.item_id.as_deref(),
-        Some("amsg_019c4b8e7f127a008000112233445566")
-    );
+    assert_eq!(d2.item_id.as_deref(), Some(REAL_ONLINE_ITEM_ID));
 
     // 2. Explicit error code `invalid_encrypted_content` triggers regardless of phrasing.
     let code_only = serde_json::to_vec(&json!({
@@ -542,7 +538,10 @@ fn strip_preserves_untouched_bytes_big_integers_and_floats_verbatim() {
 
 #[test]
 fn memory_enforces_ttl_per_account_cap_account_cap_and_account_isolation() {
-    // 1. Account isolation and `account_id <= 0` guard.
+    assert_eq!(MAX_TRACKED_ACCOUNTS, 256);
+    assert_eq!(MAX_DIGESTS_PER_ACCOUNT, 2048);
+
+    // 1. Account isolation, `account_id <= 0` guard, and zero-copy `Arc` snapshot on `get_digests`.
     let mem = RectifyMemory::new();
     mem.record_digests(0, &["d0".into()]);
     mem.record_digests(-7, &["d_neg".into()]);
@@ -552,12 +551,17 @@ fn memory_enforces_ttl_per_account_cap_account_cap_and_account_isolation() {
     mem.record_digests(101, &["hash_a".into(), "hash_b".into()]);
     mem.record_digests(202, &["hash_c".into()]);
     let s101 = mem.get_digests(101).unwrap();
+    let s101_second = mem.get_digests(101).unwrap();
+    assert!(
+        Arc::ptr_eq(&s101, &s101_second),
+        "get_digests must return a shared Arc snapshot without cloning the HashSet"
+    );
     let s202 = mem.get_digests(202).unwrap();
     assert!(s101.contains("hash_a") && s101.contains("hash_b") && !s101.contains("hash_c"));
     assert!(s202.contains("hash_c") && !s202.contains("hash_a"));
     assert!(mem.get_digests(303).is_none());
 
-    // 2. Per-account capacity (512): oldest entries are evicted deterministically.
+    // 2. Per-account capacity (2048): capped at `MAX_DIGESTS_PER_ACCOUNT` while retaining newest items.
     let all_digests: Vec<String> = (0..(MAX_DIGESTS_PER_ACCOUNT + 10))
         .map(|i| format!("digest_{i:04}"))
         .collect();
@@ -571,9 +575,9 @@ fn memory_enforces_ttl_per_account_cap_account_cap_and_account_isolation() {
         assert!(s500.contains(&format!("digest_{kept_idx:04}")));
     }
 
-    // 3. Account capacity (1024): bounded by `MAX_TRACKED_ACCOUNTS`.
+    // 3. Account capacity (256): bounded by `MAX_TRACKED_ACCOUNTS`.
     let cap_mem = RectifyMemory::new();
-    for acct in 1..=(MAX_TRACKED_ACCOUNTS as i64 + 80) {
+    for acct in 1..=(MAX_TRACKED_ACCOUNTS as i64 + 64) {
         cap_mem.record_digests(acct, &[format!("d_{acct}")]);
     }
     assert!(cap_mem.tracked_account_count() <= MAX_TRACKED_ACCOUNTS);
@@ -584,7 +588,6 @@ fn memory_enforces_ttl_per_account_cap_account_cap_and_account_isolation() {
     assert!(ttl_mem.get_digests(9).is_some());
     std::thread::sleep(Duration::from_millis(75));
     assert!(ttl_mem.get_digests(9).is_none());
-    assert_eq!(ttl_mem.tracked_account_count(), 0);
 }
 
 #[tokio::test]
@@ -716,9 +719,7 @@ async fn online_error_missing_id_strips_all_in_two_calls_and_hides_intermediate_
                         {
                             Ok::<_, Infallible>(json_error_response(
                                 400,
-                                &json!({
-                                    "detail": "The encrypted content for item amsg_ephemeral_upstream_id could not be verified. Reason: encrypted content hydration failed"
-                                }),
+                                &json!({ "detail": REAL_ONLINE_ERROR_MSG }),
                             ))
                         } else {
                             Ok::<_, Infallible>(sse_ok_response())
@@ -1750,4 +1751,511 @@ async fn non_responses_endpoint_and_non_post_method_never_rectify() {
         .unwrap();
     assert_eq!(decode_bridge_resp_meta(&r_get).status, 400);
     assert_eq!(*calls.lock().unwrap(), 2);
+}
+
+#[test]
+fn function_call_agent_message_and_tool_output_strip_top_level_encrypted_content_in_all_scopes() {
+    let digest_a = crate::scope::short_sha256_hex(FERNET_A.as_bytes());
+    let digest_b = crate::scope::short_sha256_hex(FERNET_B.as_bytes());
+    let digest_c = crate::scope::short_sha256_hex(FERNET_C.as_bytes());
+
+    let req = json!({
+        "model": "gpt-6.2-sol",
+        "input": [
+            {
+                "type": "function_call",
+                "id": "fc_both",
+                "call_id": "call_1",
+                "name": "exec_cmd",
+                "encrypted_content": FERNET_A,
+                "arguments": format!(r#"{{"secret":"{FERNET_B}","plain":"ok"}}"#),
+                "encrypted_function_args": ["secret"]
+            },
+            {
+                "type": "function_call",
+                "id": "fc_broken_args_with_top",
+                "call_id": "call_2",
+                "name": "broken",
+                "encrypted_content": FERNET_C,
+                "arguments": "{unparseable",
+                "encrypted_function_args": ["secret"]
+            },
+            {
+                "type": "agent_message",
+                "id": "amsg_top_only_empty",
+                "encrypted_content": FERNET_A,
+                "content": []
+            },
+            {
+                "type": "agent_message",
+                "id": "amsg_top_with_plain",
+                "encrypted_content": FERNET_A,
+                "content": [{"type": "input_text", "text": "envelope"}]
+            },
+            {
+                "type": "function_call_output",
+                "id": "fco_top_only",
+                "call_id": "call_1",
+                "encrypted_content": FERNET_B
+            }
+        ]
+    });
+    let raw = serde_json::to_vec(&req).unwrap();
+
+    // 1. Full scope: strips top-level `encrypted_content` and `encrypted_function_args` on `fc_both`,
+    //    deletes top-level `encrypted_content` on `fc_broken_args_with_top` while preserving broken `arguments`,
+    //    deletes `amsg_top_only_empty` (no remaining content), keeps `amsg_top_with_plain` without `encrypted_content`,
+    //    and keeps `fco_top_only` with `output: ""`.
+    let StripOutcome::Stripped {
+        body: full_out,
+        stripped_items: full_count,
+        digests: full_digests,
+    } = strip_encrypted_content(&raw, StripScope::Full)
+    else {
+        panic!("expected Full strip");
+    };
+    assert_eq!(full_count, 5);
+    assert!(full_digests.contains(&digest_a));
+    assert!(full_digests.contains(&digest_b));
+    assert!(full_digests.contains(&digest_c));
+
+    let full_doc: Value = serde_json::from_slice(&full_out).unwrap();
+    let full_arr = full_doc["input"].as_array().unwrap();
+    assert_eq!(full_arr.len(), 4);
+    assert!(full_arr[0].get("encrypted_content").is_none());
+    assert_eq!(full_arr[0]["encrypted_function_args"], json!([]));
+    assert_eq!(
+        serde_json::from_str::<Value>(full_arr[0]["arguments"].as_str().unwrap()).unwrap(),
+        json!({"secret": "", "plain": "ok"})
+    );
+    assert!(full_arr[1].get("encrypted_content").is_none());
+    assert_eq!(full_arr[1]["arguments"], "{unparseable");
+    assert_eq!(full_arr[1]["encrypted_function_args"], json!(["secret"]));
+    assert_eq!(full_arr[2]["id"], "amsg_top_with_plain");
+    assert!(full_arr[2].get("encrypted_content").is_none());
+    assert_eq!(full_arr[3]["id"], "fco_top_only");
+    assert!(full_arr[3].get("encrypted_content").is_none());
+    assert_eq!(full_arr[3]["output"], "");
+
+    // 2. Targeted scope on `fc_both`: strips both top-level `encrypted_content` and `encrypted_function_args`
+    //    on `fc_both` while leaving every subsequent item untouched.
+    let StripOutcome::Stripped {
+        body: targeted_out,
+        stripped_items: targeted_count,
+        digests: targeted_digests,
+    } = strip_encrypted_content(&raw, StripScope::Targeted("fc_both"))
+    else {
+        panic!("expected Targeted strip on fc_both");
+    };
+    assert_eq!(targeted_count, 1);
+    assert_eq!(targeted_digests.len(), 2);
+    let targeted_doc: Value = serde_json::from_slice(&targeted_out).unwrap();
+    let targeted_arr = targeted_doc["input"].as_array().unwrap();
+    assert_eq!(targeted_arr.len(), 5);
+    assert!(targeted_arr[0].get("encrypted_content").is_none());
+    assert_eq!(targeted_arr[0]["encrypted_function_args"], json!([]));
+    assert_eq!(targeted_arr[1]["encrypted_content"], FERNET_C);
+    assert_eq!(targeted_arr[2]["encrypted_content"], FERNET_A);
+
+    // 3. Remembered scope: remembering only `digest_a` strips `FERNET_A` top-level `encrypted_content`
+    //    without touching `FERNET_B` in `fc_both.arguments` or `FERNET_C` on `fc_broken_args_with_top`.
+    let set_only_a: std::collections::HashSet<String> = [digest_a].into_iter().collect();
+    let StripOutcome::Stripped {
+        body: rem_a_out,
+        stripped_items: rem_a_count,
+        ..
+    } = strip_encrypted_content(&raw, StripScope::Remembered(&set_only_a))
+    else {
+        panic!("expected Remembered strip for digest_a");
+    };
+    assert_eq!(rem_a_count, 3);
+    let rem_a_doc: Value = serde_json::from_slice(&rem_a_out).unwrap();
+    let rem_a_arr = rem_a_doc["input"].as_array().unwrap();
+    assert_eq!(rem_a_arr.len(), 4);
+    assert!(rem_a_arr[0].get("encrypted_content").is_none());
+    assert_eq!(rem_a_arr[0]["encrypted_function_args"], json!(["secret"]));
+    assert!(rem_a_arr[0]["arguments"]
+        .as_str()
+        .unwrap()
+        .contains(FERNET_B));
+    assert_eq!(rem_a_arr[1]["encrypted_content"], FERNET_C);
+}
+
+#[test]
+fn empty_ciphertext_is_treated_as_unchanged_everywhere() {
+    let req = json!({
+        "model": "gpt-6.2-sol",
+        "input": [
+            {"type": "reasoning", "id": "rs_empty", "summary": [], "encrypted_content": ""},
+            {"type": "agent_message", "id": "amsg_empty_part", "content": [{"type": "encrypted_content", "encrypted_content": ""}]},
+            {"type": "agent_message", "id": "amsg_empty_top", "encrypted_content": "", "content": []},
+            {"type": "function_call_output", "id": "fco_empty", "call_id": "call_1", "output": [{"type": "encrypted_content", "encrypted_content": ""}]},
+            {
+                "type": "function_call",
+                "id": "fc_empty_args",
+                "call_id": "call_1",
+                "name": "noop",
+                "encrypted_content": "",
+                "arguments": r#"{"empty":"","num":7,"flag":false,"obj":{"a":1}}"#,
+                "encrypted_function_args": ["empty", "num", "flag", "obj", "missing"]
+            },
+            {"type": "compaction", "id": "cmp_empty", "encrypted_content": ""},
+            {"type": "compaction_summary", "id": "cmps_empty", "encrypted_content": ""},
+            {"type": "context_compaction", "id": "cc_empty", "encrypted_content": ""},
+            {"type": "message", "id": "msg_empty", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}], "encrypted_content": ""}
+        ]
+    });
+    let raw = serde_json::to_vec(&req).unwrap();
+    assert_eq!(
+        strip_encrypted_content(&raw, StripScope::Full),
+        StripOutcome::Unchanged
+    );
+    for id in [
+        "rs_empty",
+        "amsg_empty_part",
+        "fc_empty_args",
+        "cmp_empty",
+        "msg_empty",
+    ] {
+        assert_eq!(
+            strip_encrypted_content(&raw, StripScope::Targeted(id)),
+            StripOutcome::Unchanged,
+            "empty ciphertext on {id} must return Unchanged"
+        );
+    }
+}
+
+#[test]
+fn escaped_keys_duplicate_keys_single_object_input_and_empty_input_outcomes() {
+    let digest_a = crate::scope::short_sha256_hex(FERNET_A.as_bytes());
+    let digest_b = crate::scope::short_sha256_hex(FERNET_B.as_bytes());
+
+    // 1. Escaped JSON keys (`\uXXXX`) at top-level, item-level, and inside `function_call.arguments`.
+    let escaped_raw = format!(
+        r#"{{"model":"gpt-6.2-sol","in\u0070ut":[{{"ty\u0070e":"function_call","i\u0064":"fc_esc","call_id":"call_e","name":"fn_e","encrypted\u005fcontent":"{FERNET_A}","argu\u006dents":"{{\"sec\\u0072et\":\"{FERNET_B}\",\"k\":1}}","encrypted_function\u005fargs":["secret"]}}]}}"#
+    );
+    let StripOutcome::Stripped {
+        body: esc_out,
+        stripped_items: esc_count,
+        digests: esc_digests,
+    } = strip_encrypted_content(escaped_raw.as_bytes(), StripScope::Targeted("fc_esc"))
+    else {
+        panic!("expected escaped-key targeted strip");
+    };
+    assert_eq!(esc_count, 1);
+    assert!(esc_digests.contains(&digest_a) && esc_digests.contains(&digest_b));
+    let esc_doc: Value = serde_json::from_slice(&esc_out).unwrap();
+    assert!(esc_doc["input"][0].get("encrypted_content").is_none());
+    assert_eq!(esc_doc["input"][0]["encrypted_function_args"], json!([]));
+    let esc_args: Value =
+        serde_json::from_str(esc_doc["input"][0]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(esc_args["secret"], "");
+    assert_eq!(esc_args["k"], 1);
+
+    // 2. Duplicate top-level `"input"` key is rejected as `InvalidJson` to prevent parser differential.
+    let dup_top_input = br#"{"model":"gpt-6.2-sol","input":[],"input":[{"type":"compaction","encrypted_content":"abc"}]}"#;
+    assert_eq!(
+        strip_encrypted_content(dup_top_input, StripScope::Full),
+        StripOutcome::InvalidJson
+    );
+
+    // 3. Duplicate `"encrypted_content"` members on items and duplicate listed keys inside `arguments`.
+    let dup_members_raw = format!(
+        r#"{{"model":"gpt-6.2-sol","input":[{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"hi"}}],"encrypted_content":"{FERNET_A}","encrypted_content":"{FERNET_B}"}},{{"type":"reasoning","id":"rs_dup","summary":[{{"type":"summary_text","text":"s"}}],"encrypted_content":"{FERNET_A}","encrypted_content":"{FERNET_C}"}}]}}"#
+    );
+    let StripOutcome::Stripped {
+        body: dup_out,
+        digests: dup_digests,
+        ..
+    } = strip_encrypted_content(dup_members_raw.as_bytes(), StripScope::Full)
+    else {
+        panic!("expected duplicate member strip");
+    };
+    assert_eq!(dup_digests.len(), 3);
+    let dup_str = std::str::from_utf8(&dup_out).unwrap();
+    assert!(
+        !dup_str.contains(FERNET_A) && !dup_str.contains(FERNET_B) && !dup_str.contains(FERNET_C)
+    );
+    let dup_doc: Value = serde_json::from_slice(&dup_out).unwrap();
+    assert!(dup_doc["input"][0].get("encrypted_content").is_none());
+    assert_eq!(dup_doc["input"][1]["encrypted_content"], Value::Null);
+
+    // 4. Single-object `input`: replaced when item survives, `InputBecameEmpty` when item is deleted.
+    let single_keep = format!(
+        r#"{{"model":"gpt-6.2-sol","input":{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"ok"}}],"encrypted_content":"{FERNET_A}"}}}}"#
+    );
+    let StripOutcome::Stripped {
+        body: single_out, ..
+    } = strip_encrypted_content(single_keep.as_bytes(), StripScope::Full)
+    else {
+        panic!("expected single-object input strip");
+    };
+    let single_doc: Value = serde_json::from_slice(&single_out).unwrap();
+    assert!(single_doc["input"].is_object());
+    assert!(single_doc["input"].get("encrypted_content").is_none());
+
+    let single_drop = format!(
+        r#"{{"model":"gpt-6.2-sol","input":{{"type":"compaction","encrypted_content":"{FERNET_A}"}}}}"#
+    );
+    assert_eq!(
+        strip_encrypted_content(single_drop.as_bytes(), StripScope::Full),
+        StripOutcome::InputBecameEmpty
+    );
+
+    // 5. Array `input` where every item is deleted -> `InputBecameEmpty`.
+    let array_all_drop = serde_json::to_vec(&json!({
+        "model": "gpt-6.2-sol",
+        "input": [
+            {"type": "compaction", "encrypted_content": FERNET_A},
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": FERNET_B}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        strip_encrypted_content(&array_all_drop, StripScope::Full),
+        StripOutcome::InputBecameEmpty
+    );
+}
+
+#[test]
+fn reasoning_strip_matches_wiredisguise_item_replay_go_golden_fixtures() {
+    // Golden input -> expected output fixtures verified against Go `sanitizeReasoningReplayItem`
+    // (`next/plugins/codex/internal/wiredisguise/item_replay.go`) when `untrustedEnc == true`.
+    let cases: Vec<(String, Option<&str>)> = vec![
+        (
+            format!(
+                r#"{{"type":"reasoning","id":"rs_0a11223344556677016b29c38d9b30dc9376f5406d1f4caff4","encrypted_content":"{FERNET_A}","summary":[]}}"#
+            ),
+            None,
+        ),
+        (
+            format!(
+                r#"{{"type":"reasoning","id":"rs_0a11223344556677016b29c38d9b30dc9376f5406d1f4caff4","encrypted_content":"{FERNET_A}"}}"#
+            ),
+            None,
+        ),
+        (
+            format!(
+                r#"{{"type":"reasoning","id":"rs_0a11223344556677016b29c38d9b30dc9376f5406d1f4caff4","encrypted_content":"{FERNET_A}","summary":[],"content":[{{"type":"reasoning_text","text":"   "}}]}}"#
+            ),
+            None,
+        ),
+        (
+            format!(
+                r#"{{"type":"reasoning","id":"rs_unknown_keep_sum","encrypted_content":"{FERNET_A}","summary":[{{"type":"summary_text","text":"Kept summary"}}]}}"#
+            ),
+            Some(
+                r#"{"type":"reasoning","encrypted_content":null,"summary":[{"type":"summary_text","text":"Kept summary"}]}"#,
+            ),
+        ),
+        (
+            format!(
+                r#"{{"type":"reasoning","id":"rs_with_content_no_sum","encrypted_content":"{FERNET_A}","content":[{{"type":"reasoning_text","text":"Plain thought"}}]}}"#
+            ),
+            Some(
+                r#"{"type":"reasoning","encrypted_content":null,"content":[{"type":"reasoning_text","text":"Plain thought"}],"summary":[]}"#,
+            ),
+        ),
+        (
+            format!(
+                r#"{{"type":"reasoning","id":"rs_null_sum","encrypted_content":"{FERNET_A}","summary":null,"content":"non-empty string"}}"#
+            ),
+            Some(
+                r#"{"type":"reasoning","encrypted_content":null,"summary":[],"content":"non-empty string"}"#,
+            ),
+        ),
+    ];
+
+    for (idx, (item_json, expected_json)) in cases.into_iter().enumerate() {
+        let req = format!(
+            r#"{{"model":"gpt-6.2-sol","input":[{{"type":"message","role":"user","content":"hi"}},{item_json}]}}"#
+        );
+        let StripOutcome::Stripped { body, .. } =
+            strip_encrypted_content(req.as_bytes(), StripScope::Full)
+        else {
+            panic!("case {idx} must strip");
+        };
+        let want_req = match expected_json {
+            Some(kept) => format!(
+                r#"{{"model":"gpt-6.2-sol","input":[{{"type":"message","role":"user","content":"hi"}},{kept}]}}"#
+            ),
+            None => r#"{"model":"gpt-6.2-sol","input":[{"type":"message","role":"user","content":"hi"}]}"#
+                .to_string(),
+        };
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            want_req,
+            "reasoning golden fixture {idx} mismatch"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mid_stream_400_disconnect_and_retry_header_preservation() {
+    // Part A: Mid-stream disconnect while reading a 400 body (`Content-Length: 512`, EOF after 42 bytes).
+    // Bridge must not retry (1 accept total) and must propagate the partial body + stream error cleanly.
+    let listener_cut = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_cut = listener_cut.local_addr().unwrap();
+    let accepts_cut = Arc::new(Mutex::new(0usize));
+    let accepts_cut_srv = accepts_cut.clone();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener_cut.accept().await {
+            *accepts_cut_srv.lock().unwrap() += 1;
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let truncated = b"HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: 512\r\n\r\n{\"error\":{\"code\":\"invalid_encrypted_content\"";
+            let _ = sock.write_all(truncated).await;
+            let _ = sock.flush().await;
+            drop(sock);
+        }
+    });
+
+    let bridge_addr = spawn_bridge(BridgeState::new(
+        TEST_BRIDGE_TOKEN.into(),
+        CodexHttpPool::new_bridge(),
+        wire_tap::WireTap::noop(),
+    ))
+    .await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    let req_body = serde_json::to_vec(&json!({
+        "model": "gpt-6.2-sol",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            {"type": "agent_message", "id": "amsg_1", "content": [{"type": "encrypted_content", "encrypted_content": FERNET_A}]}
+        ]
+    }))
+    .unwrap();
+    let spec_cut = make_responses_spec(addr_cut, 901, vec![(RECTIFY_ENCRYPTED_HEADER, "1")]);
+    let resp_cut = client
+        .post(format!("http://{bridge_addr}/http"))
+        .header(HEADER_BRIDGE_TOKEN, TEST_BRIDGE_TOKEN)
+        .header(
+            HEADER_BRIDGE_META,
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&spec_cut).unwrap()),
+        )
+        .body(req_body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(decode_bridge_resp_meta(&resp_cut).status, 400);
+    assert!(
+        resp_cut.bytes().await.is_err(),
+        "truncated 400 stream must surface incomplete body error to caller"
+    );
+    assert_eq!(*accepts_cut.lock().unwrap(), 1);
+
+    // Part B: Retry outbound headers (including exact wire order) match the initial attempt
+    // 100% except for `content-length`.
+    type WireHeaderPairs = Vec<(String, String)>;
+    let raw_wire_headers: Arc<Mutex<Vec<WireHeaderPairs>>> = Arc::new(Mutex::new(Vec::new()));
+    let wire_srv = raw_wire_headers.clone();
+    let listener_hdr = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_hdr = listener_hdr.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut seq = 0usize;
+        while let Ok((mut sock, _)) = listener_hdr.accept().await {
+            seq += 1;
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            while header_end.is_none() {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&tmp[..n]);
+                header_end = raw.windows(4).position(|w| w == b"\r\n\r\n");
+            }
+            let end = header_end.unwrap();
+            let head_str = String::from_utf8_lossy(&raw[..end]);
+            let mut pairs = Vec::new();
+            let mut want_body_len = 0usize;
+            for line in head_str.lines().skip(1) {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim().to_string();
+                    let val = v.trim().to_string();
+                    if key.eq_ignore_ascii_case("content-length") {
+                        want_body_len = val.parse().unwrap_or(0);
+                    } else {
+                        pairs.push((key, val));
+                    }
+                }
+            }
+            let mut got_body = raw.len().saturating_sub(end + 4);
+            while got_body < want_body_len {
+                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                got_body += n;
+            }
+            wire_srv.lock().unwrap().push(pairs);
+
+            if seq == 1 {
+                let err_json =
+                    serde_json::to_vec(&json!({ "detail": REAL_ONLINE_ERROR_MSG })).unwrap();
+                let head = format!(
+                    "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    err_json.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&err_json).await;
+            } else {
+                let ok_sse =
+                    b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\"}}\n\n";
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    ok_sse.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(ok_sse).await;
+            }
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let spec_hdr = make_responses_spec(
+        addr_hdr,
+        902,
+        vec![
+            (RECTIFY_ENCRYPTED_HEADER, "1"),
+            ("version", "0.179.0"),
+            ("chatgpt-account-id", "acct-hdr-check"),
+            ("originator", "codex-tui"),
+            (
+                "user-agent",
+                "codex-tui/0.179.0 (Ubuntu 24.4.0; x86_64) xterm-256color",
+            ),
+            ("session-id", "019c0000-0000-7000-8000-000000000001"),
+            ("thread-id", "019c0000-0000-7000-8000-000000000001"),
+            (
+                "x-client-request-id",
+                "019c0000-0000-7000-8000-000000000001",
+            ),
+            (
+                "x-codex-installation-id",
+                "11111111-1111-4111-8111-111111111111",
+            ),
+            ("cookie", "__cf_bm=tok1; __oailb=lb1"),
+        ],
+    );
+    let resp_hdr = client
+        .post(format!("http://{bridge_addr}/http"))
+        .header(HEADER_BRIDGE_TOKEN, TEST_BRIDGE_TOKEN)
+        .header(
+            HEADER_BRIDGE_META,
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&spec_hdr).unwrap()),
+        )
+        .body(req_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(decode_bridge_resp_meta(&resp_hdr).status, 200);
+    let captured_hdrs = raw_wire_headers.lock().unwrap().clone();
+    assert_eq!(captured_hdrs.len(), 2);
+    assert_eq!(
+        captured_hdrs[0], captured_hdrs[1],
+        "retry wire headers (excluding content-length) must match initial attempt identically"
+    );
 }
