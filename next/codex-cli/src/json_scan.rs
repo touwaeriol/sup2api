@@ -405,3 +405,83 @@ pub(crate) fn extract_event_type_fast(payload: &str) -> Option<Cow<'_, str>> {
         }
     }
 }
+
+#[derive(Debug, Clone)]
+pub(crate) struct JsonObjectMember<'a> {
+    pub key: Cow<'a, str>,
+    pub member_span: (usize, usize),
+    pub val_span: (usize, usize),
+}
+
+/// Scans a JSON object `{ ... }` starting at `b[start] == b'{'`, returning
+/// `(end_exclusive, members)` without building a DOM.
+pub(crate) fn scan_json_object_members(
+    b: &[u8],
+    start: usize,
+) -> Option<(usize, Vec<JsonObjectMember<'_>>)> {
+    if b.get(start) != Some(&JSON_OPEN_BRACE) {
+        return None;
+    }
+    let mut i = skip_json_ws(b, start + 1);
+    let mut members = Vec::new();
+    if b.get(i) == Some(&JSON_CLOSE_BRACE) {
+        return Some((i + 1, members));
+    }
+
+    loop {
+        let key_start = i;
+        let (key_end, key_escaped) = scan_json_string(b, key_start)?;
+        i = skip_json_ws(b, key_end);
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        let val_start = skip_json_ws(b, i + 1);
+        let val_end = skip_json_value(b, val_start)?;
+
+        let key = if key_escaped {
+            Cow::Owned(serde_json::from_slice::<String>(&b[key_start..key_end]).ok()?)
+        } else {
+            Cow::Borrowed(std::str::from_utf8(&b[key_start + 1..key_end - 1]).ok()?)
+        };
+        members.push(JsonObjectMember {
+            key,
+            member_span: (key_start, val_end),
+            val_span: (val_start, val_end),
+        });
+
+        i = skip_json_ws(b, val_end);
+        match *b.get(i)? {
+            b',' => i = skip_json_ws(b, i + 1),
+            JSON_CLOSE_BRACE => return Some((i + 1, members)),
+            _ => return None,
+        }
+    }
+}
+
+/// Scans a JSON array `[ ... ]` starting at `b[start] == b'['`, returning
+/// `(end_exclusive, element_spans)` without building a DOM.
+pub(crate) fn scan_json_array_elements(
+    b: &[u8],
+    start: usize,
+) -> Option<(usize, Vec<(usize, usize)>)> {
+    if b.get(start) != Some(&JSON_OPEN_BRACKET) {
+        return None;
+    }
+    let mut i = skip_json_ws(b, start + 1);
+    let mut elems = Vec::new();
+    if b.get(i) == Some(&JSON_CLOSE_BRACKET) {
+        return Some((i + 1, elems));
+    }
+
+    loop {
+        let elem_start = i;
+        let elem_end = skip_json_value(b, elem_start)?;
+        elems.push((elem_start, elem_end));
+        i = skip_json_ws(b, elem_end);
+        match *b.get(i)? {
+            b',' => i = skip_json_ws(b, i + 1),
+            JSON_CLOSE_BRACKET => return Some((i + 1, elems)),
+            _ => return None,
+        }
+    }
+}

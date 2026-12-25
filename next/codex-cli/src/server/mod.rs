@@ -22,6 +22,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
+use crate::encrypted_rectify::RectifyMemory;
 use crate::http_client::CodexHttpPool;
 use crate::{wire_tap, ws_upstream};
 pub(crate) use envelope::{
@@ -91,6 +92,7 @@ pub fn parse_serve_args(args: &[String]) -> Result<ServeListenTarget, String> {
 pub(crate) struct BridgeState {
     pub(crate) token: String,
     pub(crate) pool: CodexHttpPool,
+    pub(crate) rectify_memory: RectifyMemory,
     pub(crate) ws_permits: Arc<tokio::sync::Semaphore>,
     pub(crate) ws_accounts: Arc<ws_upstream::AccountConns>,
     pub(crate) wire_tap: wire_tap::WireTap,
@@ -101,6 +103,7 @@ impl BridgeState {
         Self {
             token,
             pool,
+            rectify_memory: RectifyMemory::new(),
             ws_permits: Arc::new(tokio::sync::Semaphore::new(MAX_WS_RELAYS)),
             ws_accounts: Arc::new(ws_upstream::AccountConns::default()),
             wire_tap,
