@@ -2,6 +2,7 @@
 //! HTTP `POST /backend-api/codex/responses` requests (design §§3–6, 8–10).
 
 mod detect;
+mod json_splice;
 mod memory;
 mod strip;
 
@@ -13,27 +14,28 @@ use futures_util::StreamExt;
 use http::{HeaderMap, StatusCode, Version};
 
 use detect::{detect_encrypted_content_error, DetectedEncryptedError};
+use json_splice::extend_unique_digests;
 pub(crate) use memory::RectifyMemory;
 use strip::{strip_encrypted_content, StripOutcome, StripScope};
 
 use crate::http_client::{decode_body_bounded, CodexHttpPool, HttpRequestSpec};
 
-pub const RECTIFY_ENCRYPTED_HEADER: &str = "x-sub2api-codex-rectify-encrypted";
+const RECTIFY_ENCRYPTED_HEADER: &str = "x-sub2api-codex-rectify-encrypted";
 const RECTIFY_ENABLED_VALUE: &str = "1";
 
-pub(crate) const MAX_RECTIFY_RETRIES: usize = 2;
-pub(crate) const MAX_ERROR_RAW_BYTES: usize = 256 * 1024;
-pub(crate) const MAX_ERROR_DECODED_BYTES: usize = 512 * 1024;
+const MAX_RECTIFY_RETRIES: usize = 2;
+const MAX_ERROR_RAW_BYTES: usize = 256 * 1024;
+const MAX_ERROR_DECODED_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RectifyStage {
+enum RectifyStage {
     Remembered,
     Targeted,
     Full,
 }
 
 impl RectifyStage {
-    pub(crate) const fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Self::Remembered => "remembered",
             Self::Targeted => "targeted",
@@ -158,7 +160,7 @@ pub(crate) async fn execute(
         if stage == RectifyStage::Full {
             tried_full = true;
         }
-        extend_unique(&mut collected_digests, digests);
+        extend_unique_digests(&mut collected_digests, digests);
         log_rectify(account_id, stage, stripped_items);
         current_body = Bytes::from(next_body_vec);
 
@@ -237,14 +239,6 @@ fn plan_retry_strip(
     }
 }
 
-fn extend_unique(dst: &mut Vec<String>, src: Vec<String>) {
-    for d in src {
-        if !d.is_empty() && !dst.contains(&d) {
-            dst.push(d);
-        }
-    }
-}
-
 async fn inspect_bad_request_response(resp: reqwest::Response) -> BadRequestInspection {
     let status = resp.status();
     let version = resp.version();
@@ -275,7 +269,13 @@ async fn inspect_bad_request_response(resp: reqwest::Response) -> BadRequestInsp
             }
             Err(err) => {
                 let prefix = futures_util::stream::iter(chunks.into_iter().map(Ok));
-                let tail_err = futures_util::stream::once(async move { Err(err) });
+                // Yield once before surfacing the stream error so hyper flushes the
+                // response headers and already-read prefix bytes instead of aborting
+                // an unflushed write buffer.
+                let tail_err = futures_util::stream::once(async move {
+                    tokio::task::yield_now().await;
+                    Err(err)
+                });
                 return BadRequestInspection::PassThrough(build_reqwest_response(
                     status,
                     version,

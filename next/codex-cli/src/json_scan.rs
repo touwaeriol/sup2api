@@ -408,9 +408,9 @@ pub(crate) fn extract_event_type_fast(payload: &str) -> Option<Cow<'_, str>> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct JsonObjectMember<'a> {
-    pub key: Cow<'a, str>,
-    pub member_span: (usize, usize),
-    pub val_span: (usize, usize),
+    pub(crate) key: Cow<'a, str>,
+    pub(crate) member_span: (usize, usize),
+    pub(crate) val_span: (usize, usize),
 }
 
 /// Scans a JSON object `{ ... }` starting at `b[start] == b'{'`, returning

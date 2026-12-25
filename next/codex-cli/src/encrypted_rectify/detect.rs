@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-pub(crate) const INVALID_ENCRYPTED_CONTENT_CODE: &str = "invalid_encrypted_content";
+const INVALID_ENCRYPTED_CONTENT_CODE: &str = "invalid_encrypted_content";
 
 const ENCRYPTED_SUBJECT_PHRASES: &[&str] =
     &["encrypted content", "encrypted function output content"];
@@ -50,13 +50,13 @@ const MAX_EXTRACTED_ITEM_ID_LEN: usize = 256;
 const NON_ID_STOPWORDS: &[&str] = &["could", "cannot", "can't", "unable", "failed", "was", "is"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DetectedEncryptedError {
-    pub item_id: Option<String>,
+pub(super) struct DetectedEncryptedError {
+    pub(super) item_id: Option<String>,
 }
 
 /// Inspects a decoded HTTP response payload and returns `Some` iff `status == 400`
 /// and the error matches the encrypted-content verification criteria in design §4.
-pub(crate) fn detect_encrypted_content_error(
+pub(super) fn detect_encrypted_content_error(
     status: u16,
     decoded_body: &[u8],
 ) -> Option<DetectedEncryptedError> {
@@ -144,7 +144,7 @@ fn matches_encrypted_failure_message(message: &str) -> bool {
 
 /// Extracts a named item ID from patterns like `for item amsg_xxx`,
 /// `for item 'amsg_xxx'`, or `for item "amsg_xxx"`.
-pub(crate) fn extract_named_item_id(message: &str) -> Option<String> {
+pub(super) fn extract_named_item_id(message: &str) -> Option<String> {
     const MARKER: &str = "for item";
     let bytes = message.as_bytes();
     let mut pos = 0usize;
