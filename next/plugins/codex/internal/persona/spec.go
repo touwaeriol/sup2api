@@ -114,7 +114,7 @@ func ResolvePersonaTelemetrySpec(originator, clientName string) PersonaTelemetry
 		case lower == "codex-tui" || lower == "codex_tui":
 			return PersonaTelemetrySpec{
 				OTLPServiceName: OtelAppServerServiceName, ProcessStartOriginator: OtelAppServerServiceName,
-				AppServerClient: cmp.Or(cli, orig, DefaultOriginator), RPCTransport: "websocket",
+				AppServerClient: cmp.Or(cli, orig, TUIOriginator), RPCTransport: "websocket",
 				BaseSessionSource: "cli", OTLPSessionSource: "vscode",
 			}
 		case lower == "codex-app-server" || lower == "codex-app-server-sdk":
@@ -150,7 +150,7 @@ func ResolvePersonaTelemetrySpec(originator, clientName string) PersonaTelemetry
 
 	return PersonaTelemetrySpec{
 		OTLPServiceName: OtelAppServerServiceName, ProcessStartOriginator: OtelAppServerServiceName,
-		AppServerClient: cmp.Or(cli, orig, DefaultOriginator), RPCTransport: "websocket",
+		AppServerClient: cmp.Or(cli, orig, TUIOriginator), RPCTransport: "websocket",
 		BaseSessionSource: "cli", OTLPSessionSource: "vscode",
 	}
 }

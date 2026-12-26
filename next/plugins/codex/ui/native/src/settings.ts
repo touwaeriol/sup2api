@@ -1,6 +1,5 @@
-import type { Rule, Rules } from '@sub2api/ui'
+import type { Rules } from '@sub2api/ui'
 import type { AutomationDefaults, ThresholdDir } from './host'
-import { isLinuxUserAgent } from './presets/parser'
 
 // The plugin settings (Go: codex.Settings, checked again by parseSettings,
 // which is final): the client headers of the accounts that set none, ""
@@ -53,27 +52,8 @@ export const HEADER_VALUE = /^[^\x00-\x08\x0A-\x1F\x7F]*$/
 /** Canonical RFC 9562 UUID v4 string (Go: codex.isUUIDv4). */
 export const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
-/** Validates optional `user_agent`: RFC 9110 header value and Linux-only OS when non-empty. */
-export function linuxUserAgentRule(
-  invalidMsg: () => string = () => 'Must not contain control characters other than tab',
-  notLinuxMsg: () => string = () =>
-    "The system in the User-Agent's parentheses must be Linux or a Linux distribution, e.g. (Ubuntu 24.4.0; x86_64)"
-): Rule {
-  return {
-    type: 'string',
-    validator: (v) => {
-      if (v === undefined || v === null) return true
-      if (typeof v !== 'string') return invalidMsg()
-      if (!HEADER_VALUE.test(v)) return invalidMsg()
-      const s = v.trim()
-      if (!s) return true
-      return isLinuxUserAgent(s) ? true : notLinuxMsg()
-    }
-  }
-}
-
 export const SETTINGS_RULES: Rules<CodexSettingsValue> = {
-  user_agent: linuxUserAgentRule(),
+  user_agent: { type: 'string', pattern: HEADER_VALUE },
   originator: { type: 'string', pattern: HEADER_VALUE },
   session_pool_size: { type: 'integer', min: 0, max: 64 },
   session_ttl_minutes: { type: 'integer', min: 5, max: 1440 },

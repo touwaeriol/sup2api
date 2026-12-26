@@ -111,13 +111,19 @@ func TestUnifiedCredentialsAndValidation(t *testing.T) {
 		t.Fatalf("unexpected change on already-clean masked creds: %+v", respMasked)
 	}
 
-	// Valid explicit Linux User-Agent is accepted cleanly.
-	respLinux := ValidateCredentials(&pluginv1.ValidateCredentialsRequest{
-		AccountType:     TypeOAuth,
-		CredentialsJson: `{"access_token":"at","installation_id":"489dac31-1e60-4600-a1fa-60a6bfea118e","user_agent":"codex-tui/0.179.0 (Fedora 41.0.0; x86_64) kitty (codex-tui; 0.179.0)","originator":"codex-tui"}`,
-	})
-	if len(respLinux.GetErrors()) != 0 {
-		t.Fatalf("expected valid Linux User-Agent to pass, got %v", respLinux.GetErrors())
+	// Valid explicit macOS, Windows, and Linux User-Agents are accepted cleanly.
+	for _, validUA := range []string{
+		`{"access_token":"at","installation_id":"489dac31-1e60-4600-a1fa-60a6bfea118e","user_agent":"Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)","originator":"Codex Desktop"}`,
+		`{"access_token":"at","installation_id":"489dac31-1e60-4600-a1fa-60a6bfea118e","user_agent":"codex-tui/0.179.0 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.179.0)","originator":"codex-tui"}`,
+		`{"access_token":"at","installation_id":"489dac31-1e60-4600-a1fa-60a6bfea118e","user_agent":"codex-tui/0.179.0 (Fedora 41.0.0; x86_64) kitty (codex-tui; 0.179.0)","originator":"codex-tui"}`,
+	} {
+		respValid := ValidateCredentials(&pluginv1.ValidateCredentialsRequest{
+			AccountType:     TypeOAuth,
+			CredentialsJson: validUA,
+		})
+		if len(respValid.GetErrors()) != 0 {
+			t.Fatalf("expected valid User-Agent %s to pass, got %v", validUA, respValid.GetErrors())
+		}
 	}
 
 	// Rejection cases.
@@ -133,9 +139,6 @@ func TestUnifiedCredentialsAndValidation(t *testing.T) {
 		{TypeOAuth, `{"access_token":123}`, "access_token", "pattern"},
 		{TypeOAuth, `{"access_token":"x","installation_id":"not-a-uuid"}`, "installation_id", "pattern"},
 		{TypeOAuth, `{"access_token":"x","user_agent":"bad\nua"}`, "user_agent", "pattern"},
-		{TypeOAuth, `{"access_token":"x","user_agent":"Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)"}`, "user_agent", "linux_only"},
-		{TypeOAuth, `{"access_token":"x","user_agent":"codex-tui/0.179.0 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.179.0)"}`, "user_agent", "linux_only"},
-		{TypeOAuth, `{"access_token":"x","user_agent":"my-custom-agent/2.0"}`, "user_agent", "linux_only"},
 		{TypeOAuth, `{"access_token":"x","pin_user_agent_version":"yes"}`, "pin_user_agent_version", "pattern"},
 		{TypeOAuth, `{"access_token":"x","expires_at":-5}`, "expires_at", "pattern"},
 	} {

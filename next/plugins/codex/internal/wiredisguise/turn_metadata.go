@@ -105,14 +105,14 @@ func applyRegularRootTurnPersonaFields(
 	}
 	m["thread_source"] = "user"
 	switch {
-	case orig == persona.DefaultOriginator:
+	case orig == persona.TUIOriginator:
 		m["turn_trigger"] = "user"
 	case orig == persona.LegacyOriginator || orig == "codex_exec":
 		m["turn_trigger"] = "exec"
 	default:
 		delete(m, "turn_trigger")
 	}
-	if orig == persona.DefaultOriginator {
+	if orig == persona.TUIOriginator {
 		m["workspace_kind"] = "projectless"
 	} else {
 		delete(m, "workspace_kind")

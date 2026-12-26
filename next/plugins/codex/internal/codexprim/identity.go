@@ -16,8 +16,12 @@ const (
 	DefaultOfficialVersion = "0.179.0"
 	// DefaultDesktopCalVer is the default Codex Desktop client CalVer suffix.
 	DefaultDesktopCalVer = "26.1215.22330"
-	// DefaultOriginator is the interactive TUI app-server client name.
-	DefaultOriginator = "codex-tui"
+	// DesktopOriginator is the official Codex Desktop app-server client name.
+	DesktopOriginator = "Codex Desktop"
+	// TUIOriginator is the interactive TUI app-server client name.
+	TUIOriginator = "codex-tui"
+	// DefaultOriginator is the built-in default client originator (MacOS · Desktop).
+	DefaultOriginator = DesktopOriginator
 	// LegacyOriginator is DEFAULT_ORIGINATOR in codex-rs ("codex_cli_rs").
 	LegacyOriginator = "codex_cli_rs"
 	// WhamFallbackOriginator is DEFAULT_ORIGINATOR in codex-rs before TUI client initialization.
@@ -92,7 +96,7 @@ func WhamUserAgent(ua, version string) string {
 	ver := cmp.Or(strings.TrimSpace(version), DefaultOfficialVersion)
 	trimmed := strings.TrimSpace(ua)
 	if trimmed == "" {
-		return WhamFallbackOriginator + "/" + ver + " (Ubuntu 24.4.0; x86_64) xterm-256color"
+		return DesktopOriginator + "/" + ver + " (Mac OS 15.7.1; arm64) unknown"
 	}
 	rawOrig, rawVer, sysInside, term, _, ok := ParseOfficialUserAgent(trimmed)
 	if !ok {
@@ -101,7 +105,7 @@ func WhamUserAgent(ua, version string) string {
 	uaOrig := strings.TrimSpace(rawOrig)
 	uaVer := cmp.Or(strings.TrimSpace(rawVer), ver)
 	prefix := uaOrig
-	if prefix == "" || strings.EqualFold(prefix, DefaultOriginator) || strings.EqualFold(prefix, "codex_tui") {
+	if prefix == "" || strings.EqualFold(prefix, TUIOriginator) || strings.EqualFold(prefix, "codex_tui") {
 		prefix = WhamFallbackOriginator
 	}
 	return prefix + "/" + uaVer + " (" + sysInside + ") " + term

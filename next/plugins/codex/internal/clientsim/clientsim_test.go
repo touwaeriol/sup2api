@@ -178,9 +178,9 @@ func TestSimulatorSinglePassUpstreamTestAuxAndLifecycle(t *testing.T) {
 		!gjson.Get(testResp.GetHeaders()["x-codex-turn-metadata"], "analytics_enabled").Bool() {
 		t.Fatalf("SimulateTest headers/analytics_enabled mismatch: %v", testResp.GetHeaders())
 	}
-	if !strings.Contains(gjson.Get(testResp.GetBodyJson(), "input.0.content.0.text").Str, "<environment_context>\n  <cwd>/home/user</cwd>\n  <shell>bash</shell>\n</environment_context>") ||
+	if !strings.Contains(gjson.Get(testResp.GetBodyJson(), "input.0.content.0.text").Str, "<environment_context>\n  <cwd>/Users/user</cwd>\n  <shell>zsh</shell>\n</environment_context>") ||
 		gjson.Get(testResp.GetBodyJson(), "input.1.content.0.text").Str != "ping" {
-		t.Fatalf("SimulateTest missing Linux environment_context before ping: %s", testResp.GetBodyJson())
+		t.Fatalf("SimulateTest missing macOS environment_context before ping: %s", testResp.GetBodyJson())
 	}
 
 	// Unpersisted AccountID == 0 SimulateTest must succeed cleanly and start 0 telemetry keys or workers.
@@ -189,7 +189,7 @@ func TestSimulatorSinglePassUpstreamTestAuxAndLifecycle(t *testing.T) {
 		t.Fatalf("SimulateTest AccountID=0 failed: resp=%v err=%v", zeroResp, err)
 	}
 
-	// Bare IsProbe request gets Linux <environment_context>, analytics_enabled following settings, and read-only borrows active pool!
+	// Bare IsProbe request gets macOS <environment_context>, analytics_enabled following settings, and read-only borrows active pool!
 	probeUp, err := sim.SimulateUpstream(ctx, UpstreamInput{
 		Request: &pluginv1.ExecuteRequest{
 			Meta: &pluginv1.RequestMeta{SessionFingerprint: "probe-mc-1", RequestId: "probe-req-1"},
@@ -210,9 +210,9 @@ func TestSimulatorSinglePassUpstreamTestAuxAndLifecycle(t *testing.T) {
 	if !gjson.Get(builtProbe.GetHeaders()["x-codex-turn-metadata"], "analytics_enabled").Bool() {
 		t.Fatalf("IsProbe analytics_enabled must follow EffectiveTelemetryEnabled(): %s", builtProbe.GetHeaders()["x-codex-turn-metadata"])
 	}
-	if !strings.Contains(gjson.GetBytes(builtProbe.GetBody(), "input.0.content.0.text").Str, "<environment_context>\n  <cwd>/home/user</cwd>\n  <shell>bash</shell>\n</environment_context>") ||
+	if !strings.Contains(gjson.GetBytes(builtProbe.GetBody(), "input.0.content.0.text").Str, "<environment_context>\n  <cwd>/Users/user</cwd>\n  <shell>zsh</shell>\n</environment_context>") ||
 		gjson.GetBytes(builtProbe.GetBody(), "input.1.content.0.text").Str != "Reply OK" {
-		t.Fatalf("IsProbe missing injected Linux environment_context: %s", string(builtProbe.GetBody()))
+		t.Fatalf("IsProbe missing injected macOS environment_context: %s", string(builtProbe.GetBody()))
 	}
 	if gjson.Get(builtProbe.GetHeaders()["x-codex-turn-metadata"], "root_turn_id").Str == gjson.Get(builtProbe.GetHeaders()["x-codex-turn-metadata"], "turn_id").Str {
 		t.Fatalf("expected IsProbe on active account 42 to read-only borrow active RootTurnSlot: %s", builtProbe.GetHeaders()["x-codex-turn-metadata"])

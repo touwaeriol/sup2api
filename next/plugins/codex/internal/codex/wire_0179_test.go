@@ -889,7 +889,9 @@ func TestWire0179SanitizationSubagentFutureTimestampAndTurnHistory(t *testing.T)
 		t.Fatalf("sequential_cutoff stream_options must be kept clean: %s", gRoot.Get("stream_options").Raw)
 	}
 	tmRoot := gjson.Parse(hdrRoot["x-codex-turn-metadata"])
-	if tmRoot.Get("workspace_kind").Str != "projectless" ||
+	if tmRoot.Get("workspace_kind").Exists() ||
+		tmRoot.Get("turn_trigger").Exists() ||
+		tmRoot.Get("sandbox").Str != "seatbelt" ||
 		tmRoot.Get("agent_name").Str != "/root" ||
 		tmRoot.Get("subagent_kind").Exists() ||
 		tmRoot.Get("turn_started_at_unix_ms").Raw != "1799999999123" {
@@ -1403,8 +1405,8 @@ func TestWire0179Part1AuditFixes(t *testing.T) {
 		t.Fatalf("non-guardian guardian_credits_requested must always be 'true', got %q", gNonRL.Get("client_metadata.guardian_credits_requested").Str)
 	}
 	tmProbe := gjson.Parse(probeUp.GetHeaders()["x-codex-turn-metadata"])
-	if !tmProbe.Get("analytics_enabled").Bool() || tmProbe.Get("turn_trigger").Str != "user" {
-		t.Fatalf("system probe analytics_enabled (follows EffectiveTelemetryEnabled=true) / persona turn_trigger=user failed: %s", tmProbe.Raw)
+	if !tmProbe.Get("analytics_enabled").Bool() || tmProbe.Get("turn_trigger").Exists() || tmProbe.Get("workspace_kind").Exists() {
+		t.Fatalf("system probe analytics_enabled (follows EffectiveTelemetryEnabled=true) / Codex Desktop omits turn_trigger & workspace_kind failed: %s", tmProbe.Raw)
 	}
 
 	// Invalid prompt_cache_options & access_programs are deleted, and RLite drops standard-only include items.

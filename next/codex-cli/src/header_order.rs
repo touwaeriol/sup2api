@@ -33,15 +33,26 @@ const BLOCKED_TRACE_AND_CORRELATION_HEADERS: &[&str] = &[
     "cf-ray",
     "cf-ipcountry",
     "cf-visitor",
+    "cf-connecting-ip",
+    "accept-language",
+    "x-forwarded-for",
+    "x-real-ip",
+    "x-client-ip",
+    "true-client-ip",
+    "forwarded",
+    "x-request-id",
+    "x-correlation-id",
+    "x-b3-traceid",
+    "x-b3-spanid",
+    "x-amzn-trace-id",
 ];
 
 /// True when `name` is a non-Codex foreign client SDK header (`x-claude-*`,
-/// `anthropic-*`, `x-stainless-*`, `x-goog-*`) or a W3C/Sentry/OpenAI/Cloudflare
-/// tracing or client/edge-correlation header (`traceparent`, `tracestate`,
-/// `baggage`, `sentry-trace`, `oai-device-id`, `oai-client-session`, `cf-ray`,
-/// `cf-ipcountry`, `cf-visitor`). Bridge HTTP and WebSocket requests strip these
-/// before wire serialization so cross-protocol or failover sessions never leak
-/// downstream client correlation headers to `chatgpt.com`.
+/// `anthropic-*`, `x-stainless-*`, `x-goog-*`) or a downstream tracing,
+/// reverse-proxy IP, browser-language, or client/edge-correlation header
+/// (`BLOCKED_TRACE_AND_CORRELATION_HEADERS`). Bridge HTTP and WebSocket
+/// requests strip these before wire serialization so cross-protocol or failover
+/// sessions never leak downstream correlation headers to `chatgpt.com`.
 pub(crate) fn is_foreign_client_sdk_header(name: &str) -> bool {
     let trimmed = name.trim();
     FOREIGN_CLIENT_SDK_PREFIXES.iter().any(|p| {
@@ -328,6 +339,18 @@ mod tests {
             "CF-IPCountry",
             "cf-visitor",
             "CF-Visitor",
+            "CF-Connecting-IP",
+            "Accept-Language",
+            "X-Forwarded-For",
+            "X-Real-IP",
+            "X-Client-IP",
+            "True-Client-IP",
+            "Forwarded",
+            "X-Request-Id",
+            "X-Correlation-Id",
+            "X-B3-TraceId",
+            "X-B3-SpanId",
+            "X-Amzn-Trace-Id",
             "x-claude-code-session-id",
             "Anthropic-Beta",
             "x-stainless-os",
@@ -360,6 +383,7 @@ mod tests {
         }
         assert!(!is_foreign_client_sdk_header("traceparent-custom"));
         assert!(!is_foreign_client_sdk_header("oai-device-id-extra"));
+        assert!(!is_foreign_client_sdk_header("x-client-request-id"));
     }
 
     #[tokio::test]

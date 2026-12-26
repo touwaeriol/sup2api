@@ -891,14 +891,14 @@ func assertCodex0172Headers(t *testing.T, what string, h http.Header, wantToken,
 	if got := h.Get("Chatgpt-Account-Id"); got != "acct-wire-1" {
 		t.Fatalf("%s: chatgpt-account-id=%q", what, got)
 	}
-	// The plugin's default identity is the official interactive TUI's.
-	if got := h.Get("Originator"); got != "codex-tui" {
+	// The plugin's default identity is official MacOS · Desktop.
+	if got := h.Get("Originator"); got != "Codex Desktop" {
 		t.Fatalf("%s: originator=%q", what, got)
 	}
 	if got := h.Get("Version"); got != "0.179.0" {
 		t.Fatalf("%s: version=%q", what, got)
 	}
-	if ua := h.Get("User-Agent"); !strings.HasPrefix(ua, "codex-tui/0.179.0 (") || !strings.HasSuffix(ua, " (codex-tui; 0.179.0)") {
+	if ua := h.Get("User-Agent"); !strings.HasPrefix(ua, "Codex Desktop/0.179.0 (Mac OS ") || !strings.HasSuffix(ua, " (Codex Desktop; 26.1215.22330)") {
 		t.Fatalf("%s: user-agent=%q", what, ua)
 	}
 	sid := h.Get("Session-Id")
@@ -1067,7 +1067,7 @@ func TestCodexEndToEndWireAlignment(t *testing.T) {
 		}
 		isRefresh := ac.Path == "/oauth/token" && strings.HasPrefix(ac.Headers.Get("Content-Type"), "application/json")
 		if (!isRefresh && (ac.Headers.Get("Originator") != "" || ac.Headers.Get("User-Agent") != "")) ||
-			(isRefresh && (ac.Headers.Get("Originator") != "codex-tui" || !strings.HasPrefix(ac.Headers.Get("User-Agent"), "codex-tui/0.179.0 ("))) {
+			(isRefresh && (ac.Headers.Get("Originator") != "Codex Desktop" || !strings.HasPrefix(ac.Headers.Get("User-Agent"), "Codex Desktop/0.179.0 ("))) {
 			t.Fatalf("auth call %d headers: %v", i, ac.Headers)
 		}
 	}
@@ -1330,7 +1330,7 @@ func TestCodexEndToEndWireAlignment(t *testing.T) {
 		(strings.Contains(uh.Get("Cookie"), wantCookie1) && len(uh) == 7)
 	if uh.Get("Authorization") != "Bearer "+accessToken || uh.Get("Chatgpt-Account-Id") != "acct-wire-1" ||
 		uh.Get("X-Openai-Codex-Luna-Reserve") != "1" || uh.Get("Accept") != "*/*" || uh.Get("Accept-Encoding") != "zstd,gzip" ||
-		!strings.HasPrefix(uh.Get("User-Agent"), "codex-tui/0.179.0 (") || uh.Get("Originator") != "" ||
+		!strings.HasPrefix(uh.Get("User-Agent"), "Codex Desktop/0.179.0 (") || uh.Get("Originator") != "" ||
 		!uhCookieOK ||
 		usageCalls[0].SNI != "chatgpt.com" {
 		t.Fatalf("usage query headers: %v (sni %s)", uh, usageCalls[0].SNI)
@@ -1364,7 +1364,7 @@ func TestCodexEndToEndWireAlignment(t *testing.T) {
 	lhCookieOK := (lh.Get("Cookie") == "" && len(lh) == 5) ||
 		(strings.Contains(lh.Get("Cookie"), wantCookie1) && len(lh) == 6)
 	if lh.Get("Authorization") != "Bearer "+accessToken || lh.Get("Accept") != "*/*" || lh.Get("Originator") != "" ||
-		!strings.HasPrefix(lh.Get("User-Agent"), "codex-tui/0.179.0 (") ||
+		!strings.HasPrefix(lh.Get("User-Agent"), "Codex Desktop/0.179.0 (") ||
 		!lhCookieOK {
 		t.Fatalf("reset list headers: %v", lh)
 	}
@@ -1548,8 +1548,8 @@ func TestCodexEndToEndWireAlignment(t *testing.T) {
 		t.Fatalf("refresh-credentials: %s", r.Raw)
 	}
 	if after := up.allCalls()["auth"]; len(after) != before+1 || after[len(after)-1].Path != "/oauth/token" ||
-		after[len(after)-1].Headers.Get("Originator") != "codex-tui" ||
-		!strings.HasPrefix(after[len(after)-1].Headers.Get("User-Agent"), "codex-tui/0.179.0 (") {
+		after[len(after)-1].Headers.Get("Originator") != "Codex Desktop" ||
+		!strings.HasPrefix(after[len(after)-1].Headers.Get("User-Agent"), "Codex Desktop/0.179.0 (") {
 		t.Fatalf("refresh: %d auth calls after %d: %+v", len(after), before, after)
 	}
 
@@ -1596,14 +1596,14 @@ func TestCodexEndToEndWireAlignment(t *testing.T) {
 			switch c.Path {
 			case "/backend-api/wham/accounts/check":
 				seenAccountsCheck = true
-				if c.Headers.Get("Originator") != "" || !strings.HasPrefix(c.Headers.Get("User-Agent"), "codex_cli_rs/0.179.0 (") {
+				if c.Headers.Get("Originator") != "" || !strings.HasPrefix(c.Headers.Get("User-Agent"), "Codex Desktop/0.179.0 (") {
 					t.Fatalf("wham/accounts/check headers mismatch: %v", c.Headers)
 				}
 			case "/backend-api/wham/statsig/bootstrap", "/v1/rgstr":
 				t.Fatalf("unexpected experimental Statsig call in 0.179.0 default profile: %s", c.Path)
 			case "/backend-api/codex/models":
 				seenModels = true
-				if c.Headers.Get("Originator") != "codex-tui" || c.Headers.Get("Version") != "0.179.0" || c.Headers.Get("X-Codex-Installation-Id") != "" {
+				if c.Headers.Get("Originator") != "Codex Desktop" || c.Headers.Get("Version") != "0.179.0" || c.Headers.Get("X-Codex-Installation-Id") != "" {
 					t.Fatalf("codex/models headers mismatch: %v", c.Headers)
 				}
 			case "/backend-api/wham/settings/user":
@@ -1612,7 +1612,7 @@ func TestCodexEndToEndWireAlignment(t *testing.T) {
 					t.Fatalf("wham/settings/user headers mismatch: %v", c.Headers)
 				}
 			case "/backend-api/codex/analytics-events/events":
-				if c.Headers.Get("Originator") != "codex-tui" {
+				if c.Headers.Get("Originator") != "Codex Desktop" {
 					t.Fatalf("analytics-events headers mismatch: %v", c.Headers)
 				}
 				gjson.GetBytes(c.Body, "events").ForEach(func(_, ev gjson.Result) bool {
@@ -1790,13 +1790,13 @@ func TestCodexEndToEndEncryptedRectify(t *testing.T) {
 	api.mustOK(http.MethodPut, "/plugins/codex/settings", map[string]any{
 		"values": map[string]any{
 			"encrypted_rectify_enabled": false,
-			"user_agent":                "Codex Desktop/0.179.0 (Ubuntu 24.4.0; x86_64) xterm-256color (Codex Desktop; 0.179.0)",
+			"user_agent":                "codex-tui/0.179.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.179.0)",
 		},
 	})
 	cfgDeadline := time.Now().Add(8 * time.Second)
 	for {
 		gotUA := api.mustOK(http.MethodGet, "/p/codex/agent/default", nil).Get("user_agent").String()
-		if strings.HasPrefix(gotUA, "Codex Desktop/") {
+		if strings.HasPrefix(gotUA, "codex-tui/") {
 			break
 		}
 		if time.Now().After(cfgDeadline) {
