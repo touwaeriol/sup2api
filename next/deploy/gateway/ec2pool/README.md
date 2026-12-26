@@ -2,7 +2,7 @@
 
 ec2pool（AWS us-west-2，x86_64）上的 sup2api 是一个独立集群，和 ovh/clicodeplus 集群不共用数据库。同一台机器上还有 sakura-2api、cli-proxy-api、antigravity 和 kin 容器，与 sup2api 无关，操作时不要碰。
 
-## 现状（2026-12-25 起）：ec2pool（32.191.20.99）Caddy 反代至内网 `10.60.1.7:18080`，网关托管单节点，网关 0.1.141、核心 0.3.30；codex 0.8.11（`sub2api-codex-cli` 0.179.0）、modelcheck 0.3.8、moderation 0.16.3、openai 0.7.3、anthropic 0.6.4、gemini 0.6.2、grok_build 0.3.3（另预装 dynweight 0.9.3、newapi 0.3.2、sub2api 0.3.2 等 5 个未启用插件）
+## 现状（2026-12-26 起）：ec2pool（32.191.20.99）Caddy 反代至内网 `10.60.1.7:18080`，网关托管单节点，网关 0.1.141、核心 0.3.30；codex 0.8.13（`sub2api-codex-cli` 0.179.0）、modelcheck 0.3.8、moderation 0.16.3、openai 0.7.3、anthropic 0.6.4、gemini 0.6.2、grok_build 0.3.3（另预装 dynweight 0.9.3、newapi 0.3.2、sub2api 0.3.2 等 5 个未启用插件）
 
 > 2026-12-17 起 `32.191.20.99` 本机的 `sup2api-gw-a` / `sup2api-pg-1` 已停止，`/etc/caddy/sup2api-customer.caddy` 将 `https://sup2api.32.191.20.99.sslip.io`、`sub2api-customer.sakura-api.com` 反代到内网机器 `10.60.1.7:18080`（经 `ec2pool` 跳板访问 `10.60.1.7`）；签名私钥 `sup2api-ec2pool-2026` 与构建目录 `/opt/sup2api-gw/stage/` 仍在 `ec2pool` 上，运行栈（`sup2api-gw-a`、`sup2api-gw-releases`、`sup2api-market-1`、`sup2api-pg-1`、`sup2api-redis-1`）在 `10.60.1.7:/opt/sup2api-gw`。
 >
@@ -15,6 +15,12 @@ ec2pool（AWS us-west-2，x86_64）上的 sup2api 是一个独立集群，和 ov
   - `.env`（0600）：同机 `sup2api-pg-1`（PostgreSQL 16）、`sup2api-redis-1`（Valkey 9）、`SUB2API_MASTER_KEY` 与引导管理员。
 - 入口：`ec2pool`（`32.191.20.99`）宿主机 systemd Caddy 的 `/etc/caddy/sup2api-customer.caddy`（`sub2api-customer.sakura-api.com`、`sup2api.32.191.20.99.nip.io`、`https://sup2api.32.191.20.99.sslip.io`）反代到 `10.60.1.7:18080`。主 Caddyfile 是 `admin off`，`systemctl reload caddy` 会失败，改配置要 `restart`（会断开同一个 Caddy 上其他站点的连接）。
 - 内置插件签名密钥：核心自动读 `builtin/trust.pub`（sha256 `2214b9b910e6ff93bc550ea004c9d75c488146f8eef31f739f83ee7113ca03ad`），本机构建的内置包用 `ec2pool:/opt/sup2api-gw/keys/plugin-sign/sup2api-ec2pool-2026.key` 签名。
+
+## 2026-12-26 codex 0.8.13 与 `sub2api-codex-cli` 0.179.0 零停机在线热升级（含 0.8.12 HTTP 加密内容整流、默认身份切换为 `MacOS · Desktop`、恢复 5 套多平台官方预设与传输桥下游反代/语言/追踪头剥离）
+
+- 代码：`main`/`develop` `86ec05bcce`（PR #112 `d0f4324e49`、晋升 PR #113 `86ec05bcce`，与 server 集群同一提交），在 `ec2pool`（`/opt/sup2api-gw/stage/codex-0.8.13/`，worktree `src-codex-0.8.13`）容器化新编 `sub2api-codex-cli` `0.179.0`（sha256 `9fce56bb88bd714d5f4b1d15a9999f915895c1a3d2dec874edfeb5adc410046c`，`next-check-static-tls.sh` 静态 OpenSSL TLS 校验通过）、原生界面构建与 Go 1.27.5 `gofmt`/`go vet`/`go test`/`sub2api-plugin validate` 全部通过；打包双架构 `codex-0.8.13.s2plugin`（sha256 `6e057629cf2471fdd98430c29c14a91c522971fe1160b8ef8e61d5845006ed02`，内容摘要 `655f25ccc88b71113ddb4ecd0946ee63ef3ef511ce6388f3ad5cac61249a355c`，`source.json` 源码摘要 `4fdf3b5d161d488aac7fdd31c4700492c5545813b0b4cf24a404f546e72ef4c9`、`bin/plugin` amd64 `9d5abd8b6294ecb14eea5667e12755fc18ef0f7f721f1a93c623ebc457696868` / arm64 `0f4aea2b70b7ddde1c05f2c83580d886e260ef9b35b187e6af3f8a024aea9810` 均嵌 `x/net v0.64.0` 且与 server 集群逐字节一致，由 `sup2api-ec2pool-2026` 签名并通过 `trust.pub` `2214b9b9…03ad` 校验）。
+- 热升级与实证（北京时间 15:45–15:54）：传至 `10.60.1.7:/opt/sup2api-gw/rel0330/codex-0.8.13.s2plugin`，经管理 API 审查上传并执行 `POST /api/v1/plugins/codex/upgrade {"version":"0.8.13"}`（rollout `#94`，自 `0.8.11` 升至 `0.8.13`，`1.29s` 平滑收敛），`node-a` 核心 `0.3.30` 零停机（**中断 0 秒**，本机 `18080/readyz` 与公网 `https://sup2api.32.191.20.99.sslip.io/readyz` 全程 `200`）热切换至 **codex 0.8.13**（7 个启用插件全部 `state: active`、`restarts: 0`）；插件设置原样保持（注：`ec2pool` 插件设置仍保留 2026-12-12 显式写入的 `Ubuntu 24.4.0` `user_agent`，如需跟随新的内置 `MacOS · Desktop` 默认可在控制台点“内置默认”清空），`/api/v1/ui/plugins` 声明 `0.8.13`（`CodexPlanBadge`、`CodexResetBadge`、`CodexResetTab`），`POST /api/v1/p/codex/{automation,subscription,reset-credits}/summary` 均返回 `200`，`AUTHURL-ORDER-OK`，存量 73 条非空额度窗口、账号状态与系统设置前后逐字节一致（`DB-INVARIANTS-IDENTICAL`）；分组 1 `gpt-6.3-astra` 临时密钥（`#114`，已删 `204`）携带下游 `X-Forwarded-For`/`Accept-Language`/`X-B3-TraceId` 头经双入口流式与非流式 `/v1/responses` 4/4 `200`、`billed`（`codex@0.8.13`，账号 `#76`，账本 `#1934972`–`#1934975` 与余额差值 `0.00121600` 精确相等），`audit_logs` 后台刷屏 0 条、新增事件死信 0 条，日志 `ERROR 0`、`panic 0`。记录 `10.60.1.7:/opt/sup2api-gw/rel0330/`、`ec2pool:/opt/sup2api-gw/stage/codex-0.8.13/`。
+- 回退：无迁移；若需回退插件，先确认设置中无非 Linux `user_agent` 及 `encrypted_rectify_enabled` 键，再执行 `POST /api/v1/plugins/codex/upgrade {"version":"0.8.11"}`（零停机）。
 
 ## 2026-12-25 核心 0.3.30、codex 0.8.11 与 modelcheck 0.3.8（无迁移，primary-first-v1，本机构建；单客户端特征全链路收敛、请求体异构指纹清洗、内置粘性规则去模型维度与单账号串行探测）
 

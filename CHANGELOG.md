@@ -8,26 +8,34 @@
 
 开发完成、尚未上线的改动。发布时改成发布日期的一节，补上提交、实际版本号和发布过程。
 
-### codex 0.8.13：默认身份切换为 MacOS · Desktop、恢复多平台官方预设与传输桥下游穿透头清洗（未发布；无迁移，核心版本、`hostCompat` 与宿主权限不变）
-
-- **`codex` 0.8.12 → 0.8.13**（含 `sub2api-codex-cli` 0.179.0，`PLUGIN-CODEX.md` 第 62 节）：
-  - **传输桥下游反代/语言/追踪头剥离**：`sub2api-codex-cli` 在 HTTP 桥接与 WebSocket Upgrade 握手双路径新增剥离 `cf-connecting-ip`、`accept-language`、`x-forwarded-for`、`x-real-ip`、`x-client-ip`、`true-client-ip`、`forwarded`、`x-request-id`、`x-correlation-id`、`x-b3-traceid`、`x-b3-spanid`、`x-amzn-trace-id`，阻断下游网关真实 IP、客户端语言偏好与链路追踪头穿透至上游。
-  - **默认身份改为 `MacOS · Desktop` 并恢复多平台预设**：内置默认 `Originator` 切换为 `Codex Desktop`、默认 `User-Agent` 切换为 `Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)`（新授权账号未指定独立配置时保留空 UA 跟随全局配置）；前后端解除 `0.8.11` 引入的 `linux_only` 限制，恢复 `MacOS · Desktop`（默认）、`MacOS · CLI`、`Linux · CLI`、`Windows · Desktop`、`Windows · CLI` 5 套官方预设（终端选项严格收敛为官方 `terminal-detection` 真实标识，随机按钮按 macOS 60% / Windows 30% / Linux 10% 加权抽取）。
-- **回退**：无迁移；若回退至 `0.8.12` / `0.8.11`，需先将已保存的非 Linux `user_agent` 切回 Linux 预设或清空（旧版本强制 `linux_only`）。
-
-### codex 0.8.12：加密内容整流（未发布；无迁移，核心版本、`hostCompat` 与宿主权限不变）
-
-- **`codex` 0.8.11 → 0.8.12**（`PLUGIN-CODEX.md` 第 61 节，CONTRACTS §172.2）：会话换到另一个 ChatGPT 账号后，上游可能无法解密历史里的加密内容并返回 400。随包 `sub2api-codex-cli` 现在会去掉这些内容，用同一账号重发，最多重发 2 次：先只去掉错误点名的那一条，仍失败或找不到时去掉全部。对平台仍是一次请求、一条使用记录，不换号。
-- **新设置“加密内容整流”**（`encrypted_rectify_enabled`，默认打开，旧设置没有这个键也按打开处理）：保存后对新请求生效；关闭后 400 原样返回。
-- **限制**：仅 HTTP，WebSocket 不处理；失效密文的记录只在本节点内存里（1 小时过期，最多 256 个账号、每账号最多 2048 条），超出上限、换节点或重启后最多多一次重发；中间的 400 不进观测，桥整流日志线上按 Debug 级别转发默认不可见；去掉的内容无法恢复，模型可能忘记部分早期内容。
-- **回退**：停用只需关闭开关。退回 0.8.11 或更早之前，如果保存过插件设置，要先从设置里去掉 `encrypted_rectify_enabled`，否则旧版本会以未知键拒绝整份设置。
-
 ### 商店插件补丁版本：用 x/net v0.64.0 重新打包（GO-2026-7051）与 guard 0.5.2 热路径优化（未发布；不随核心内置，核心版本不变）
 
 - **插件**：不在内置清单（`build-go.sh` 的 `BUILTIN_PLUGINS`、`BUILTIN_PLUGINS_INSTALL_ONLY`）里的 5 个插件，已发布的商店包（GitHub Release `plugin-<key>-v<版本>`）仍是 `golang.org/x/net` v0.60.0 构建；它们的 `go.mod`/`go.sum` 已是 v0.64.0，升补丁版本以便重新打包、登记：azure_openai 0.3.1 → **0.3.2**、bedrock 0.3.1 → **0.3.2**、guard 0.5.0 → **0.5.2**、relay 0.6.1 → **0.6.2**、vertex 0.3.1 → **0.3.2**（商店 `index-main`、`index-develop` 里最新分别是 azure_openai 0.3.1、bedrock 0.3.1、relay 0.6.1、vertex 0.3.1；guard 不在索引里，只发过 Release，最新 0.5.0）。其余 4 个插件自身代码、迁移、界面与 `hostCompat`（`>=0.3.0 <0.4.0`）都不变；guardtest 构建随之改为 `0.5.2-test`（e2e `guard.go`）。
 - **`guard` 0.5.2 热路径优化**（合并 `0.5.1` 补丁，`hostCompat` 仍为 `>=0.3.0 <0.4.0`）：`OnEvents` 从逐事件循环执行 SQL 改为单事务批量幂等插入 `processed_events`（`clause.OnConflict` + `clause.Returning{}`）与内存聚合后单次批量累加 `stats_minutely`（最多 2 条 SQL）；基于 `regexp/syntax` 为大小写不敏感 `(?i)` ASCII 正则提供字面量分支 `strings.Index` 与小写 AST RE2 前缀加速（非安全 Unicode 折叠字符自动回退原正则，匹配结果与片段字节偏移 100% 一致）；空规则集跳过请求体转小写分配。
 - **bedrock 随 SDK 带上的变化**：bedrock 的 Converse 路径（非 Claude 模型）用 `sdk/irconv` 的内置 Anthropic 入站解析（`sdk/irconv/canon`），新包会带上 PR #65 的 canon 改动：入站 Anthropic 请求去掉 Claude Code 的 `x-anthropic-billing-header: ` system 块（每次请求都变，转给别的上游会让提示前缀每轮不同）。会话缓存键（`SetSessionCacheKey`）只由核心网关调用，bedrock 不用；OpenAI 构建器里超长 `prompt_cache_key` 取 SHA-256 的改动 bedrock 也用不到。这些都在插件进程内生效，不依赖新的宿主行为，所以 `hostCompat` 不变。其余 SDK 新增（`KVCompareAndSwap`、账号探测）这 5 个插件都没有调用。
 - **发布**：合进 `main` 后 `plugin-release.yml` 发 Release `plugin-azure_openai-v0.3.2`、`plugin-bedrock-v0.3.2`、`plugin-guard-v0.5.2`、`plugin-relay-v0.6.2`、`plugin-vertex-v0.3.2`，再向 sup2api-plugin 的 `develop` 登记（guard 照旧不登记）。
+
+## 2026-12-26
+
+### codex 0.8.12–0.8.13（2026-12-26，server 集群 + ec2pool 集群零中断上线，商店正式与测试频道已登记；`86ec05bcce`；无迁移，核心保持 0.3.30、网关仍 0.1.141、`hostCompat` `>=0.3.21 <0.4.0` 与宿主权限不变）：默认身份切换为 MacOS · Desktop、恢复 5 套多平台官方预设、传输桥下游穿透头清洗与 HTTP 加密内容整流
+
+#### codex 0.8.13
+
+- **`codex` 0.8.12 → 0.8.13**（含 `sub2api-codex-cli` 0.179.0，`PLUGIN-CODEX.md` 第 62 节，CONTRACTS §172.2）：
+  - **传输桥下游反代/语言/追踪头剥离**：`sub2api-codex-cli` 在 HTTP 桥接与 WebSocket Upgrade 握手双路径新增剥离 `cf-connecting-ip`、`accept-language`、`x-forwarded-for`、`x-real-ip`、`x-client-ip`、`true-client-ip`、`forwarded`、`x-request-id`、`x-correlation-id`、`x-b3-traceid`、`x-b3-spanid`、`x-amzn-trace-id`（保留 `x-client-request-id`），阻断下游网关真实 IP、客户端语言偏好与链路追踪头穿透至上游。
+  - **默认身份改为 `MacOS · Desktop` 并恢复多平台预设**：内置默认 `Originator` 切换为 `Codex Desktop`、默认 `User-Agent` 切换为 `Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)`（新授权账号在“全局配置”模式下保留空 UA 跟随全局配置；旧默认存储的 `"originator": "codex-tui"` 在 UA 跟随新默认桌面端时自动归零为 `"Codex Desktop"`）；前后端解除 `0.8.11` 引入的 `linux_only` 限制，恢复 `MacOS · Desktop`（默认）、`MacOS · CLI`、`Linux · CLI`、`Windows · Desktop`、`Windows · CLI` 5 套官方预设（终端选项严格收敛为官方 `terminal-detection` 真实标识，随机按钮按 macOS 60% / Windows 30% / Linux 10% 加权抽取）。
+
+#### codex 0.8.12（随本次自 0.8.11 一并上线）
+
+- **`codex` 0.8.11 → 0.8.12**（`PLUGIN-CODEX.md` 第 61 节，CONTRACTS §172.2）：会话换到另一个 ChatGPT 账号后，上游可能无法解密历史里的加密内容并返回 400。随包 `sub2api-codex-cli` 现在会去掉这些内容，用同一账号重发，最多重发 2 次：先只去掉错误点名的那一条，仍失败或找不到时去掉全部。对平台仍是一次请求、一条使用记录，不换号。
+- **新设置“加密内容整流”**（`encrypted_rectify_enabled`，默认打开，旧设置没有这个键也按打开处理）：保存后对新请求生效；关闭后 400 原样返回。仅 HTTP，WebSocket 不处理；失效密文的记录只在本节点内存里（1 小时过期，最多 256 个账号、每账号最多 2048 条）；去掉的内容无法恢复。
+
+#### 商店发布、双集群上线核验与回退
+
+- **商店发布与门禁核验**：`main`/`develop` `86ec05bcce`（PR #112 `d0f4324e49`、晋升 PR #113 `86ec05bcce`；GitHub Actions `next CI` 与 `Security Scan` 12/12 全绿）；`plugin-release.yml` 发布 `plugin-codex-v0.8.13`（`codex-0.8.13-linux-amd64.s2plugin` `f220fe9420a845ecafbc0345040e35ce58eee32a80f4286d25d0b09ecaea1406`，`source_digest` `4fdf3b5d161d488aac7fdd31c4700492c5545813b0b4cf24a404f546e72ef4c9`），并经 `sup2api-plugin` PR #27、#28（`a71a9ca`）同步至 `index-develop` 与 `index-main`。两集群本机容器化构建产出的 `codex 0.8.13` 双架构 Go 插件二进制逐字节一致（amd64 `9d5abd8b6294ecb14eea5667e12755fc18ef0f7f721f1a93c623ebc457696868` / arm64 `0f4aea2b70b7ddde1c05f2c83580d886e260ef9b35b187e6af3f8a024aea9810`，均嵌 `golang.org/x/net v0.64.0`），新编 `sub2api-codex-cli 0.179.0` 均通过 `next-check-static-tls.sh` 静态 OpenSSL TLS 校验。
+- **server 集群 rolling-v1 零中断上线**（北京时间 15:40–15:54，`sup2api-ccp` + `sup2api-1`）：升级前在线备份 `before-codex-0.8.13-20261226T073748Z.dump`（758,892,040 字节，0600，`pg_restore --list` 927 条，sha256 `480f920c656145b51675b554d8cb228a19cb878f2fb356cac1b4016a35d89b54`）；新打包并由 `sup2api-plugins-2026`（`trust.pub` `fcb98208…7b08`）签名 `codex-0.8.13.s2plugin`（`5501da51834facc53125d557e606a4bed95159456c4ccca0fac05af50ff951ac`，内容摘要 `1cadf4ee2025ee8eac95afab92bd7ee31549bff9d1a3729e7dd8839af486bf62`，`sub2api-codex-cli` `e3129cc55998f319b4e3f05097da082446f013aeae08920c1421975f3973fe77`），`bin/sub2api`、`bin/sub2api-plugin` 与其余 11 个内置包逐字节复用 `own-0.3.30`，清单 **`23f9c1f0ab99a9c0b7302369392d1eac7b8bf998a93d4cff9735259d3f41b6f6`**（release `core-v0.3.30-codex0813`，bundle `306e1015884760a0e65171e10234178e408242823db77f6105a502d372623c51`）。预检 `rolling-v1` 零阻断（expected_revision 681），计划 `4017d7e8085c7c1c4380d8a122a1d740`（`15:40:30.8–15:51:20.0`）先切 `sup2api-ccp`、无损排空 `sup2api-1` 在途长流后切换，本机 `3130`（2620/2620）与公网 `api.prophey.ai`（2056/2056）`/readyz` 全程 `200` **中断 0 秒**；内置同步（rollout `#386`）将两节点升至 **codex 0.8.13**。两节点核心 `0.3.30`、10 个启用插件全部 `active`、`restarts: 0`，`DB-INVARIANTS-IDENTICAL`、`FP-IDENTICAL`、`BILLING-SETTINGS-IDENTICAL`、`CODEX-SETTINGS-IDENTICAL`；`GET /api/v1/p/codex/agent/default` 实时返回 `Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)`，`AUTHURL-ORDER-OK`（`originator=Codex Desktop`）；分组 9 临时密钥（`#218`，已删 `204`）双节点流式与非流式 4/4 `200`、`billed`（账本精确闭合），新增事件死信 0 条、`audit_logs` 后台刷屏 0 条，两节点日志均 `ERROR 0`、`panic 0`。
+- **ec2pool 集群零停机在线热升级**（北京时间 15:45–15:54，`10.60.1.7:18080` 单节点 `node-a`）：新打包并由 `sup2api-ec2pool-2026`（`trust.pub` `2214b9b9…03ad`）签名 `codex-0.8.13.s2plugin`（`6e057629cf2471fdd98430c29c14a91c522971fe1160b8ef8e61d5845006ed02`，内容摘要 `655f25ccc88b71113ddb4ecd0946ee63ef3ef511ce6388f3ad5cac61249a355c`，`sub2api-codex-cli` `9fce56bb88bd714d5f4b1d15a9999f915895c1a3d2dec874edfeb5adc410046c`），经管理 API 审查上传并执行 `POST /api/v1/plugins/codex/upgrade {"version":"0.8.13"}`（rollout `#94`，`1.29s` 收敛），核心 `0.3.30` 零停机（**中断 0 秒**）热切换至 **codex 0.8.13**（7 个启用插件全部 `active`、`restarts: 0`，`DB-INVARIANTS-IDENTICAL`，`AUTHURL-ORDER-OK`）；分组 1 `gpt-6.3-astra` 临时密钥（`#114`，已删 `204`）携带下游 `X-Forwarded-For`/`Accept-Language`/`X-B3-TraceId` 头经本机 `18080` 与公网 `sslip` 流式与非流式 `/v1/responses` 4/4 `200`、`billed`（`codex@0.8.13`，账本 `#1934972`–`#1934975` 与余额差值 `0.00121600` 精确相等），新增事件死信 0 条、`audit_logs` 后台刷屏 0 条，日志 `ERROR 0`、`panic 0`。
+- **回退**：无迁移；如需回退至 `0.8.11`，需先将可能新保存的非 Linux `user_agent` 切回 Linux 预设或清空（以及若保存过 `encrypted_rectify_enabled` 则先移除该键），再执行 `POST /api/v1/plugins/codex/upgrade {"version":"0.8.11"}`（或 server 用 `own-0.3.30` 清单 `e4dff1e6e8a844da949a8c8cd1fba5bf7a97936e89e4c4cace74526d455b7fb4` 建 `rolling-v1` 反向计划），均零中断、无需恢复数据库备份。
 
 ## 2026-12-25
 
