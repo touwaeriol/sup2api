@@ -8,6 +8,13 @@
 
 开发完成、尚未上线的改动。发布时改成发布日期的一节，补上提交、实际版本号和发布过程。
 
+### codex 0.8.13：默认身份切换为 MacOS · Desktop、恢复多平台官方预设与传输桥下游穿透头清洗（未发布；无迁移，核心版本、`hostCompat` 与宿主权限不变）
+
+- **`codex` 0.8.12 → 0.8.13**（含 `sub2api-codex-cli` 0.179.0，`PLUGIN-CODEX.md` 第 62 节）：
+  - **传输桥下游反代/语言/追踪头剥离**：`sub2api-codex-cli` 在 HTTP 桥接与 WebSocket Upgrade 握手双路径新增剥离 `cf-connecting-ip`、`accept-language`、`x-forwarded-for`、`x-real-ip`、`x-client-ip`、`true-client-ip`、`forwarded`、`x-request-id`、`x-correlation-id`、`x-b3-traceid`、`x-b3-spanid`、`x-amzn-trace-id`，阻断下游网关真实 IP、客户端语言偏好与链路追踪头穿透至上游。
+  - **默认身份改为 `MacOS · Desktop` 并恢复多平台预设**：内置默认 `Originator` 切换为 `Codex Desktop`、默认 `User-Agent` 切换为 `Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)`（新授权账号未指定独立配置时保留空 UA 跟随全局配置）；前后端解除 `0.8.11` 引入的 `linux_only` 限制，恢复 `MacOS · Desktop`（默认）、`MacOS · CLI`、`Linux · CLI`、`Windows · Desktop`、`Windows · CLI` 5 套官方预设（终端选项严格收敛为官方 `terminal-detection` 真实标识，随机按钮按 macOS 60% / Windows 30% / Linux 10% 加权抽取）。
+- **回退**：无迁移；若回退至 `0.8.12` / `0.8.11`，需先将已保存的非 Linux `user_agent` 切回 Linux 预设或清空（旧版本强制 `linux_only`）。
+
 ### codex 0.8.12：加密内容整流（未发布；无迁移，核心版本、`hostCompat` 与宿主权限不变）
 
 - **`codex` 0.8.11 → 0.8.12**（`PLUGIN-CODEX.md` 第 61 节，CONTRACTS §172.2）：会话换到另一个 ChatGPT 账号后，上游可能无法解密历史里的加密内容并返回 400。随包 `sub2api-codex-cli` 现在会去掉这些内容，用同一账号重发，最多重发 2 次：先只去掉错误点名的那一条，仍失败或找不到时去掉全部。对平台仍是一次请求、一条使用记录，不换号。

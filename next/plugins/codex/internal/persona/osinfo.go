@@ -15,14 +15,25 @@ import (
 const (
 	// OfficialVersion is CARGO_PKG_VERSION of official codex-rs rust-v0.179.0.
 	OfficialVersion = codexprim.DefaultOfficialVersion
-	// DefaultOriginator is the interactive TUI app-server client name.
+	// DesktopOriginator is the official Codex Desktop app-server client name.
+	DesktopOriginator = codexprim.DesktopOriginator
+	// TUIOriginator is the interactive TUI app-server client name.
+	TUIOriginator = codexprim.TUIOriginator
+	// DefaultOriginator is the built-in default client originator (MacOS · Desktop).
 	DefaultOriginator = codexprim.DefaultOriginator
 	// LegacyOriginator is DEFAULT_ORIGINATOR in codex-rs ("codex_cli_rs").
 	LegacyOriginator = codexprim.LegacyOriginator
-	// DefaultUserAgent is the deterministic built-in Linux TUI User-Agent aligned
-	// with the bundled Linux TLS transport fingerprint across cluster nodes.
-	DefaultUserAgent = "codex-tui/0.179.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.179.0)"
+	// DefaultUserAgent is the deterministic built-in MacOS · Desktop User-Agent.
+	DefaultUserAgent = "Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)"
 )
+
+// FormatDesktopUserAgent formats an official Codex Desktop User-Agent:
+// "Codex Desktop/{version} ({os}; {arch}) {terminal} (Codex Desktop; {calver})".
+func FormatDesktopUserAgent(osLabel, arch, term string) string {
+	candidate := DesktopOriginator + "/" + OfficialVersion + " (" + osLabel + "; " + arch + ") " + term +
+		" (" + DesktopOriginator + "; " + codexprim.DefaultDesktopCalVer + ")"
+	return SanitizeUserAgentASCII(candidate)
+}
 
 // FormatCodexUserAgent formats get_codex_user_agent() for an app-server
 // process initialized by client originator:

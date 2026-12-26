@@ -16,9 +16,14 @@ import {
   type SelectOption
 } from '@sub2api/ui'
 import { useCodexHost, type ThresholdDir } from './host'
-import { DEFAULT_AUTOMATION, linuxUserAgentRule, SETTINGS_DEFAULTS, SETTINGS_RULES, type CodexSettingsValue } from './settings'
+import { DEFAULT_AUTOMATION, HEADER_VALUE, SETTINGS_DEFAULTS, SETTINGS_RULES, type CodexSettingsValue } from './settings'
 import { formatDays, invalidateAutomation, setAutomationDefaults } from './automation'
-import { CLI_ORIGINATOR, CODEX_CLI_VERSION, type PresetIdentity } from './presets/catalog'
+import {
+  CODEX_CLI_VERSION,
+  CODEX_DESKTOP_SUFFIX_VERSION,
+  DESKTOP_ORIGINATOR,
+  type PresetIdentity
+} from './presets/catalog'
 import { defaultPresetIdentity } from './presets/selector'
 import UserAgentPresetPicker from './UserAgentPresetPicker.vue'
 
@@ -29,7 +34,8 @@ const settings = usePluginSettings<CodexSettingsValue>({
   api: host.api,
   rules: {
     ...SETTINGS_RULES,
-    user_agent: linuxUserAgentRule(() => t('agent.invalid'), () => t('agent.notLinux'))
+    user_agent: { type: 'string', pattern: HEADER_VALUE, message: () => t('agent.invalid') },
+    originator: { type: 'string', pattern: HEADER_VALUE, message: () => t('agent.invalid') }
   },
   defaults: SETTINGS_DEFAULTS
 })
@@ -134,7 +140,13 @@ function onSelectIdentityMode(raw: SelectOption['value']) {
             />
           </div>
           <SHint v-if="identityMode === 'host'" size="xs" data-testid="codex-settings-ua-host-hint">
-            {{ t('settings.hostModeHint', { version: CODEX_CLI_VERSION, originator: CLI_ORIGINATOR }) }}
+            {{
+              t('settings.hostModeHint', {
+                version: CODEX_CLI_VERSION,
+                desktopVersion: CODEX_DESKTOP_SUFFIX_VERSION,
+                originator: DESKTOP_ORIGINATOR
+              })
+            }}
           </SHint>
           <UserAgentPresetPicker
             v-else

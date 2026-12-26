@@ -22,7 +22,7 @@ var officialVersionSources = []struct {
 	// The console's presets (messages.ts interpolates {version} from CODEX_CLI_VERSION).
 	{"../../ui/native/src/presets/catalog.ts", regexp.MustCompile(`CODEX_CLI_VERSION = '([^']+)'`)},
 	// The manifest's description names the default User-Agent.
-	{"../../manifest.json", regexp.MustCompile(`codex-tui/([0-9][0-9.]*[0-9])|\(codex-tui; ([0-9][0-9.]*[0-9])\)`)},
+	{"../../manifest.json", regexp.MustCompile(`(?:Codex Desktop|codex-tui)/([0-9][0-9.]*[0-9])|\(codex-tui; ([0-9][0-9.]*[0-9])\)`)},
 }
 
 // Every file naming the official version names OfficialVersion, and messages.ts

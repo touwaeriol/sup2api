@@ -141,7 +141,7 @@ var legacyDefaultUserAgents = func() map[string]bool {
 		m[SanitizeUserAgentASCII(LegacyOriginator+"/"+v+" ("+legacyOS+"; "+arch+") "+term)] = true
 	}
 	for _, v := range legacyTUIDefaultVersions {
-		m[SanitizeUserAgentASCII(DefaultOriginator+"/"+v+" ("+hostOS+"; "+arch+") "+term+" ("+DefaultOriginator+"; "+v+")")] = true
+		m[SanitizeUserAgentASCII(TUIOriginator+"/"+v+" ("+hostOS+"; "+arch+") "+term+" ("+TUIOriginator+"; "+v+")")] = true
 	}
 	return m
 }()

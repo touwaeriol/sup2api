@@ -65,8 +65,8 @@ describe('CodexSettings', () => {
     expect(await settings.save()).toBe(true)
     expect(core.puts).toEqual([
       {
-        user_agent: LINUX_CLI_UA,
-        originator: 'codex-tui',
+        user_agent: MAC_DESKTOP_UA,
+        originator: 'Codex Desktop',
         session_pool_size: 6,
         session_ttl_minutes: 180,
         turn_pool_size: 7,
@@ -154,14 +154,19 @@ describe('CodexSettings', () => {
     expect(w.find('[data-testid="settings-save-bar"]').exists()).toBe(false)
   })
 
-  it('auto-generates Linux User-Agent and Originator across Linux distros, shells, custom shell token, and Built-in default reset', async () => {
+  it('auto-generates MacOS Desktop default and multi-OS presets, shells, custom shell token, and Built-in default reset', async () => {
     const { w, core, settings } = await mountSettings({})
 
-    // Switch from Built-in default -> Client preset (defaults to Linux · CLI)
+    // Switch from Built-in default -> Client preset (defaults to MacOS · Desktop)
     await pickMode(w, 'preset')
+    expect(settings.value().user_agent).toBe(MAC_DESKTOP_UA)
+    expect(settings.value().originator).toBe('Codex Desktop')
+    expect(w.get('[data-testid="codex-settings-ua-preview-ua"]').text()).toBe(MAC_DESKTOP_UA)
+
+    // Switch preset to Linux · CLI ([2]) -> Originator: codex-tui, default Ubuntu 24.04 x86_64
+    await w.get('[data-testid="codex-settings-ua-preset"]').setValue('2')
     expect(settings.value().user_agent).toBe(LINUX_CLI_UA)
     expect(settings.value().originator).toBe('codex-tui')
-    expect(w.get('[data-testid="codex-settings-ua-preview-ua"]').text()).toBe(LINUX_CLI_UA)
 
     // Switch Linux OS version to Debian 13 ([5]) -> Originator: codex-tui, default terminal xterm-256color
     const versionSelect = w.get('[data-testid="codex-settings-ua-version"]')
@@ -169,11 +174,11 @@ describe('CodexSettings', () => {
     expect(settings.value().user_agent).toBe(DEBIAN_CLI_UA)
     expect(settings.value().originator).toBe('codex-tui')
 
-    // Switch Linux CLI shell to bash (index 1) and custom token (index 12)
+    // Switch Linux CLI shell to tmux-256color (index 1) and custom token (index 12)
     const shellSelect = w.get('[data-testid="codex-settings-ua-shell"]')
     await shellSelect.setValue('1')
     expect(settings.value().user_agent).toBe(
-      'codex-tui/0.179.0 (Debian 13.0.0; x86_64) bash (codex-tui; 0.179.0)'
+      'codex-tui/0.179.0 (Debian 13.0.0; x86_64) tmux-256color (codex-tui; 0.179.0)'
     )
     await shellSelect.setValue('12')
     const customShell = w.get('[data-testid="codex-settings-ua-shell-custom"]')
@@ -257,8 +262,8 @@ describe('CodexSettings rules', () => {
   const cases: Array<{ name: string; set: M; ok: boolean }> = [
     { name: 'defaults', set: {}, ok: true },
     { name: 'both set (Linux)', set: { user_agent: DEBIAN_CLI_UA, originator: 'codex-tui' }, ok: true },
-    { name: 'macOS User-Agent rejected', set: { user_agent: MAC_DESKTOP_UA, originator: 'Codex Desktop' }, ok: false },
-    { name: 'Windows User-Agent rejected', set: { user_agent: WIN_DESKTOP_UA, originator: 'Codex Desktop' }, ok: false },
+    { name: 'macOS Desktop User-Agent accepted', set: { user_agent: MAC_DESKTOP_UA, originator: 'Codex Desktop' }, ok: true },
+    { name: 'Windows Desktop User-Agent accepted', set: { user_agent: WIN_DESKTOP_UA, originator: 'Codex Desktop' }, ok: true },
     { name: 'a tab is allowed in Linux UA', set: { user_agent: 'ua (Ubuntu 24.4.0; x86_64)\tb' }, ok: true },
     { name: 'a line break in the User-Agent', set: { user_agent: 'a (Ubuntu)\nb' }, ok: false },
     { name: 'a NUL in the originator', set: { originator: 'a\u0000' }, ok: false },

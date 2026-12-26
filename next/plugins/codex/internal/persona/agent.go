@@ -62,11 +62,11 @@ func ExplicitUserAgentWithPin(v string, pinned bool) string {
 	return UpgradeFirstPartyUserAgent(trimmed, pinned)
 }
 
-// ExplicitOriginator resolves a stored originator, treating former default
-// "codex_cli_rs" as unset unless userAgent still explicitly names "codex_cli_rs/...".
+// ExplicitOriginator resolves a stored originator, treating former defaults
+// ("codex_cli_rs" and "codex-tui") as unset unless userAgent still explicitly names them.
 func ExplicitOriginator(v, userAgent string) string {
 	trimmed := strings.TrimSpace(v)
-	if trimmed == LegacyOriginator && !strings.HasPrefix(userAgent, LegacyOriginator+"/") {
+	if (trimmed == LegacyOriginator || trimmed == TUIOriginator) && !strings.HasPrefix(userAgent, trimmed+"/") {
 		return ""
 	}
 	return trimmed
@@ -289,9 +289,6 @@ func ParseAndValidateSettings(rawJSON []byte) (*Settings, json.RawMessage, error
 			msg := k + " must not contain control characters / " + k + " 不能包含控制字符"
 			return nil, nil, fieldcheck.Check(nil).Add(k, "pattern", msg).Err()
 		}
-	}
-	if ua, ok := m["user_agent"].(string); ok && ExplicitUserAgent(ua) != "" && !codexprim.IsLinuxUserAgent(ua) {
-		return nil, nil, fieldcheck.Check(nil).Add("user_agent", "linux_only", LinuxOnlyUserAgentMessage).Err()
 	}
 	s := DefaultSettings()
 	if err := json.Unmarshal(raw, s); err != nil {

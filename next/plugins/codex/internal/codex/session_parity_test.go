@@ -508,9 +508,9 @@ func verifyAPIvsCodexParity(
 		t.Fatalf("%s [%s] core wire flags mismatch: %s", exp.model, protoLabel, bAPI1)
 	}
 
-	// 4. `x-codex-turn-metadata` full 23-key parity (the TUI's composer turn) (`request_kind`, `agent_name`, `sandbox_mode`,
-	//    `history_initialization`, `thread_source`, `turn_trigger`, `analytics_enabled`,
-	//    `model`, `reasoning_effort`, `node_repl_auto_review_required`, `root_turn_id == turn_id`).
+	// 4. `x-codex-turn-metadata` full 21-key parity (Codex Desktop root turn) (`request_kind`, `agent_name`, `sandbox_mode`,
+	//    `history_initialization`, `thread_source`, `analytics_enabled`, `model`, `reasoning_effort`,
+	//    `node_repl_auto_review_required`, `root_turn_id == turn_id`; `turn_trigger` and `workspace_kind` omitted).
 	tmCodex1 := gjson.Parse(hCodex1["x-codex-turn-metadata"])
 	tm1 := gjson.Parse(hAPI1["x-codex-turn-metadata"])
 	tm2 := gjson.Parse(hAPI2["x-codex-turn-metadata"])
@@ -520,15 +520,17 @@ func verifyAPIvsCodexParity(
 	slices.Sort(codexTMKeys)
 	slices.Sort(apiTMKeys)
 	if !slices.Equal(codexTMKeys, apiTMKeys) {
-		t.Fatalf("%s [%s] turn_metadata key set = %v, want exact Codex CLI 23-key set %v",
+		t.Fatalf("%s [%s] turn_metadata key set = %v, want exact Codex Desktop 21-key set %v",
 			exp.model, protoLabel, apiTMKeys, codexTMKeys)
 	}
 	if tm1.Get("request_kind").Str != "turn" ||
 		tm1.Get("agent_name").Str != "/root" ||
+		tm1.Get("sandbox").Str != "seatbelt" ||
 		tm1.Get("sandbox_mode").Str != "workspace-write" ||
 		tm1.Get("history_initialization").Str != "new" ||
 		tm1.Get("thread_source").Str != "user" ||
-		tm1.Get("turn_trigger").Str != "user" ||
+		tm1.Get("turn_trigger").Exists() ||
+		tm1.Get("workspace_kind").Exists() ||
 		!tm1.Get("analytics_enabled").Bool() ||
 		tm1.Get("model").Str != exp.model ||
 		tm1.Get("reasoning_effort").Str != exp.defaultEffort ||

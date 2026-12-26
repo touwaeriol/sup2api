@@ -240,14 +240,14 @@ func TestF5AuthHeaderParityAndOAuthFlows(t *testing.T) {
 
 	h := startAccountHarness(t, Endpoints{Auth: srv.URL, ChatGPT: srv.URL}, nil)
 
-	// 0. Non-Linux user_agent on login routes is strictly rejected with 400 linux_only.
-	rNonLinux := h.Do("POST", "/auth/device/start", nil, map[string]string{
+	// 0. Explicit macOS Desktop user_agent on login routes is accepted.
+	rMac := h.Do("POST", "/auth/device/start", nil, map[string]string{
 		"proxy_ticket": testTicket,
-		"user_agent":   "Codex Desktop/0.179.0 (Mac OS 15.3.0; arm64) Electron",
+		"user_agent":   "Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)",
 		"originator":   "Codex Desktop",
 	})
-	if rNonLinux.GetStatus() != 400 || !strings.Contains(string(rNonLinux.GetBody()), `"linux_only"`) {
-		t.Fatalf("expected 400 linux_only for macOS user_agent, got %d %s", rNonLinux.GetStatus(), rNonLinux.GetBody())
+	if rMac.GetStatus() != 200 {
+		t.Fatalf("expected 200 for macOS Desktop user_agent, got %d %s", rMac.GetStatus(), rMac.GetBody())
 	}
 
 	// 1. Device Start + F-5 header check with explicit Linux user_agent.
@@ -302,7 +302,7 @@ func TestF5AuthHeaderParityAndOAuthFlows(t *testing.T) {
 	}
 	assertRawAuthHeaders(t, "device/oauth-token", h.lastFetchHeaders("/oauth/token"), "application/x-www-form-urlencoded")
 
-	// 3. PKCE Sign in with Codex without explicit user_agent -> deterministically populates Linux codex-tui UA from installation_id!
+	// 3. PKCE Sign in with Codex without explicit user_agent -> keeps empty UA/Originator to follow global MacOS · Desktop default!
 	rCS := h.Do("POST", "/auth/codex/start", nil, map[string]string{
 		"proxy_ticket": testTicket,
 	})
@@ -315,8 +315,8 @@ func TestF5AuthHeaderParityAndOAuthFlows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse authorize_url: %v", err)
 	}
-	if parsedAuthURL.Query().Get("originator") != "codex-tui" {
-		t.Fatalf("authorize_url originator = %q, want codex-tui", parsedAuthURL.Query().Get("originator"))
+	if parsedAuthURL.Query().Get("originator") != "Codex Desktop" {
+		t.Fatalf("authorize_url originator = %q, want Codex Desktop", parsedAuthURL.Query().Get("originator"))
 	}
 	stateWithLifeSciences := parsedAuthURL.Query().Get("state") + LifeSciencesOAuthStateSuffix
 	cbURL := "http://127.0.0.1:1455/auth/callback?code=pkce_code_77&state=" + url.QueryEscape(stateWithLifeSciences)
@@ -334,10 +334,11 @@ func TestF5AuthHeaderParityAndOAuthFlows(t *testing.T) {
 	if ex.Credentials.AccessToken != "at-exchanged" || !codexprim.IsUUIDv4(ex.Credentials.InstallationID) {
 		t.Fatalf("codex exchange creds = %+v", ex.Credentials)
 	}
-	wantAutoUA := persona.DeterministicLinuxUserAgent(ex.Credentials.InstallationID)
-	if ex.Credentials.UserAgent != wantAutoUA || !codexprim.IsLinuxUserAgent(ex.Credentials.UserAgent) || ex.Credentials.Originator != "codex-tui" {
-		t.Fatalf("expected deterministic Linux codex-tui persona on new OAuth login, got UA=%q Orig=%q wantUA=%q",
-			ex.Credentials.UserAgent, ex.Credentials.Originator, wantAutoUA)
+	resolvedEx := ex.Credentials.ResolveAgent(persona.DefaultSettings())
+	if ex.Credentials.UserAgent != "" || ex.Credentials.Originator != "" ||
+		resolvedEx.UserAgent != persona.DefaultUserAgent || resolvedEx.Originator != persona.DefaultOriginator {
+		t.Fatalf("expected global MacOS · Desktop default on new OAuth login, got creds=(%q,%q) resolved=%+v",
+			ex.Credentials.UserAgent, ex.Credentials.Originator, resolvedEx)
 	}
 	assertRawAuthHeaders(t, "pkce/oauth-token", h.lastFetchHeaders("/oauth/token"), "application/x-www-form-urlencoded")
 
