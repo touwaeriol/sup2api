@@ -64,8 +64,8 @@ func TestBuildTestRequest(t *testing.T) {
 			doc.Get("input.#").Int() != 2 ||
 			doc.Get("input.0.role").Str != "user" ||
 			!strings.Contains(doc.Get("input.0.content.0.text").Str, "<environment_context>") ||
-			!strings.Contains(doc.Get("input.0.content.0.text").Str, "<cwd>/home/user</cwd>") ||
-			!strings.Contains(doc.Get("input.0.content.0.text").Str, "<shell>bash</shell>") ||
+			!strings.Contains(doc.Get("input.0.content.0.text").Str, "<cwd>/Users/user</cwd>") ||
+			!strings.Contains(doc.Get("input.0.content.0.text").Str, "<shell>zsh</shell>") ||
 			doc.Get("input.1.role").Str != "user" ||
 			doc.Get("input.1.content.0.text").Str != "ping" ||
 			doc.Get("tool_choice").Str != "auto" ||

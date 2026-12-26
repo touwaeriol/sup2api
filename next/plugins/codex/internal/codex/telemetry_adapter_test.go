@@ -710,7 +710,7 @@ func TestClaudeCodeDisguiseSessionContinuityAntiTurnLimitAndOfficialBenchmark(t 
 				up.GetHeaders()["x-codex-parent-thread-id"] != "" ||
 				g.Get("client_metadata.parent_turn_id").Str == "" ||
 				tm.Get("thread_source").Str != "user" ||
-				tm.Get("workspace_kind").Str != "projectless" {
+				tm.Get("workspace_kind").Exists() {
 				t.Fatalf("Turn %d cross-thread overflow borrow must stay root user session without fake collab_spawn: hdr=%v tm=%s",
 					turnNum, up.GetHeaders(), tm.Raw)
 			}
@@ -793,7 +793,7 @@ func TestUserTurnPropagationEdgeCasesAuditRegression(t *testing.T) {
 	tmT1 := gjson.Parse(upT1.GetHeaders()["x-codex-turn-metadata"])
 	t1TurnID := gT1.Get("client_metadata.turn_id").Str
 	t1RootID := gT1.Get("client_metadata.root_turn_id").Str
-	if t1TurnID == "" || t1TurnID != t1RootID || tmT1.Get("thread_source").Str != "user" || tmT1.Get("workspace_kind").Str != "projectless" {
+	if t1TurnID == "" || t1TurnID != t1RootID || tmT1.Get("thread_source").Str != "user" || tmT1.Get("workspace_kind").Exists() {
 		t.Fatalf("normal tool-less anthropic Turn 1 was misclassified as auxiliary helper: turn=%q root=%q tm=%s", t1TurnID, t1RootID, tmT1.Raw)
 	}
 	t1UserItemPT := gT1.Get("input.1.internal_chat_message_metadata_passthrough.turn_id").Str

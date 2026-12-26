@@ -8,10 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tidwall/gjson"
-
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/codexprim"
-	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/persona"
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk"
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk/pluginsdktest"
@@ -26,7 +23,7 @@ type agentCase struct {
 	want     agent
 }
 
-// Saved User-Agents name Linux (savedAgentError).
+// Saved User-Agents may name any OS.
 const (
 	uaPlugin = "ua-plugin/1 (Linux 6.12.0; x86_64) xterm"
 	uaAcct   = "ua-acct/1 (Ubuntu 24.4.0; aarch64) kitty"
@@ -43,8 +40,8 @@ var agentCases = []agentCase{
 	// follow the current one (CONTRACTS §36.4) ...
 	{"former default stored", map[string]string{"user_agent": legacyUAForTest(), "originator": LegacyOriginator},
 		`,"user_agent":"` + legacyUAForTest() + `","originator":"codex_cli_rs"`, agent{UserAgent, Originator}},
-	{"former 0.177.3 TUI default stored", map[string]string{"user_agent": legacyTUIUAForTest(), "originator": Originator},
-		`,"user_agent":"` + legacyTUIUAForTest() + `"`, agent{UserAgent, Originator}},
+	{"former 0.177.3 TUI default stored", map[string]string{"user_agent": legacyTUIUAForTest(), "originator": "codex-tui"},
+		`,"user_agent":"` + legacyTUIUAForTest() + `","originator":"codex-tui"`, agent{UserAgent, Originator}},
 	// ... but an operator's codex_cli_rs preset keeps both headers.
 	{"codex_cli_rs preset", nil, `,"user_agent":"codex_cli_rs/0.179.0 (Mac OS 15.5; arm64) Apple_Terminal/455","originator":"codex_cli_rs"`,
 		agent{"codex_cli_rs/0.179.0 (Mac OS 15.5; arm64) Apple_Terminal/455", LegacyOriginator}},
@@ -52,7 +49,7 @@ var agentCases = []agentCase{
 	// after an upgrade) is sent with OfficialVersion, in both places.
 	{"older official version", map[string]string{"user_agent": "codex_cli_rs/0.174.0 (Fedora 41.0.0; x86_64) gnome-terminal"},
 		`,"user_agent":"codex-tui/0.174.0 (Debian 13.0.0; x86_64) kitty (codex-tui; 0.174.0)"`,
-		agent{"codex-tui/" + OfficialVersion + " (Debian 13.0.0; x86_64) kitty (codex-tui; " + OfficialVersion + ")", Originator}},
+		agent{"codex-tui/" + OfficialVersion + " (Debian 13.0.0; x86_64) kitty (codex-tui; " + OfficialVersion + ")", "codex-tui"}},
 	{"older official version in the settings", map[string]string{"user_agent": "codex_cli_rs/0.174.0 (Fedora 41.0.0; x86_64) gnome-terminal"}, ``,
 		agent{"codex_cli_rs/" + OfficialVersion + " (Fedora 41.0.0; x86_64) gnome-terminal", LegacyOriginator}},
 }
@@ -77,43 +74,35 @@ func legacyTUIUAForTest() string {
 	panic("no 0.177.3 TUI legacy default")
 }
 
-// The built-in identity is the official TUI's (codex-rs 0.179.0).
-func TestDefaultAgentIsTheTUI(t *testing.T) {
-	if Originator != "codex-tui" {
-		t.Fatalf("Originator = %q", Originator)
+// The built-in identity is official MacOS · Desktop (codex-rs 0.179.0).
+func TestDefaultAgentIsMacOSDesktop(t *testing.T) {
+	if Originator != "Codex Desktop" {
+		t.Fatalf("Originator = %q, want Codex Desktop", Originator)
 	}
-	if !strings.HasPrefix(UserAgent, "codex-tui/0.179.0 (") || !strings.HasSuffix(UserAgent, " (codex-tui; 0.179.0)") {
-		t.Fatalf("UserAgent = %q", UserAgent)
+	want := "Codex Desktop/" + OfficialVersion + " (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)"
+	if UserAgent != want {
+		t.Fatalf("UserAgent = %q, want %q", UserAgent, want)
+	}
+	if explicitSandboxForUserAgent(UserAgent) != "seatbelt" {
+		t.Fatalf("UserAgent %q must resolve seatbelt sandbox", UserAgent)
 	}
 	if got := formatCodexUserAgent("codex-tui", "Debian 13.0.0", "x86_64", "xterm-256color"); got !=
 		"codex-tui/0.179.0 (Debian 13.0.0; x86_64) xterm-256color (codex-tui; 0.179.0)" {
 		t.Fatalf("formatCodexUserAgent = %q", got)
 	}
-	for in, want := range map[string]string{
+	for in, wantWham := range map[string]string{
+		"": "Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown",
 		"codex-tui/0.179.0 (Debian 13.0.0; x86_64) xterm-256color (codex-tui; 0.179.0)":       "codex_cli_rs/0.179.0 (Debian 13.0.0; x86_64) xterm-256color",
 		"Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)": "Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown",
 		"codex_cli_rs/0.179.0 (Mac OS 15.5; arm64) Apple_Terminal/455":                        "codex_cli_rs/0.179.0 (Mac OS 15.5; arm64) Apple_Terminal/455",
 		"sup2api-codex/0.2.0": "sup2api-codex/0.2.0",
 	} {
-		if got := codexprim.WhamUserAgent(in, OfficialVersion); got != want {
-			t.Errorf("WhamUserAgent(%q) = %q, want %q", in, got, want)
+		if got := codexprim.WhamUserAgent(in, OfficialVersion); got != wantWham {
+			t.Errorf("WhamUserAgent(%q) = %q, want %q", in, got, wantWham)
 		}
 	}
 	if isLegacyDefaultUserAgent(UserAgent) || !isLegacyDefaultUserAgent(legacyUAForTest()) || !isLegacyDefaultUserAgent(legacyTUIUAForTest()) {
 		t.Fatal("legacy default detection")
-	}
-}
-
-func TestDefaultUserAgentDeterministicLinuxCLI(t *testing.T) {
-	want := "codex-tui/" + OfficialVersion + " (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; " + OfficialVersion + ")"
-	if UserAgent != want {
-		t.Fatalf("UserAgent = %q, want %q", UserAgent, want)
-	}
-	if !isLinuxUserAgent(UserAgent) || explicitSandboxForUserAgent(UserAgent) != "seccomp" {
-		t.Fatalf("UserAgent %q must be recognized as Linux (seccomp)", UserAgent)
-	}
-	if isLegacyDefaultUserAgent(UserAgent) {
-		t.Fatalf("current UserAgent %q must not be classified as legacy default", UserAgent)
 	}
 	for _, env := range []map[string]string{
 		{"TERM": "alacritty", "TERM_PROGRAM": "", "WT_SESSION": ""},
@@ -228,18 +217,6 @@ func TestAgentAuthorization(t *testing.T) {
 	for _, c := range agentCases {
 		c.configure(t, h)
 		bodyJSON := call(c, ``)
-		formUA := strings.TrimSpace(gjson.Get(bodyJSON, "user_agent").Str)
-		formOrig := strings.TrimSpace(gjson.Get(bodyJSON, "originator").Str)
-		if persona.ExplicitUserAgent(formUA) != "" && !isLinuxUserAgent(formUA) {
-			for _, path := range []string{"/auth/device/start", "/auth/codex/start"} {
-				rBad := h.Do("POST", path, nil, bodyJSON)
-				if e := decodeError(t, rBad); rBad.GetStatus() != 400 || len(e.Error.Details.Fields) != 1 ||
-					e.Error.Details.Fields[0].Field != "user_agent" || e.Error.Details.Fields[0].Code != "linux_only" {
-					t.Fatalf("%s %s non-Linux UA should be refused with 400 linux_only, got %d %s", c.name, path, rBad.GetStatus(), rBad.GetBody())
-				}
-			}
-			continue
-		}
 		var device DeviceStartResponse
 		mustData(t, h.Do("POST", "/auth/device/start", nil, bodyJSON).GetBody(), &device)
 		checkRawAuth(c, "device code", pathUserCode)
@@ -251,19 +228,7 @@ func TestAgentAuthorization(t *testing.T) {
 		checkRawAuth(c, "poll", pathDeviceToken)
 		checkRawAuth(c, "device code exchange", pathOAuthToken)
 		devResolved := poll.Credentials.ResolveAgent(p.Settings())
-		if formUA == "" {
-			wantDevUA := persona.DeterministicLinuxUserAgent(poll.Credentials.InstallationID)
-			wantDevOrig := Originator
-			if formOrig != "" {
-				wantDevOrig = formOrig
-			}
-			if poll.Credentials.UserAgent != wantDevUA || devResolved.UserAgent != wantDevUA || devResolved.Originator != wantDevOrig {
-				t.Errorf("%s device deterministic Linux persona: got credUA=%q resolved=%+v, want UA=%q Orig=%q",
-					c.name, poll.Credentials.UserAgent, devResolved, wantDevUA, wantDevOrig)
-			}
-		} else {
-			checkAgent(t, "device credentials resolved", c, devResolved.UserAgent, devResolved.Originator)
-		}
+		checkAgent(t, "device credentials resolved", c, devResolved.UserAgent, devResolved.Originator)
 
 		var codex CodexStartResponse
 		mustData(t, h.Do("POST", "/auth/codex/start", nil, bodyJSON).GetBody(), &codex)
@@ -280,19 +245,7 @@ func TestAgentAuthorization(t *testing.T) {
 		var ex CodexExchangeResponse
 		mustData(t, r.GetBody(), &ex)
 		exResolved := ex.Credentials.ResolveAgent(p.Settings())
-		if formUA == "" {
-			wantExUA := persona.DeterministicLinuxUserAgent(ex.Credentials.InstallationID)
-			wantExOrig := Originator
-			if formOrig != "" {
-				wantExOrig = formOrig
-			}
-			if ex.Credentials.UserAgent != wantExUA || exResolved.UserAgent != wantExUA || exResolved.Originator != wantExOrig {
-				t.Errorf("%s codex deterministic Linux persona: got credUA=%q resolved=%+v, want UA=%q Orig=%q",
-					c.name, ex.Credentials.UserAgent, exResolved, wantExUA, wantExOrig)
-			}
-		} else {
-			checkAgent(t, "codex credentials resolved", c, exResolved.UserAgent, exResolved.Originator)
-		}
+		checkAgent(t, "codex credentials resolved", c, exResolved.UserAgent, exResolved.Originator)
 	}
 }
 
@@ -345,8 +298,6 @@ func TestValidateSettings(t *testing.T) {
 		{`{"turn_ttl_minutes":"10"}`, "turn_ttl_minutes", "type"},
 		{`{"telemetry_enabled":"true"}`, "telemetry_enabled", "type"},
 		{`{"telemetry_enabled":1}`, "telemetry_enabled", "type"},
-		{`{"user_agent":"Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)"}`, "user_agent", "linux_only"},
-		{`{"user_agent":"codex-tui/0.179.0 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.179.0)"}`, "user_agent", "linux_only"},
 	}
 	for _, c := range refused {
 		resp, err := h.ValidateSettings(c.settings, nil)
@@ -360,8 +311,10 @@ func TestValidateSettings(t *testing.T) {
 			t.Errorf("%s: Configure accepted it", c.settings)
 		}
 	}
-	// Official Linux Desktop and Linux CLI User-Agent presets are accepted.
+	// Official macOS, Windows, and Linux Desktop and CLI User-Agent presets are accepted.
 	for _, ua := range []string{
+		"Codex Desktop/0.179.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)",
+		"codex-tui/0.179.0 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.179.0)",
 		"Codex Desktop/0.179.0 (Ubuntu 24.4.0; x86_64) unknown (Codex Desktop; 26.1215.22330)",
 		"codex-tui/0.179.0 (Debian 13.0.0; x86_64) tmux-256color (codex-tui; 0.179.0)",
 		"codex_cli_rs/0.179.0 (Fedora 41.0.0; x86_64) kitty",

@@ -119,11 +119,17 @@ func ResolvePersona(userAgent, originator, officialVersion string) Persona {
 
 func resolveWhamUAPrefix(orig, uaOrig string) string {
 	trimmedOrig := strings.TrimSpace(orig)
-	if trimmedOrig == "" || strings.EqualFold(trimmedOrig, DefaultOriginator) || strings.EqualFold(trimmedOrig, "codex_tui") {
+	if strings.EqualFold(trimmedOrig, TUIOriginator) || strings.EqualFold(trimmedOrig, "codex_tui") {
 		return WhamOriginator
 	}
 	trimmedUA := strings.TrimSpace(uaOrig)
-	if trimmedUA != "" && !strings.EqualFold(trimmedUA, DefaultOriginator) && !strings.EqualFold(trimmedUA, "codex_tui") {
+	if trimmedOrig == "" {
+		if trimmedUA != "" && !strings.EqualFold(trimmedUA, TUIOriginator) && !strings.EqualFold(trimmedUA, "codex_tui") {
+			return trimmedUA
+		}
+		return DefaultOriginator
+	}
+	if trimmedUA != "" && !strings.EqualFold(trimmedUA, TUIOriginator) && !strings.EqualFold(trimmedUA, "codex_tui") {
 		if !strings.EqualFold(trimmedUA, WhamOriginator) || strings.EqualFold(trimmedOrig, WhamOriginator) || strings.EqualFold(trimmedOrig, "codex_exec") {
 			return trimmedUA
 		}
@@ -133,7 +139,7 @@ func resolveWhamUAPrefix(orig, uaOrig string) string {
 
 func fallbackPersona(ua, orig, ver string) Persona {
 	orig = cmp.Or(orig, DefaultOriginator)
-	runtimeOS, otelOS, osVer, arch, term, sandbox := "linux", "Ubuntu", "24.4.0", "x86_64", "xterm-256color", "seccomp"
+	runtimeOS, otelOS, osVer, arch, term, sandbox := "macos", "Mac_OS", "15.7.1", "arm64", "unknown", "seatbelt"
 	if open := strings.IndexByte(ua, '('); open >= 0 {
 		if end := strings.IndexByte(ua[open+1:], ')'); end >= 0 {
 			osLabel, archRaw := splitSysInside(ua[open+1 : open+1+end])
@@ -155,7 +161,11 @@ func fallbackPersona(ua, orig, ver string) Persona {
 	osLabel := strings.ReplaceAll(otelOS, "_", " ") + " " + osVer
 	whamPrefix := resolveWhamUAPrefix(orig, "")
 	whamUA := cmp.Or(ua, fmt.Sprintf("%s/%s (%s; %s) %s", whamPrefix, ver, osLabel, arch, term))
-	effUA := cmp.Or(ua, fmt.Sprintf("%s/%s (%s; %s) %s (%s; %s)", whamPrefix, ver, osLabel, arch, term, orig, ver))
+	suffixVer := ver
+	if orig == DesktopOriginator {
+		suffixVer = codexprim.DefaultDesktopCalVer
+	}
+	effUA := cmp.Or(ua, fmt.Sprintf("%s/%s (%s; %s) %s (%s; %s)", whamPrefix, ver, osLabel, arch, term, orig, suffixVer))
 	return Persona{
 		AppVersion:    ver,
 		Originator:    orig,

@@ -387,17 +387,26 @@ func TestWebSocketPrewarmMetadata(t *testing.T) {
 	turn := gjson.ParseBytes(relayed(t, h, wsRequest(codexCLIUserTurn)).GetBody())
 	tm = gjson.Parse(turn.Get("client_metadata." + gjson.Escape("x-codex-turn-metadata")).Str)
 	want = []string{"installation_id", "session_id", "thread_id", "agent_name", "turn_id", "window_id", "window_number",
-		"context_window_id", "request_kind", "history_initialization", "root_turn_id", "thread_source", "turn_trigger",
+		"context_window_id", "request_kind", "history_initialization", "root_turn_id", "thread_source",
 		"sandbox", "sandbox_mode", "auto_review_enabled", "node_repl_auto_review_required", "node_repl_disabled",
-		"turn_started_at_unix_ms", "analytics_enabled", "model", "reasoning_effort", "workspace_kind"}
+		"turn_started_at_unix_ms", "analytics_enabled", "model", "reasoning_effort"}
 	if got := topLevelKeys(t, []byte(tm.Raw)); !slices.Equal(got, want) {
 		t.Errorf("turn metadata keys = %v, want %v", got, want)
 	}
-	if tm.Get("workspace_kind").Str != "projectless" || tm.Get("turn_trigger").Str != "user" || tm.Get("request_kind").Str != "turn" {
+	if tm.Get("workspace_kind").Exists() || tm.Get("turn_trigger").Exists() || tm.Get("sandbox").Str != "seatbelt" || tm.Get("request_kind").Str != "turn" {
 		t.Errorf("turn metadata: %s", tm.Raw)
 	}
 	if !turn.Get("client_metadata.root_turn_id").Exists() {
 		t.Errorf("turn client_metadata lacks root_turn_id")
+	}
+
+	// An explicit codex-tui account still emits turn_trigger="user" and workspace_kind="projectless" (23 keys).
+	tuiReq := wsRequest(codexCLIUserTurn)
+	tuiReq.Account = account(TypeOAuth, `{"access_token":"at-tui","refresh_token":"rt-tui","chatgpt_account_id":"acct-tui","user_agent":"codex-tui/0.179.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.179.0)"}`)
+	tuiTurn := gjson.ParseBytes(relayed(t, h, tuiReq).GetBody())
+	tuiTM := gjson.Parse(tuiTurn.Get("client_metadata." + gjson.Escape("x-codex-turn-metadata")).Str)
+	if tuiTM.Get("workspace_kind").Str != "projectless" || tuiTM.Get("turn_trigger").Str != "user" || tuiTM.Get("sandbox").Str != "seccomp" {
+		t.Errorf("explicit TUI turn metadata: %s", tuiTM.Raw)
 	}
 
 	// A helper thread (the TUI's title generation) keeps no trigger and no

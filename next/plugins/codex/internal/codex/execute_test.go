@@ -246,7 +246,8 @@ func TestExecuteHTTP(t *testing.T) {
 		turnMeta.Get("root_turn_id").Str != turnMeta.Get("turn_id").Str ||
 		turnMeta.Get("model").Str != "gpt-6-sol" || turnMeta.Get("reasoning_effort").Str != "high" ||
 		!turnMeta.Get("node_repl_auto_review_required").Bool() ||
-		turnMeta.Get("sandbox").Str != "seccomp" ||
+		turnMeta.Get("sandbox").Str != "seatbelt" ||
+		turnMeta.Get("turn_trigger").Exists() || turnMeta.Get("workspace_kind").Exists() ||
 		turnMeta.Get("turn_started_at_unix_ms").Int() != testNow.UnixMilli() ||
 		len(turnMeta.Get("context_window_id").Str) != 36 {
 		t.Fatalf("turn metadata = %s", hd["x-codex-turn-metadata"])

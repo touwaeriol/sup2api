@@ -698,8 +698,8 @@ func TestCodexFullStackMultiNodeTelemetryAndWSParity(t *testing.T) {
 		if !ep.Get("codex_turn_source").Exists() || ep.Get("codex_turn_source").Type != gjson.Null {
 			t.Fatalf("expected codex_turn_source: null, got %s", ep.Get("codex_turn_source").Raw)
 		}
-		if ep.Get("app_server_client.rpc_transport").String() != "websocket" {
-			t.Fatalf("expected codex-tui DaemonAutoStart rpc_transport='websocket', got %q", ep.Get("app_server_client.rpc_transport").String())
+		if ep.Get("app_server_client.rpc_transport").String() != "stdio" {
+			t.Fatalf("expected Codex Desktop DaemonAutoStart rpc_transport='stdio', got %q", ep.Get("app_server_client.rpc_transport").String())
 		}
 		if nKeys := len(ep.Map()); nKeys < 80 {
 			t.Fatalf("expected >= 80 CodexTurnEventParams keys, got %d", nKeys)
@@ -729,18 +729,18 @@ func TestCodexFullStackMultiNodeTelemetryAndWSParity(t *testing.T) {
 			}
 		}
 
-		// Rotate plugin persona to Codex Desktop and send one request to Node 1 (the owner of acctToolID):
-		// handlePersonaRotation deterministically harvests all cross-node shards of oldPersona (codex-tui)
+		// Rotate plugin persona from default Codex Desktop to codex-tui and send one request to Node 1 (the owner of acctToolID):
+		// handlePersonaRotation deterministically harvests all cross-node shards of oldPersona (Codex Desktop)
 		// and exports dual-POST /otlp/v1/metrics immediately!
 		api0.mustOK(http.MethodPut, "/plugins/codex/settings", map[string]any{
 			"values": map[string]any{
-				"user_agent":        "Codex Desktop/0.179.0 (Ubuntu 24.4.0; x86_64) xterm-256color (Codex Desktop; 0.179.0)",
-				"originator":        "Codex Desktop",
+				"user_agent":        "codex-tui/0.179.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.179.0)",
+				"originator":        "codex-tui",
 				"native_websocket":  true,
 				"telemetry_enabled": true,
 			},
 		})
-		waitDefaultUAPrefix(api0, "Codex Desktop/")
+		waitDefaultUAPrefix(api0, "codex-tui/")
 		defer func() {
 			api0.mustOK(http.MethodPut, "/plugins/codex/settings", map[string]any{
 				"values": map[string]any{
@@ -750,8 +750,8 @@ func TestCodexFullStackMultiNodeTelemetryAndWSParity(t *testing.T) {
 					"telemetry_enabled": true,
 				},
 			})
-			waitDefaultUAPrefix(api0, "codex-tui/")
-			waitDefaultUAPrefix(api1, "codex-tui/")
+			waitDefaultUAPrefix(api0, "Codex Desktop/")
+			waitDefaultUAPrefix(api1, "Codex Desktop/")
 		}()
 
 		pCode, _, pBody := gwPostNode(0, keyTool, "/v1/responses", map[string]any{
