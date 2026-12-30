@@ -81,7 +81,9 @@ const testProxy = "socks5://user1:secret-pw@203.0.113.7:1080"
 
 func TestProxyProbeClassifiesAnswers(t *testing.T) {
 	html := http.Header{"Content-Type": {"text/html; charset=UTF-8"}}
+	plain := http.Header{"Content-Type": {"text/plain; charset=UTF-8"}}
 	const page = "<!DOCTYPE html><html><title>Just a moment...</title></html>"
+	const cfTrace = "fl=29f123\nh=chatgpt.com\nip=203.0.113.7\nts=1767225600.123\ncolo=SJC\ntls=TLSv1.3\n"
 	for _, tc := range []struct {
 		name    string
 		status  int
@@ -90,6 +92,7 @@ func TestProxyProbeClassifiesAnswers(t *testing.T) {
 		verdict string
 		code    string
 	}{
+		{"cloudflare trace 200", 200, plain, cfTrace, ProxyReachable, ""},
 		{"unauthenticated json", 401, nil, `{"detail":"Unauthorized"}`, ProxyReachable, ""},
 		{"json 200", 200, nil, `{"plan_type":"pro"}`, ProxyReachable, ""},
 		{"json 403", 403, nil, `{"detail":"Forbidden"}`, ProxyReachable, ""},
@@ -99,6 +102,7 @@ func TestProxyProbeClassifiesAnswers(t *testing.T) {
 		{"cloudflare header", 403, http.Header{"Cf-Mitigated": {"challenge"}}, "", ProxyEdgeBlocked, "proxy_challenge_403"},
 		{"rate limit page", 429, html, page, ProxyEdgeBlocked, "proxy_challenge_429"},
 		{"captive portal", 200, html, page, ProxyFailed, "unexpected_proxy_response"},
+		{"plain captive banner", 200, plain, "Welcome to Hotel WiFi, login first", ProxyFailed, "unexpected_proxy_response"},
 		{"json array", 200, nil, `[]`, ProxyFailed, "unexpected_proxy_response"},
 		{"html 401", 401, html, page, ProxyFailed, "unexpected_proxy_response"},
 		{"html 404", 404, html, page, ProxyFailed, "unexpected_proxy_response"},
@@ -116,7 +120,7 @@ func TestProxyProbeClassifiesAnswers(t *testing.T) {
 				t.Fatalf("result = %+v", res)
 			}
 			if res.Message == "" || res.LatencyMs < 1 || res.Hub != "codex-hub" || res.Helper != "sub2api-codex-cli" ||
-				res.Target != "https://chatgpt.com/backend-api/wham/usage" || strings.Contains(res.ProxyDisplay, "secret-pw") || res.ProxyDisplay == "" {
+				res.Target != "https://chatgpt.com/cdn-cgi/trace" || strings.Contains(res.ProxyDisplay, "secret-pw") || res.ProxyDisplay == "" {
 				t.Fatalf("result = %+v", res)
 			}
 			if n := len(script.take()); n != 1 {
@@ -128,13 +132,22 @@ func TestProxyProbeClassifiesAnswers(t *testing.T) {
 
 func TestProxyProbeRequestCarriesNoLogin(t *testing.T) {
 	mem := NewMemoryAccountBackend()
-	mem.Put(AccountRuntimeInfo{
+	acc5 := AccountRuntimeInfo{
 		ID: 5, ProxyURL: "http://198.51.100.9:8080", ChatGPTAccountID: "org-5",
 		Credentials: AccountCredentials{AccessToken: "at-5", RefreshToken: "rt-5"},
-	})
-	br, script := newScriptedBridge(t, respond(401, nil, `{"detail":"Unauthorized"}`))
+	}
+	macDeskUA := persona.FormatDesktopUserAgent("Mac OS 15.7.1", "arm64", "unknown")
+	acc7 := AccountRuntimeInfo{
+		ID: 7, ProxyURL: "http://198.51.100.11:8080", ChatGPTAccountID: "org-7",
+		Originator: persona.DesktopOriginator, UserAgent: macDeskUA,
+		Credentials: AccountCredentials{AccessToken: "at-7", RefreshToken: "rt-7"},
+	}
+	mem.Put(acc5)
+	mem.Put(acc7)
+	br, script := newScriptedBridge(t, respond(200, http.Header{"Content-Type": {"text/plain"}}, "fl=1\nh=chatgpt.com\nip=203.0.113.7\nts=1767225600.1\ncolo=SJC\n"))
 	eng := newProbeEngine(t, br, mem)
 	_, linuxUA := persona.DefaultLinuxClientIdentity("proxy-test")
+	_, acc5UA := persona.DefaultLinuxClientIdentity(acc5.ResolvedCredentials().InstallationID)
 
 	for _, tc := range []struct {
 		name  string
@@ -144,8 +157,9 @@ func TestProxyProbeRequestCarriesNoLogin(t *testing.T) {
 		tls   string
 	}{
 		{"pasted proxy", ProxyProbeInput{ProxyURL: testProxy}, testProxy, linuxUA, "native"},
-		{"saved proxy", ProxyProbeInput{AccountID: 5}, "http://198.51.100.9:8080", persona.DefaultUserAgent, "rustls"},
-		{"pasted proxy for an account", ProxyProbeInput{ProxyURL: testProxy, AccountID: 5}, testProxy, persona.DefaultUserAgent, "rustls"},
+		{"saved proxy unconfigured account", ProxyProbeInput{AccountID: 5}, "http://198.51.100.9:8080", acc5UA, "native"},
+		{"pasted proxy for unconfigured account", ProxyProbeInput{ProxyURL: testProxy, AccountID: 5}, testProxy, acc5UA, "native"},
+		{"saved proxy explicit MacOS Desktop account", ProxyProbeInput{AccountID: 7}, "http://198.51.100.11:8080", macDeskUA, "rustls"},
 	} {
 		if res, err := eng.TestProxy(context.Background(), tc.in); err != nil || !res.OK {
 			t.Fatalf("%s: %+v, %v", tc.name, res, err)
@@ -155,13 +169,13 @@ func TestProxyProbeRequestCarriesNoLogin(t *testing.T) {
 			t.Fatalf("%s: %d calls", tc.name, len(calls))
 		}
 		call := calls[0]
-		if call.Proxy != tc.proxy || !call.Ephemeral || call.FollowRedirects || call.Method != http.MethodGet {
+		if call.Proxy != tc.proxy || !call.Ephemeral || call.FollowRedirects || call.Method != http.MethodGet || call.URL != "https://chatgpt.com/cdn-cgi/trace" {
 			t.Fatalf("%s: call = %+v", tc.name, call)
 		}
 		if call.Header("user-agent") != tc.ua || call.Header(codexprim.InternalTLSProfileHeader) != tc.tls {
 			t.Fatalf("%s: headers = %v", tc.name, call.Headers)
 		}
-		for _, name := range []string{"authorization", "cookie", "chatgpt-account-id"} {
+		for _, name := range []string{"authorization", "cookie", "chatgpt-account-id", "x-openai-codex-luna-reserve", "originator"} {
 			if v := call.Header(name); v != "" {
 				t.Fatalf("%s: %s = %q", tc.name, name, v)
 			}

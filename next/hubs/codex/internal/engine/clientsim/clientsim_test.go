@@ -192,9 +192,14 @@ func TestSimulatorSinglePassUpstreamTestAuxAndLifecycle(t *testing.T) {
 		!gjson.Get(builtNative.GetHeaders()["x-codex-turn-metadata"], "analytics_enabled").Bool() {
 		t.Fatalf("native turn headers/analytics_enabled mismatch: %v", builtNative.GetHeaders())
 	}
-	if !strings.Contains(gjson.GetBytes(builtNative.GetBody(), "input.0.content.0.text").Str, "<environment_context>\n  <cwd>/Users/user</cwd>\n  <shell>zsh</shell>\n</environment_context>") ||
+	if !strings.Contains(gjson.GetBytes(builtNative.GetBody(), "input.0.content.0.text").Str, "<environment_context>\n  <cwd>/home/user</cwd>\n  <shell>bash</shell>\n</environment_context>") ||
 		gjson.GetBytes(builtNative.GetBody(), "input.1.content.0.text").Str != DefaultNativeTestPrompt {
-		t.Fatalf("native turn missing macOS environment_context before prompt: %s", builtNative.GetBody())
+		t.Fatalf("native turn missing Linux environment_context before prompt: %s", builtNative.GetBody())
+	}
+	macNativeBody, err := BuildNativeClientTurnBody("", "", persona.FormatDesktopUserAgent("Mac OS 15.7.1", "arm64", "unknown"), false)
+	macEnvText := gjson.GetBytes(macNativeBody, "input.0.content.0.text").Str
+	if err != nil || !strings.Contains(macEnvText, "<cwd>/Users/user</cwd>") || !strings.Contains(macEnvText, "<shell>zsh</shell>") {
+		t.Fatalf("MacOS Desktop native turn missing macOS environment_context: %s err=%v", macNativeBody, err)
 	}
 
 	// Unpersisted AccountID == 0 native SimulateUpstream must succeed cleanly and start 0 telemetry keys or workers.
@@ -234,9 +239,18 @@ func TestSimulatorSinglePassUpstreamTestAuxAndLifecycle(t *testing.T) {
 	if !gjson.Get(builtProbe.GetHeaders()["x-codex-turn-metadata"], "analytics_enabled").Bool() {
 		t.Fatalf("IsProbe analytics_enabled must follow EffectiveTelemetryEnabled(): %s", builtProbe.GetHeaders()["x-codex-turn-metadata"])
 	}
-	if !strings.Contains(gjson.GetBytes(builtProbe.GetBody(), "input.0.content.0.text").Str, "<environment_context>\n  <cwd>/Users/user</cwd>\n  <shell>zsh</shell>\n</environment_context>") ||
+	if !strings.Contains(gjson.GetBytes(builtProbe.GetBody(), "input.0.content.0.text").Str, "<environment_context>\n  <cwd>/home/user</cwd>\n  <shell>bash</shell>\n</environment_context>") ||
 		gjson.GetBytes(builtProbe.GetBody(), "input.1.content.0.text").Str != "Reply OK" {
-		t.Fatalf("IsProbe missing injected macOS environment_context: %s", string(builtProbe.GetBody()))
+		t.Fatalf("IsProbe missing injected Linux environment_context: %s", string(builtProbe.GetBody()))
+	}
+	devAndUserProbe := injectDefaultEnvContextIfBareProbe(
+		[]byte(`{"model":"gpt-6-sol","input":[{"role":"developer","content":"Be brief"},{"role":"user","content":"Ping"}]}`),
+		persona.FormatDesktopUserAgent("Mac OS 15.7.1", "arm64", "unknown"),
+	)
+	if gjson.GetBytes(devAndUserProbe, "input.#").Int() != 3 ||
+		!strings.Contains(gjson.GetBytes(devAndUserProbe, "input.1.content.0.text").Str, "<cwd>/Users/user</cwd>") ||
+		gjson.GetBytes(devAndUserProbe, "input.2.content").Str != "Ping" {
+		t.Fatalf("multi-item probe failed to splice environment_context before user prompt: %s", devAndUserProbe)
 	}
 	probeThr1 := builtProbe.GetHeaders()["thread-id"]
 	if probeThr1 == "" || gjson.Get(builtProbe.GetHeaders()["x-codex-turn-metadata"], "root_turn_id").Str != gjson.Get(builtProbe.GetHeaders()["x-codex-turn-metadata"], "turn_id").Str {

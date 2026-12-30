@@ -16,6 +16,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/tidwall/gjson"
 
+	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine"
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/httpapi"
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/store"
 )
@@ -67,8 +68,9 @@ func viewerSession(t *testing.T, env *hubTestEnv) string {
 func TestProxyTestRoute(t *testing.T) {
 	env := bootHubTestEnv(t)
 	admin := loginTestAdmin(t, env)
-	saved := newForwardProxy(t, http.StatusUnauthorized, `{"detail":"Unauthorized"}`)
-	candidate := newForwardProxy(t, http.StatusUnauthorized, `{"detail":"Unauthorized"}`)
+	const cfTrace = "fl=1\nh=chatgpt.com\nip=203.0.113.7\nts=1767225600.1\ncolo=SJC\n"
+	saved := newForwardProxy(t, http.StatusOK, cfTrace)
+	candidate := newForwardProxy(t, http.StatusOK, cfTrace)
 	accID, _ := importTestAccount(t, env, admin, map[string]any{"proxy_url": saved.url})
 	directID, _ := importTestAccount(t, env, admin, nil)
 
@@ -86,11 +88,12 @@ func TestProxyTestRoute(t *testing.T) {
 		calls := used.take()
 		if st != http.StatusOK || !got.Get("data.ok").Bool() || got.Get("data.verdict").Str != "reachable" ||
 			got.Get("data.hub").Str != "codex-hub" || got.Get("data.helper").Str != "sub2api-codex-cli" ||
-			got.Get("data.status_code").Int() != http.StatusUnauthorized || got.Get("data.latency_ms").Int() <= 0 ||
-			!strings.HasSuffix(got.Get("data.target").Str, "/backend-api/wham/usage") || got.Get("data.proxy_display").Str == "" {
+			got.Get("data.status_code").Int() != http.StatusOK || got.Get("data.latency_ms").Int() <= 0 ||
+			!strings.HasSuffix(got.Get("data.target").Str, "/cdn-cgi/trace") || got.Get("data.proxy_display").Str == "" {
 			t.Fatalf("%s: %d %s", name, st, got.Raw)
 		}
-		if len(calls) != 1 || calls[0].URL.Path != "/backend-api/wham/usage" || calls[0].Header.Get("Authorization") != "" || len(unused.take()) != 0 {
+		if len(calls) != 1 || calls[0].URL.Path != "/cdn-cgi/trace" || calls[0].Header.Get("Authorization") != "" ||
+			calls[0].Header.Get("X-Openai-Codex-Luna-Reserve") != "" || len(unused.take()) != 0 {
 			t.Fatalf("%s: the proxy saw %v", name, calls)
 		}
 	}
@@ -287,14 +290,31 @@ func TestNewAccountsAreLinuxClients(t *testing.T) {
 		}
 	}
 
-	env.st.SetNewAccountIdentity(nil) // an account from before
+	env.st.SetNewAccountIdentity(nil) // an account from before without stored UA
 	old := call("/api/v1/accounts/import", map[string]any{"access_token": "at_old"})
 	env.st.SetNewAccountIdentity(env.eng.NewAccountIdentity)
 	again := login(map[string]any{"account_id": old.Get("account.id").Int()})
 	if again.Get("account.id").Int() != old.Get("account.id").Int() || again.Get("account.user_agent").Str != "" {
 		t.Fatalf("the old account changed: %s", again.Raw)
 	}
-	if ua := usageUA(again); !strings.HasPrefix(ua, "Codex Desktop/") || !strings.Contains(ua, "Mac OS") {
-		t.Errorf("the old account sends %q", ua)
+	_, wantOldUA := engine.DefaultLinuxClientIdentity(again.Get("account.installation_id").Str)
+	if ua := usageUA(again); ua != wantOldUA || strings.Contains(ua, "Mac OS") {
+		t.Errorf("the old account sends %q, want deterministic Linux CLI %q", ua, wantOldUA)
+	}
+
+	// Explicit MacOS · Desktop, MacOS · CLI, and Windows · CLI presets are 100% respected when chosen.
+	for name, preset := range map[string][2]string{
+		"macos-desktop": {engine.DesktopOriginator, engine.FormatDesktopUserAgent("Mac OS 15.7.1", "arm64", "unknown")},
+		"macos-cli":     {engine.TUIOriginator, "codex-tui/0.180.0 (Mac OS 15.7.1; arm64) Apple_Terminal/455 (codex-tui; 0.180.0)"},
+		"windows-cli":   {engine.TUIOriginator, "codex-tui/0.180.0 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.180.0)"},
+	} {
+		chosen := call("/api/v1/accounts/import", map[string]any{
+			"access_token": "at_" + name,
+			"originator":   preset[0],
+			"user_agent":   preset[1],
+		})
+		if got := usageUA(chosen); got != preset[1] {
+			t.Errorf("%s: sends %q, want explicit %q", name, got, preset[1])
+		}
 	}
 }

@@ -32,6 +32,7 @@ type UpstreamInput struct {
 	EmulateClient       bool
 	WebSocket           bool
 	WSFrameOnly         bool
+	IsolateProbeSlot    bool
 	ForceSalted         bool
 	RestoredLineage     *wiredisguise.LineageOverride
 	ReplaceActiveTurn   bool
@@ -67,7 +68,8 @@ func (s *Simulator) SimulateUpstream(ctx context.Context, req UpstreamInput) (*p
 		return nil, err
 	}
 	agent := req.Credentials.ResolveAgent(settings)
-	if env.IsProbe {
+	isSlotProbe := env.IsProbe || req.IsolateProbeSlot
+	if isSlotProbe {
 		rawBody = injectDefaultEnvContextIfBareProbe(rawBody, agent.UserAgent)
 	}
 	if (req.ReplaceActiveTurn || (req.WSFrameOnly && env.ClientOwnerKey == "")) && req.RestoredLineage != nil && req.RestoredLineage.Subagent == "" && req.RestoredLineage.ParentThreadID == "" {
@@ -137,7 +139,7 @@ func (s *Simulator) SimulateUpstream(ctx context.Context, req UpstreamInput) (*p
 
 	// 7. Sync finalized post-rewrite fields with full AuxHelper isolation ([P1-3]) and build Upstream.
 	if active {
-		syncDispatchedTurnFields(svc, accountID, env, ids, shaped.BodyInfo, prepMeta)
+		syncDispatchedTurnFields(svc, accountID, isSlotProbe, env, ids, shaped.BodyInfo, prepMeta)
 	}
 	return buildFinalUpstream(req, shaped, targetURL, clientProto, reqModel), nil
 }
@@ -176,7 +178,7 @@ func precheckAndSanitizeWS(
 	}
 	var prevLin *simstate.ResponseLineage
 	var ownerKey, parentKey, forkKey string
-	if !env.IsProbe {
+	if !env.IsProbe && !req.IsolateProbeSlot {
 		ownerKey = wiredisguise.ScopeOwnerKey(cmp.Or(env.ClientOwnerKey, env.RawClientThreadUUID), userID, apiKeyID)
 		parentKey = wiredisguise.ScopeOwnerKey(env.RawClientParentUUID, userID, apiKeyID)
 		forkKey = wiredisguise.ScopeOwnerKey(env.RawClientForkedUUID, userID, apiKeyID)
@@ -266,7 +268,7 @@ func (s *Simulator) prepareAndBackfillUpstream(
 		ids = applyPinnedHandshakeLineage(ids, *req.RestoredLineage, env.IsPrewarm)
 	}
 	ids.SuppressInboundTurnState = !env.IsPrewarm && !(prep.Meta.SameTurn || req.ReplaceActiveTurn)
-	if !env.IsPrewarm && !env.IsProbe && !prep.Meta.AuxHelper && env.HasMissingReasoningTargets {
+	if !env.IsPrewarm && !env.IsProbe && !req.IsolateProbeSlot && !prep.Meta.AuxHelper && env.HasMissingReasoningTargets {
 		if patched := svc.BackfillReasoningContext(
 			ctx, rawBody, accountID, effLogical, prep.ReasoningBackendFetched,
 			env.MissingReasoningCallIDs, env.MissingReasoningMsgHashes,
