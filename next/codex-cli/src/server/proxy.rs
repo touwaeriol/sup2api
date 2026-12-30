@@ -257,12 +257,12 @@ async fn handle_ws_proxy(state: Arc<BridgeState>, mut req: Request<Incoming>) ->
     let prepared = match ws_upstream::prepare(&spec) {
         Ok(p) => p,
         Err(e) => {
-            if !obs_ctx.ws_pending_key.is_empty() {
+            if obs_ctx.has_ws_correlation() {
                 state.wire_tap.emit_transport_failure(
                     "ws",
                     &spec.url,
                     &obs_ctx,
-                    None,
+                    Some(0),
                     "transport_error",
                 );
             }

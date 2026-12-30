@@ -1405,8 +1405,8 @@ async fn transport_failures_and_non_426_ws_rejections_emit_turn_done_observation
     assert_eq!(ev3["turn_id"], "tu-ws-dead");
     assert_eq!(ev3["error_code"], "transport_error");
 
-    // 4. Non-426 WS handshake rejection (403) emits BOTH `headers` and `turn_done`,
-    // whereas 426 with turn_id emits ONLY `headers`.
+    // 4. Non-101 WS handshake rejections (both 403 and 426) emit `headers` plus
+    // exactly 1 `turn_done` handshake-failure observation.
     let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let up_addr = up.local_addr().unwrap();
     tokio::spawn(async move {
@@ -1477,10 +1477,222 @@ async fn transport_failures_and_non_426_ws_rejections_emit_turn_done_observation
     };
     assert_eq!(rej426_hdr["kind"], "headers");
     assert_eq!(rej426_hdr["status"], 426);
+
+    let rej426_done: serde_json::Value = {
+        let raw = tap_rx.try_recv().expect("426 turn_done");
+        serde_json::from_slice(&raw[..raw.len() - 1]).unwrap()
+    };
+    assert_eq!(rej426_done["kind"], "turn_done");
+    assert_eq!(rej426_done["transport"], "ws");
+    assert_eq!(rej426_done["status"], 426);
+    assert_eq!(rej426_done["http_error_status"], 426);
+    assert_eq!(rej426_done["completed_status"], "failed");
+    assert_eq!(rej426_done["error_code"], "upgrade_required");
+    assert_eq!(rej426_done["turn_id"], "tu-ws-426");
+    assert!(rej426_done["connect_ms"].as_u64().is_some());
+    assert!(rej426_done["duration_ms"].as_u64().is_some());
     assert!(
         tap_rx.try_recv().is_err(),
-        "426 protocol negotiation must not emit turn_done"
+        "426 handshake rejection must emit exactly one turn_done"
     );
+}
+
+#[tokio::test]
+async fn ws_bridge_emits_single_failure_obs_on_426_502_and_tls_errors_without_duplicating_101() {
+    use futures_util::SinkExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let token = "ws-handshake-obs-parity-token";
+    let (tap_sink, mut tap_rx) = wire_tap::WireTap::with_channel(32);
+    let addr = spawn_test_bridge_with(BridgeState::new(
+        token.to_string(),
+        CodexHttpPool::new_bridge(),
+        tap_sink,
+    ))
+    .await;
+
+    let up = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up.local_addr().unwrap();
+    tokio::spawn(async move {
+        // 1) 426 Upgrade Required
+        let (mut s1, _) = up.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = s1.read(&mut buf).await;
+        s1.write_all(
+            b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 16\r\n\r\nUpgrade Required",
+        )
+        .await
+        .unwrap();
+
+        // 2) 502 Bad Gateway
+        let (mut s2, _) = up.accept().await.unwrap();
+        let _ = s2.read(&mut buf).await;
+        s2.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\n\r\nBad Gateway")
+            .await
+            .unwrap();
+
+        // 3) Plaintext garbage on a `wss://` dial -> triggers TLS handshake failure!
+        let (mut s3, _) = up.accept().await.unwrap();
+        let _ = s3.read(&mut buf).await;
+        let _ = s3.write_all(b"NOT_TLS_SERVER_HELLO\r\n").await;
+        drop(s3);
+
+        // 4) Clean 101 Switching Protocols + 1 completed turn (stays open until client drops)
+        let (s4, _) = up.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(s4).await.unwrap();
+        if let Some(Ok(_)) = ws.next().await {
+            ws.send(tungstenite::Message::text(
+                r#"{"type":"response.completed","response":{"id":"resp_101_ok","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}"#,
+            ))
+            .await
+            .unwrap();
+        }
+        while let Some(Ok(_)) = ws.next().await {}
+    });
+
+    let dial_bridge = |url: String, obs_hdr_name: &str, obs_json: &str| {
+        let spec = HttpRequestSpec {
+            method: "GET".into(),
+            url,
+            headers: vec![(obs_hdr_name.into(), obs_json.into())],
+            allow_private: true,
+            ..Default::default()
+        };
+        let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
+        req.headers_mut()
+            .insert(HEADER_BRIDGE_TOKEN, HeaderValue::from_static(token));
+        req.headers_mut().insert(
+            HEADER_BRIDGE_META,
+            HeaderValue::from_str(&URL_SAFE_NO_PAD.encode(serde_json::to_vec(&spec).unwrap()))
+                .unwrap(),
+        );
+        tokio_tungstenite::connect_async(req)
+    };
+
+    // Case 1: 426 Upgrade Required with `x-sub2api-codex-obs` alias and no turn_id (e.g. prewarm).
+    match dial_bridge(
+        format!("ws://{up_addr}/backend-api/codex/responses"),
+        "x-sub2api-codex-obs",
+        r#"{"account_id":81,"proxy_fp":"direct","request_kind":"prewarm"}"#,
+    )
+    .await
+    {
+        Err(tungstenite::Error::Http(resp)) => assert_eq!(resp.status().as_u16(), 426),
+        other => panic!("expected 426 rejection, got {other:?}"),
+    }
+    let hdr_426: serde_json::Value = {
+        let raw = tap_rx.try_recv().expect("426 headers");
+        serde_json::from_slice(&raw[..raw.len() - 1]).unwrap()
+    };
+    assert_eq!(hdr_426["kind"], "headers");
+    assert_eq!(hdr_426["transport"], "ws");
+    assert_eq!(hdr_426["status"], 426);
+    let done_426: serde_json::Value = {
+        let raw = tap_rx.try_recv().expect("426 turn_done");
+        serde_json::from_slice(&raw[..raw.len() - 1]).unwrap()
+    };
+    assert_eq!(done_426["kind"], "turn_done");
+    assert_eq!(done_426["transport"], "ws");
+    assert_eq!(done_426["status"], 426);
+    assert_eq!(done_426["http_error_status"], 426);
+    assert_eq!(done_426["account_id"], 81);
+    assert_eq!(done_426["completed_status"], "failed");
+    assert_eq!(done_426["error_code"], "upgrade_required");
+    assert!(done_426["duration_ms"].as_u64().is_some());
+    assert!(done_426["connect_ms"].as_u64().is_some());
+    assert!(tap_rx.try_recv().is_err());
+
+    // Case 2: 502 Bad Gateway.
+    match dial_bridge(
+        format!("ws://{up_addr}/backend-api/codex/responses"),
+        "x-sub2api-codex-obs-ctx",
+        r#"{"account_id":81,"proxy_fp":"direct","thread_id":"th-502","turn_id":"tu-502"}"#,
+    )
+    .await
+    {
+        Err(tungstenite::Error::Http(resp)) => assert_eq!(resp.status().as_u16(), 502),
+        other => panic!("expected 502 rejection, got {other:?}"),
+    }
+    let _ = tap_rx.try_recv().expect("502 headers");
+    let done_502: serde_json::Value = {
+        let raw = tap_rx.try_recv().expect("502 turn_done");
+        serde_json::from_slice(&raw[..raw.len() - 1]).unwrap()
+    };
+    assert_eq!(done_502["kind"], "turn_done");
+    assert_eq!(done_502["transport"], "ws");
+    assert_eq!(done_502["status"], 502);
+    assert_eq!(done_502["http_error_status"], 502);
+    assert_eq!(done_502["error_code"], "http_502");
+    assert!(tap_rx.try_recv().is_err());
+
+    // Case 3: TLS handshake failure (`wss://` against non-TLS socket) -> status 0, 1 turn_done, 0 headers.
+    match dial_bridge(
+        format!("wss://{up_addr}/backend-api/codex/responses"),
+        "x-sub2api-codex-obs-ctx",
+        r#"{"account_id":81,"proxy_fp":"direct"}"#,
+    )
+    .await
+    {
+        Err(tungstenite::Error::Http(resp)) => assert_eq!(resp.status(), StatusCode::BAD_GATEWAY),
+        other => panic!("expected 502 BAD_GATEWAY on TLS handshake failure, got {other:?}"),
+    }
+    let done_tls: serde_json::Value = {
+        let raw = tap_rx.try_recv().expect("TLS failure turn_done");
+        serde_json::from_slice(&raw[..raw.len() - 1]).unwrap()
+    };
+    assert_eq!(done_tls["kind"], "turn_done");
+    assert_eq!(done_tls["transport"], "ws");
+    assert_eq!(done_tls["status"], 0);
+    assert!(done_tls["http_error_status"].is_null());
+    assert_eq!(done_tls["completed_status"], "failed");
+    assert_eq!(done_tls["error_code"], "transport_error");
+    assert!(done_tls["duration_ms"].as_u64().is_some());
+    assert!(tap_rx.try_recv().is_err());
+
+    // Case 4: Normal 101 Switching Protocols session -> zero handshake-failure turn_done,
+    // exactly 1 completed turn_done for the turn, and 1 ws_closed on disconnect.
+    let (mut ws_ok, resp_ok) = dial_bridge(
+        format!("ws://{up_addr}/backend-api/codex/responses"),
+        "x-sub2api-codex-obs-ctx",
+        r#"{"account_id":81,"proxy_fp":"direct","thread_id":"th-101","turn_id":"tu-101"}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let hdr_101: serde_json::Value = {
+        let raw = tap_rx.recv().await.expect("101 headers");
+        serde_json::from_slice(&raw[..raw.len() - 1]).unwrap()
+    };
+    assert_eq!(hdr_101["kind"], "headers");
+    assert_eq!(hdr_101["status"], 101);
+    assert!(
+        tap_rx.try_recv().is_err(),
+        "101 upgrade must never emit a handshake failure turn_done"
+    );
+
+    ws_ok
+        .send(tungstenite::Message::text(
+            r#"{"type":"response.create","model":"gpt-6","input":[]}"#,
+        ))
+        .await
+        .unwrap();
+    let _ = ws_ok.next().await;
+    let done_101: serde_json::Value = {
+        let raw = tap_rx.recv().await.expect("101 turn_done");
+        serde_json::from_slice(&raw[..raw.len() - 1]).unwrap()
+    };
+    assert_eq!(done_101["kind"], "turn_done");
+    assert_eq!(done_101["transport"], "ws");
+    assert_eq!(done_101["status"], 101);
+    assert_eq!(done_101["completed_status"], "completed");
+    assert!(tap_rx.try_recv().is_err());
+    drop(ws_ok);
+    let closed_101: serde_json::Value = {
+        let raw = tap_rx.recv().await.expect("101 ws_closed");
+        serde_json::from_slice(&raw[..raw.len() - 1]).unwrap()
+    };
+    assert_eq!(closed_101["kind"], "ws_closed");
+    assert!(tap_rx.try_recv().is_err());
 }
 
 #[tokio::test]
