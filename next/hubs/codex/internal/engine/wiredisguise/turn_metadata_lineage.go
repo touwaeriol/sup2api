@@ -11,6 +11,7 @@ type turnMetaResolved struct {
 	HeaderJSON         string
 	BodyJSON           string
 	RequestKind        string
+	WorkspaceKind      string
 	SandboxMode        string
 	ApprovalPolicy     string
 	SandboxNetwork     bool

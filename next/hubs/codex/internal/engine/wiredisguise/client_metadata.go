@@ -116,6 +116,7 @@ type mergedMetadata struct {
 	ParentThreadID     string
 	TurnState          string
 	RequestKind        string
+	WorkspaceKind      string
 	ResponsesLite      bool
 	MemgenRequest      bool
 	IsGuardian         bool
@@ -259,6 +260,7 @@ func mergeClientMetadata(
 		ParentThreadID:     ids.SaltedParentThread,
 		TurnState:          turnState,
 		RequestKind:        tmRes.RequestKind,
+		WorkspaceKind:      tmRes.WorkspaceKind,
 		ResponsesLite:      responsesLite,
 		MemgenRequest:      memgenRequest,
 		IsGuardian:         isGuardian,

@@ -227,6 +227,7 @@ func buildCompletedTurnPayload(
 		TurnWireConfig: TurnWireConfig{
 			InitializationMode:    cmp.Or(finalAgg.WireConfig.HistoryInit, wireSt.HistoryInit, meta.HistoryInit),
 			ForkedFromThreadID:    cmp.Or(finalAgg.WireConfig.ForkedFromThreadID, wireSt.ForkedFromThreadID),
+			WorkspaceKind:         cmp.Or(finalAgg.WireConfig.WorkspaceKind, wireSt.WorkspaceKind),
 			ApprovalPolicy:        cmp.Or(finalAgg.WireConfig.ApprovalPolicy, wireSt.ApprovalPolicy),
 			SandboxMode:           cmp.Or(finalAgg.WireConfig.SandboxMode, wireSt.SandboxMode),
 			SandboxNetworkAccess:  finalAgg.WireConfig.SandboxNetworkAccess || wireSt.SandboxNetworkAccess,

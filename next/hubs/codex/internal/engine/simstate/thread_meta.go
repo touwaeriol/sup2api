@@ -134,6 +134,7 @@ type PendingTurnStats struct {
 type PendingTurnWireConfig struct {
 	HistoryInit           string `json:"history_init,omitempty"`
 	ForkedFromThreadID    string `json:"forked_from_thread_id,omitempty"`
+	WorkspaceKind         string `json:"workspace_kind,omitempty"`
 	ApprovalPolicy        string `json:"approval_policy,omitempty"`
 	SandboxMode           string `json:"sandbox_mode,omitempty"`
 	SandboxNetworkAccess  bool   `json:"sandbox_network_access,omitempty"`

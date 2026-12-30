@@ -32,6 +32,7 @@ type ShapeOptions struct {
 // synchronized with outbound wire metadata for OTLP and analytics-events telemetry.
 type BodyAnalyticsSpec struct {
 	NumInputImages       int
+	WorkspaceKind        string
 	ApprovalPolicy       string
 	SandboxMode          string
 	SandboxNetworkAccess bool
@@ -215,6 +216,7 @@ func buildShapedBodyInfo(
 		IsGuardian:       mergedMeta.IsGuardian,
 		BodyAnalyticsSpec: BodyAnalyticsSpec{
 			NumInputImages:       numImages,
+			WorkspaceKind:        mergedMeta.WorkspaceKind,
 			ApprovalPolicy:       mergedMeta.ApprovalPolicy,
 			SandboxMode:          mergedMeta.SandboxMode,
 			SandboxNetworkAccess: mergedMeta.SandboxNetwork,
