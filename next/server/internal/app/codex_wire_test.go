@@ -627,14 +627,14 @@ func TestCodexEndToEndHubAdapter(t *testing.T) {
 	api := node.admin()
 	adminID := api.login()
 
-	// 1. Verify thin codex 0.9.10 plugin holds NO exec, net.direct, or broadcast grants.
+	// 1. Verify thin codex 0.9.11 plugin holds NO exec, net.direct, or broadcast grants.
 	plgDetail := api.mustOK(http.MethodGet, "/plugins/codex", nil)
-	if gotVer := plgDetail.Get("active_version").String(); gotVer != "0.9.10" {
-		t.Fatalf("expected active_version=0.9.10, got %q (%s)", gotVer, plgDetail.Raw)
+	if gotVer := plgDetail.Get("active_version").String(); gotVer != "0.9.11" {
+		t.Fatalf("expected active_version=0.9.11, got %q (%s)", gotVer, plgDetail.Raw)
 	}
 	for _, forbidden := range []string{"exec", "net.direct", "broadcast"} {
 		if g := plgDetail.Get(fmt.Sprintf(`grants.#(permission==%q)`, forbidden)); g.Exists() {
-			t.Fatalf("thin codex 0.9.10 must not hold %s grant: %s", forbidden, plgDetail.Get("grants").Raw)
+			t.Fatalf("thin codex 0.9.11 must not hold %s grant: %s", forbidden, plgDetail.Get("grants").Raw)
 		}
 	}
 
