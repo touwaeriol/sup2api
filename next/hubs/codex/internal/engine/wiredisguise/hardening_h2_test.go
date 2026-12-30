@@ -100,9 +100,11 @@ func TestH2ConcurrentLogicalThreadIDAntiCollision(t *testing.T) {
 	ccSub := []byte(`{"model":"gpt-6-sol","instructions":"You are a file search specialist for Claude Code.","tools":[{"type":"function","name":"Grep"}],"input":[{"role":"user","content":"sub"}]}`)
 	_, idsCCMain := deriveLogicalThreadForTest(t, 10, 0, ccMain, map[string]string{"x-claude-code-session-id": ccUUID}, InspectOptions{UserID: 1001, NowMs: nowMs})
 	_, idsCCSub := deriveLogicalThreadForTest(t, 10, 0, ccSub, map[string]string{"x-claude-code-session-id": ccUUID}, InspectOptions{UserID: 1001, NowMs: nowMs})
-	if idsCCSub.SaltedParentThread != idsCCMain.ThreadID {
-		t.Fatalf("Claude explicit parent-subagent correlation broke with UserID>0: subParent=%s mainThr=%s",
-			idsCCSub.SaltedParentThread, idsCCMain.ThreadID)
+	_, idsCCSubOtherUser := deriveLogicalThreadForTest(t, 10, 0, ccSub, map[string]string{"x-claude-code-session-id": ccUUID}, InspectOptions{UserID: 1002, NowMs: nowMs})
+	if idsCCSub.SaltedParentThread != "" || idsCCSub.Subagent != "" ||
+		idsCCSub.ThreadID == idsCCMain.ThreadID || idsCCSub.ThreadID == idsCCSubOtherUser.ThreadID {
+		t.Fatalf("Claude subagent root isolation broke with UserID>0: sub=%+v mainThr=%s otherSubThr=%s",
+			idsCCSub, idsCCMain.ThreadID, idsCCSubOtherUser.ThreadID)
 	}
 }
 

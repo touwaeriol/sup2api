@@ -484,10 +484,13 @@ func TestA3PerCallerUserAndAPIKeyLogicalThreadAndUUIDv7Salting(t *testing.T) {
 			t.Fatalf("pair %s vs %s collided on cc_sess/cc_sub: mainA=%s mainB=%s subA=%s subB=%s",
 				cA.label, cB.label, idsCCA.ThreadID, idsCCB.ThreadID, idsCCSubA.ThreadID, idsCCSubB.ThreadID)
 		}
-		if idsCCSubA.SaltedParentThread != idsCCA.ThreadID || idsCCSubA.SessionID != idsCCA.ThreadID ||
-			idsCCSubB.SaltedParentThread != idsCCB.ThreadID || idsCCSubB.SessionID != idsCCB.ThreadID {
-			t.Fatalf("Claude parent-subagent correlation broke: subA.parent=%s mainA=%s subB.parent=%s mainB=%s",
-				idsCCSubA.SaltedParentThread, idsCCA.ThreadID, idsCCSubB.SaltedParentThread, idsCCB.ThreadID)
+		if idsCCSubA.SaltedParentThread != "" || idsCCSubA.Subagent != "" ||
+			idsCCSubB.SaltedParentThread != "" || idsCCSubB.Subagent != "" ||
+			idsCCSubA.ThreadID == idsCCA.ThreadID || idsCCSubB.ThreadID == idsCCB.ThreadID ||
+			idsCCSubA.SessionID != idsCCSubA.ThreadID || idsCCSubB.SessionID != idsCCSubB.ThreadID {
+			t.Fatalf("Claude subagent root isolation broke: subA=(thr=%s,sess=%s,parent=%s) mainA=%s subB=(thr=%s,sess=%s,parent=%s) mainB=%s",
+				idsCCSubA.ThreadID, idsCCSubA.SessionID, idsCCSubA.SaltedParentThread, idsCCA.ThreadID,
+				idsCCSubB.ThreadID, idsCCSubB.SessionID, idsCCSubB.SaltedParentThread, idsCCB.ThreadID)
 		}
 	}
 

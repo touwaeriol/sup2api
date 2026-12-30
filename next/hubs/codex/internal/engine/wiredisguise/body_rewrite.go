@@ -148,7 +148,16 @@ func shapeBodyMode(
 
 	ws := env.WebSocket
 	prewarm := ws && root.Get("generate").Type == gjson.False
+	cues := scanInboundBodyCues(root)
+	ids.hasWorkspaceCue, ids.bodySandboxMode = cues.hasWorkspaceCue, cues.bodySandboxMode
+	ids.allowHistoricalItemTs = env.HasHistory
+	if ids.LockedHistoryInit == "" && isResumedOrForkedHistoryInit(env.HistoryInit) {
+		ids.LockedHistoryInit = env.HistoryInit
+	}
 	mergedMeta := mergeClientMetadata(cm, inboundHeaders, ids, model, reasoningEffort, isRLite, nowMs, ws, prewarm)
+	if isResumedOrForkedHistoryInit(mergedMeta.HistoryInit) {
+		ids.allowHistoricalItemTs = true
+	}
 	if mergedMeta.IsGuardian {
 		d.Delete("service_tier")
 		serviceTier = ""
@@ -332,6 +341,11 @@ func extractBaseInstructionsItem(
 		effIDs.TurnTimestampMs, effIDs.NowMs = ts, ts
 	}
 	itemTsMs := threadItemTimestampMs(effIDs, 0)
+	if inField.IsArray() {
+		if planned, ok := planInputItemTimestamps(src, inField.Array(), ids); ok && len(planned) > 0 && planned[0] >= minPlausibleUUIDv7Ms {
+			itemTsMs = min(itemTsMs, max(minPlausibleUUIDv7Ms, planned[0]-1))
+		}
+	}
 	msgID := "msg_" + SaltedEntityUUIDv7ForCaller(ids.Salt, ids.UserID, ids.ApiKeyID, "msg_instr:"+bodyDigestSeed([]byte(cleaned)), itemTsMs, ids.NowMs)
 	ptRaw := buildDeveloperTextPassthroughJSON(cleaned, firstTurnID, itemTsMs, responsesLite)
 	return roleMessageItemWithPassthrough("developer", cleaned, msgID, ptRaw)

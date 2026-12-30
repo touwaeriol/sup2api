@@ -186,3 +186,110 @@ func TestStatelessSingleTurnScatterProtectsMultiTurnSlots(t *testing.T) {
 		t.Fatalf("SessionRoutes exceeded bounded cap %d: got %d", maxPoolRoutesPerMap, len(ps.SessionRoutes))
 	}
 }
+
+func TestResumeHistoryInitUpgradePendingTurnIsolationAndDynamicMultiAgentVersion(t *testing.T) {
+	ctx := context.Background()
+	curNow := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	_, host := newTestHost(t)
+	mgr := NewManager(Config{Host: host, Clock: func() time.Time { return curNow }, NodeID: "node-c2"})
+	defer func() { _ = mgr.Shutdown(ctx) }()
+
+	const acctID int64 = 620
+	// 1. Turn 1 starts on gpt-5.6-luna (MultiAgentVersion="v1") and seeds an active PendingTurn waiting on tool call.
+	t1, err := mgr.PrepareTurnState(ctx, PrepareInput{
+		AccountID: acctID, LogicalThreadID: "parent-cc-sess", ExplicitSessionAnchor: true,
+		SynthesizedThreadUUID: true, SynthesizedTurnUUID: true,
+		TurnID: MintUUIDv7WithMinTs(curNow.UnixMilli()), SessionPoolSize: 4, TurnPoolSize: 5,
+		PrepareTurnContext: PrepareTurnContext{Model: "gpt-5.6-luna", TelemetryEnabled: true, HistoryInit: "new"},
+	})
+	if err != nil {
+		t.Fatalf("parent turn 1: %v", err)
+	}
+	if t1.Meta.MultiAgentVersion != "v1" || t1.LockedHistoryInit != "new" {
+		t.Fatalf("expected turn 1 MultiAgentVersion=v1 LockedHistoryInit=new, got meta=%+v hist=%q", t1.Meta, t1.LockedHistoryInit)
+	}
+	_, _, _ = mgr.UpdateThreadMetaCAS(ctx, acctID, "parent-cc-sess", curNow.UnixMilli(), nil, func(meta *ThreadMeta, _ bool) bool {
+		meta.PendingTurn = &PendingTurnAggregate{
+			PendingTurnMeta: PendingTurnMeta{TurnID: t1.Meta.FinalTurnID, ThreadID: t1.Meta.FinalThreadID, Model: "gpt-5.6-luna", MultiAgentVersion: "v1"},
+			PendingTurnStats: PendingTurnStats{
+				StartedAtMs:  curNow.UnixMilli(),
+				PendingTools: []PendingToolRecord{{CallID: "call_task_1", ToolName: "Task", StartedAtMs: curNow.UnixMilli()}},
+			},
+		}
+		return true
+	})
+
+	// 2. Concurrent isolated Claude subagent (cc_sub:* -> distinct LogicalThreadID) runs as root user session
+	//    without superseding or killing parent-cc-sess's in-flight PendingTurn!
+	curNow = curNow.Add(15 * time.Millisecond)
+	subOut, err := mgr.PrepareTurnState(ctx, PrepareInput{
+		AccountID: acctID, LogicalThreadID: "isolated-cc-sub-1", ExplicitSessionAnchor: true,
+		SynthesizedThreadUUID: true, SynthesizedTurnUUID: true,
+		TurnID: MintUUIDv7WithMinTs(curNow.UnixMilli()), SessionPoolSize: 4, TurnPoolSize: 5,
+		ThreadSource:       "user",
+		PrepareTurnContext: PrepareTurnContext{Model: "gpt-6.3-astra", TelemetryEnabled: true, HistoryInit: "new"},
+	})
+	if err != nil {
+		t.Fatalf("isolated subagent turn: %v", err)
+	}
+	if subOut.Meta.SupersededPending != nil || subOut.Meta.FinalThreadID == t1.Meta.FinalThreadID {
+		t.Fatalf("isolated subagent collided with parent session: sub=%+v parentThr=%s", subOut.Meta, t1.Meta.FinalThreadID)
+	}
+
+	// 3. Parent turn 1 completes and Turn 2 switches model mid-session to gpt-6.3-astra ("v2") ->
+	//    MultiAgentVersion updates dynamically to "v2" while same-slot HistoryInit stays "new"!
+	mgr.ClearPoolSlotInFlightTurn(ctx, acctID, t1.Meta.FinalThreadID, t1.Meta.FinalTurnID)
+	curNow = curNow.Add(20 * time.Millisecond)
+	t2, err := mgr.PrepareTurnState(ctx, PrepareInput{
+		AccountID: acctID, LogicalThreadID: "parent-cc-sess", ExplicitSessionAnchor: true,
+		SynthesizedThreadUUID: true, SynthesizedTurnUUID: true,
+		TurnID: MintUUIDv7WithMinTs(curNow.UnixMilli()), SessionPoolSize: 4, TurnPoolSize: 5,
+		PrepareTurnContext: PrepareTurnContext{Model: "gpt-6.3-astra", TelemetryEnabled: true, HistoryInit: "new", HasHistory: true},
+	})
+	if err != nil {
+		t.Fatalf("parent turn 2 model switch: %v", err)
+	}
+	if t2.Meta.SupersededPending == nil || t2.Meta.SupersededPending.TurnID != t1.Meta.FinalTurnID {
+		t.Fatalf("expected parent PendingTurn preserved until parent's own Turn 2, got superseded=%+v", t2.Meta.SupersededPending)
+	}
+	if t2.Meta.MultiAgentVersion != "v2" || t2.LockedHistoryInit != "new" {
+		t.Fatalf("expected dynamic MultiAgentVersion=v2 and same-slot LockedHistoryInit=new, got ver=%q hist=%q",
+			t2.Meta.MultiAgentVersion, t2.LockedHistoryInit)
+	}
+
+	// Switching back to gpt-5.1-codex ("v1") updates MultiAgentVersion back to "v1".
+	mgr.ClearPoolSlotInFlightTurn(ctx, acctID, t2.Meta.FinalThreadID, t2.Meta.FinalTurnID)
+	curNow = curNow.Add(20 * time.Millisecond)
+	t3, err := mgr.PrepareTurnState(ctx, PrepareInput{
+		AccountID: acctID, LogicalThreadID: "parent-cc-sess", ExplicitSessionAnchor: true,
+		SynthesizedThreadUUID: true, SynthesizedTurnUUID: true,
+		TurnID: MintUUIDv7WithMinTs(curNow.UnixMilli()), SessionPoolSize: 4, TurnPoolSize: 5,
+		PrepareTurnContext: PrepareTurnContext{Model: "gpt-5.1-codex", TelemetryEnabled: true, HistoryInit: "new", HasHistory: true},
+	})
+	if err != nil || t3.Meta.MultiAgentVersion != "v1" {
+		t.Fatalf("expected MultiAgentVersion dynamically updated back to v1, got err=%v ver=%q", err, t3.Meta.MultiAgentVersion)
+	}
+
+	// 4. Fresh slot with HasHistory=true upgrades default "new" to "cold_resume" (same account) and "supplied_history" (failover).
+	curNow = curNow.Add(20 * time.Millisecond)
+	sameResume, err := mgr.PrepareTurnState(ctx, PrepareInput{
+		AccountID: acctID, LogicalThreadID: "brand-new-slot-with-history", ExplicitSessionAnchor: true,
+		SynthesizedThreadUUID: true, SynthesizedTurnUUID: true,
+		TurnID: MintUUIDv7WithMinTs(curNow.UnixMilli()), SessionPoolSize: 4, TurnPoolSize: 5,
+		PrepareTurnContext: PrepareTurnContext{Model: "gpt-6.3-astra", HistoryInit: "new", HasHistory: true},
+	})
+	if err != nil || sameResume.LockedHistoryInit != "cold_resume" {
+		t.Fatalf("expected fresh slot with HasHistory=true to upgrade to cold_resume, got err=%v hist=%q", err, sameResume.LockedHistoryInit)
+	}
+
+	failoverResume, err := mgr.PrepareTurnState(ctx, PrepareInput{
+		AccountID: acctID + 1, LogicalThreadID: "failover-slot-with-history", ExplicitSessionAnchor: true,
+		SynthesizedThreadUUID: true, SynthesizedTurnUUID: true,
+		TurnID: MintUUIDv7WithMinTs(curNow.UnixMilli()), SessionPoolSize: 4, TurnPoolSize: 5,
+		PrepareTurnContext: PrepareTurnContext{Model: "gpt-6.3-astra", HistoryInit: "new", HasHistory: true, ForceSalted: true},
+	})
+	if err != nil || failoverResume.LockedHistoryInit != "supplied_history" {
+		t.Fatalf("expected cross-account failover slot with HasHistory=true to upgrade to supplied_history, got err=%v hist=%q",
+			err, failoverResume.LockedHistoryInit)
+	}
+}

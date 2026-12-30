@@ -475,11 +475,17 @@ func TestWireDisguiseEndToEndAndClaudeSubagentIsolation(t *testing.T) {
 		t.Fatalf("codex_cli_rs persona mismatch: %s", tmExec.Raw)
 	}
 	hDesk, _, _ := shapeTestHTTP(t, 44, 7, "33333333-3333-4333-8333-333333333333", agentDesktop, auth, nil,
-		[]byte(`{"model":"gpt-6-sol","input":"run","client_metadata":{"x-codex-turn-metadata":"{\"request_kind\":\"thread_title\",\"history_initialization\":\"resumed\",\"guardian_recorded_items\":false,\"history_ingest_requested\":false}"}}`), nowMs)
+		[]byte(`{"model":"gpt-6-sol","input":"run","client_metadata":{"x-codex-turn-metadata":"{\"request_kind\":\"turn\",\"history_initialization\":\"resumed\",\"guardian_recorded_items\":false,\"history_ingest_requested\":false}"}}`), nowMs)
 	tmDesk := gjson.Parse(hDesk["x-codex-turn-metadata"])
-	if tmDesk.Get("request_kind").Str != "turn" || tmDesk.Get("thread_source").Str != "thread_title" ||
-		tmDesk.Get("history_initialization").Str != "cold_resume" || tmDesk.Get("sandbox").Str != "seatbelt" {
-		t.Fatalf("Desktop & thread_title normalization mismatch: %s", tmDesk.Raw)
+	if tmDesk.Get("request_kind").Str != "turn" || tmDesk.Get("thread_source").Str != "user" ||
+		tmDesk.Get("history_initialization").Str != "cold_resume" || tmDesk.Get("sandbox").Str != "seatbelt" ||
+		tmDesk.Get("workspace_kind").Str != "projectless" {
+		t.Fatalf("Desktop normalization mismatch: %s", tmDesk.Raw)
+	}
+	hTitle, _, _ := shapeTestHTTP(t, 44, 7, "33333333-3333-4333-8333-333333333333", agentDesktop, auth, nil,
+		[]byte(`{"model":"gpt-6-sol","input":"run","client_metadata":{"x-codex-turn-metadata":"{\"request_kind\":\"thread_title\",\"history_initialization\":\"resumed\",\"guardian_recorded_items\":false,\"history_ingest_requested\":false}"}}`), nowMs)
+	if hTitle["x-codex-turn-metadata"] != `{"thread_source":"thread_title"}` {
+		t.Fatalf("thread_title minimal metadata mismatch: %s", hTitle["x-codex-turn-metadata"])
 	}
 
 	// ApplyResolvedLineage aligns prompt_cache_key, MinWindowNumber, and LockedHistoryInit.
@@ -523,9 +529,11 @@ func TestWireDisguiseEndToEndAndClaudeSubagentIsolation(t *testing.T) {
 	hSubA, _, _ := shapeTestHTTP(t, 42, 7, "11111111-1111-4111-8111-111111111111", agentTUI, auth, ccHeaders, ccSubA, nowMs)
 	hSubB, _, _ := shapeTestHTTP(t, 42, 7, "11111111-1111-4111-8111-111111111111", agentTUI, auth, ccHeaders, ccSubB, nowMs)
 	parentThr := hMain["thread-id"]
-	if hSubA["x-codex-parent-thread-id"] != parentThr || hSubB["x-codex-parent-thread-id"] != parentThr ||
-		hSubA["session-id"] != parentThr || hSubA["x-openai-subagent"] != "collab_spawn" ||
-		hSubA["thread-id"] == parentThr || hSubA["thread-id"] == hSubB["thread-id"] {
-		t.Fatalf("Claude Code subagent isolation failed: main=%v subA=%v subB=%v", hMain, hSubA, hSubB)
+	if hSubA["x-codex-parent-thread-id"] != "" || hSubB["x-codex-parent-thread-id"] != "" ||
+		hSubA["x-openai-subagent"] != "" || hSubB["x-openai-subagent"] != "" ||
+		hSubA["session-id"] != hSubA["thread-id"] || hSubB["session-id"] != hSubB["thread-id"] ||
+		gjson.Get(hSubA["x-codex-turn-metadata"], "thread_source").Str != "user" ||
+		hSubA["thread-id"] == parentThr || hSubB["thread-id"] == parentThr || hSubA["thread-id"] == hSubB["thread-id"] {
+		t.Fatalf("Claude Code subagent root-session isolation failed: main=%v subA=%v subB=%v", hMain, hSubA, hSubB)
 	}
 }

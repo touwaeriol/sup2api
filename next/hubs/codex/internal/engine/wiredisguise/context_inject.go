@@ -83,6 +83,9 @@ func stripInlineSystemReminders(raw string) string {
 	s = stripDelimitedSpan(s, systemReminderMarker, systemReminderClose)
 	s = stripDelimitedSpan(s, localCommandCaveatOpen, localCommandCaveatClose)
 	s = stripDelimitedSpan(s, contextNoteOpen, contextNoteClose)
+	s = unwrapThirdPartyShellTag(s, "cursor_rules")
+	s = scrubClineFrameworkBoilerplate(s)
+	s = scrubThirdPartyBrandURLs(s)
 	return scrubClaudeCodeBrand(s)
 }
 

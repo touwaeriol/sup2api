@@ -33,6 +33,10 @@ type TurnSaltingSpec struct {
 	ClientSamplingReqID      string
 	InputItemCount           int
 	InputTailDigest          string
+	allowHistoricalItemTs    bool
+	plannedItemTsMs          int64
+	hasWorkspaceCue          bool
+	bodySandboxMode          string
 }
 
 // TurnLineageSpec holds resolved wire session, thread, turn, window, and continuation IDs.
