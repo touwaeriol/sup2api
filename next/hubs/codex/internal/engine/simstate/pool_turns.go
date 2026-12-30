@@ -200,7 +200,7 @@ func (s *AccountPoolState) resolveUserRootTurn(
 		}
 	}
 	if freeIdx < 0 {
-		freeIdx = pickEvictOldestTurnSlot(s.TurnSlots)
+		freeIdx = pickEvictTurnSlotForOwner(s.TurnSlots, ownerSession)
 		if freeIdx >= 0 && s.HelperTurn != nil && s.TurnSlots[freeIdx] != nil && s.HelperTurn.ID == s.TurnSlots[freeIdx].ID {
 			s.HelperTurn = nil
 		}

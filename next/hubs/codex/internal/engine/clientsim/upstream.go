@@ -263,6 +263,7 @@ func (s *Simulator) prepareAndBackfillUpstream(
 		PredecessorResponseIDs:    prep.PredecessorResponseIDs,
 		HasPredecessorResponseIDs: prep.HasPredecessorResponseIDs,
 		GuardianParentResponseOK:  prep.GuardianParentResponseOK,
+		DropOrphanSubagent:        prep.PoolDecision.OrphanSubagentDropped,
 	})
 	if (req.ReplaceActiveTurn || (req.WSFrameOnly && env.ClientOwnerKey == "")) && req.RestoredLineage != nil {
 		ids = applyPinnedHandshakeLineage(ids, *req.RestoredLineage, env.IsPrewarm)

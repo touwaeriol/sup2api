@@ -29,10 +29,19 @@ func initBasePreparedMeta(in PrepareInput, out *PrepareOutput, logicalInput, obs
 	if out.LookupPrevTurn != nil && out.LookupPrevTurn.LogicalThreadID != "" && logicalInput == "" {
 		pm.LogicalThreadID = out.LookupPrevTurn.LogicalThreadID
 	}
-	pm.EffectiveSubagent = cmp.Or(out.PoolDecision.BorrowedSubagent, strings.TrimSpace(in.Subagent))
-	pm.EffectiveIsSubagent = in.IsSubagent || pm.EffectiveSubagent != ""
-	if pm.EffectiveIsSubagent && pm.SubagentDepth <= 0 {
-		pm.SubagentDepth = 1
+	if out.PoolDecision.OrphanSubagentDropped {
+		pm.EffectiveSubagent = ""
+		pm.EffectiveIsSubagent = false
+		pm.SubagentDepth = 0
+		if strings.EqualFold(pm.EffectiveThreadSource, "subagent") || strings.EqualFold(pm.EffectiveThreadSource, "guardian_review") {
+			pm.EffectiveThreadSource = "user"
+		}
+	} else {
+		pm.EffectiveSubagent = cmp.Or(out.PoolDecision.BorrowedSubagent, strings.TrimSpace(in.Subagent))
+		pm.EffectiveIsSubagent = in.IsSubagent || pm.EffectiveSubagent != ""
+		if pm.EffectiveIsSubagent && pm.SubagentDepth <= 0 {
+			pm.SubagentDepth = 1
+		}
 	}
 	if strings.TrimSpace(in.Model) != "" {
 		pm.MultiAgentVersion = MultiAgentVersionForModel(in.Model)

@@ -127,12 +127,16 @@ func (m *Manager) resolveAccountProbeThread(ctx context.Context, accountID, effN
 // ClearIdleSessionSlots clears pooled SessionSlots idle at or before idleCutoffMs and not in flight.
 func (s *AccountPoolState) ClearIdleSessionSlots(idleCutoffMs, nowMs int64) bool {
 	changed, hasRemaining := false, false
+	forceReset := idleCutoffMs == math.MaxInt64
 	for i, sl := range s.SessionSlots {
 		if sl == nil {
 			continue
 		}
 		if max(sl.LastSeenAtMs, sl.CreatedAtMs) <= idleCutoffMs && nowMs >= sl.InFlightUntilMs {
 			s.SessionSlots[i], changed = nil, true
+			if !forceReset {
+				s.demoteSlotToRetainedRoute(i, sl, "", max(sl.LastSeenAtMs, sl.CreatedAtMs), nowMs)
+			}
 		} else {
 			hasRemaining = true
 		}
@@ -141,19 +145,19 @@ func (s *AccountPoolState) ClearIdleSessionSlots(idleCutoffMs, nowMs int64) bool
 		s.SessionSlots, changed = nil, true
 	}
 	for k, r := range s.SessionRoutes {
-		if r.SlotIdx == -1 {
-			if idleCutoffMs == math.MaxInt64 || (nowMs > 0 && nowMs >= r.ExpiresAtMs) {
+		if r.SlotIdx < 0 {
+			if forceReset || (nowMs > 0 && nowMs >= r.ExpiresAtMs) {
 				delete(s.SessionRoutes, k)
 				changed = true
 			}
 			continue
 		}
-		if r.SlotIdx < 0 || r.SlotIdx >= len(s.SessionSlots) || s.SessionSlots[r.SlotIdx] == nil || s.SessionSlots[r.SlotIdx].ID != r.ID {
+		if r.SlotIdx >= len(s.SessionSlots) || s.SessionSlots[r.SlotIdx] == nil || s.SessionSlots[r.SlotIdx].ID != r.ID {
 			delete(s.SessionRoutes, k)
 			changed = true
 		}
 	}
-	if idleCutoffMs == math.MaxInt64 && (s.ProbeThreadID != "" || s.ProbeUpdatedAtMs != 0) {
+	if forceReset && (s.ProbeThreadID != "" || s.ProbeUpdatedAtMs != 0) {
 		s.ProbeThreadID, s.ProbeUpdatedAtMs, changed = "", 0, true
 	}
 	return changed

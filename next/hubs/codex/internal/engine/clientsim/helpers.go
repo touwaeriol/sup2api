@@ -15,6 +15,15 @@ import (
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk"
 )
 
+func hasExplicitClientSessionAnchor(env wiredisguise.InboundEnvelope) bool {
+	if env.ClientThr != "" || env.ClientSess != "" || env.ClientPCK != "" {
+		return true
+	}
+	return strings.HasPrefix(env.ExternalSessKey, "cc_sess:") ||
+		strings.HasPrefix(env.ExternalSessKey, "cc_sub:") ||
+		strings.HasPrefix(env.ExternalSessKey, "ext_conv:")
+}
+
 func buildPrepareInput(
 	req UpstreamInput,
 	accountID int64,
@@ -46,6 +55,7 @@ func buildPrepareInput(
 			TurnTTLMinutes:        tTTL,
 			SynthesizedThreadUUID: !hasRawClientThrV7,
 			SynthesizedTurnUUID:   !hasRawClientTurnV7,
+			ExplicitSessionAnchor: hasExplicitClientSessionAnchor(env),
 			PreferBorrow:          !isSlotProbe && env.PreferBorrow,
 			LogicalThreadID:       logicalThr,
 			ClientOwnerKey:        env.ClientOwnerKey,

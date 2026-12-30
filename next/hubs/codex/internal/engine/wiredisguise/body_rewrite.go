@@ -130,6 +130,9 @@ func shapeBodyMode(
 	tm, _, hasCodexTurnMeta := parseInboundTurnMetadata(cm, inboundHeaders)
 	subHint := NormalizeSubagentHeader(firstNonEmpty(cm.Get("x-openai-subagent").Str, codexprim.LookupHeaderCI(inboundHeaders, "x-openai-subagent")))
 	earlyGuardian := detectGuardian(cm, tm, inboundHeaders, subHint)
+	if ids.DropOrphanSubagent {
+		subHint, earlyGuardian = "", false
+	}
 	serviceTier, err := ResolveServiceTier(root.Get("service_tier"), model, profile, earlyGuardian || env.IsGuardian)
 	if err != nil {
 		return nil, BodyInfo{}, err

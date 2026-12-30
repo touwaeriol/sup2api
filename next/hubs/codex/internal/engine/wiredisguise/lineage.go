@@ -62,6 +62,7 @@ type TurnLineageSpec struct {
 	PredecessorResponseIDs    []string
 	HasPredecessorResponseIDs bool
 	GuardianParentResponseOK  bool
+	DropOrphanSubagent        bool
 }
 
 // TurnIdentity holds the resolved Codex CLI installation, session, thread, window,
@@ -132,6 +133,7 @@ type LineageOverride struct {
 	PredecessorResponseIDs    []string
 	HasPredecessorResponseIDs bool
 	GuardianParentResponseOK  bool
+	DropOrphanSubagent        bool
 }
 
 // DeriveBaseIdentity derives the deterministic per-account TurnIdentity from
@@ -264,12 +266,20 @@ func ApplyResolvedLineage(ids TurnIdentity, ov LineageOverride) TurnIdentity {
 	if ovSess != "" {
 		ids.SessionID = ovSess
 	}
-	if s := strings.TrimSpace(ov.Subagent); s != "" {
-		ids.Subagent = NormalizeSubagentHeader(s)
+	if ov.DropOrphanSubagent {
+		ids.DropOrphanSubagent = true
+		ids.Subagent = ""
+		ids.SaltedParentThread = ""
+		ids.SaltedParentTurn = ""
+		ids.SaltedRootTurn = cmp.Or(strings.TrimSpace(ov.RootTurnID), strings.TrimSpace(ov.TurnID), ids.TurnID)
+	} else {
+		if s := strings.TrimSpace(ov.Subagent); s != "" {
+			ids.Subagent = NormalizeSubagentHeader(s)
+		}
+		ids.SaltedParentThread = cmp.Or(strings.TrimSpace(ov.ParentThreadID), ids.SaltedParentThread)
+		ids.SaltedParentTurn = cmp.Or(strings.TrimSpace(ov.ParentTurnID), ids.SaltedParentTurn)
+		ids.SaltedRootTurn = cmp.Or(strings.TrimSpace(ov.RootTurnID), ids.SaltedRootTurn)
 	}
-	ids.SaltedParentThread = cmp.Or(strings.TrimSpace(ov.ParentThreadID), ids.SaltedParentThread)
-	ids.SaltedParentTurn = cmp.Or(strings.TrimSpace(ov.ParentTurnID), ids.SaltedParentTurn)
-	ids.SaltedRootTurn = cmp.Or(strings.TrimSpace(ov.RootTurnID), ids.SaltedRootTurn)
 	ids.HeaderSessionID = resolveOverrideHeaderSession(ids, strings.TrimSpace(ov.HeaderSessionID), ovSess)
 
 	if s := strings.TrimSpace(ov.PromptCacheKey); s != "" {

@@ -224,9 +224,22 @@ func TestScopedParentForkOwnerLookupWSPendingLeaseAndUserScopedImages(t *testing
 		t.Fatalf("parent SimulateUpstream: %v", err)
 	}
 
-	// Same user (User 601, ApiKey 21) subagent on Account 22 with x-codex-parent-thread-id: P MUST hit thr:owner:ck_<32hex> and forceSalted!
+	// Same user (User 601, ApiKey 21) subagent on Account 22 with x-codex-parent-thread-id: P MUST hit thr:owner:ck_<32hex>
+	// (forceSalted=true) AND demote the orphan cross-account subagent cleanly without minting a ghost parent thread ([MF-02])!
 	subBody := []byte(`{"model":"gpt-6.3-astra","input":"subagent turn"}`)
 	subHdr := map[string]string{"x-openai-subagent": "review", "x-codex-parent-thread-id": parentUUID}
+	subEnvU1, err := wiredisguise.InspectInbound(subBody, subHdr, wiredisguise.InspectOptions{
+		UserID: 601, ApiKeyID: 21, EmulateClient: true, NowMs: (curNow.Load() / int64(time.Millisecond)),
+	})
+	if err != nil {
+		t.Fatalf("InspectInbound sub U1: %v", err)
+	}
+	subForceU1, _, _, _ := precheckAndSanitizeWS(
+		ctx, sim.Service(), true, UpstreamInput{}, 22, 601, 21, simstate.FormatCallerScope(601, 21), subBody, subHdr, &subEnvU1,
+	)
+	if !subForceU1 {
+		t.Fatal("subagent cross-account failover missed scoped parent thr:owner for User 601 on Account 22")
+	}
 	subReqU1 := &pluginv1.ExecuteRequest{
 		Meta:           &pluginv1.RequestMeta{UserId: 601, ApiKeyId: 21, ClientProtocol: wiredisguise.ProtocolResponses},
 		InboundHeaders: subHdr,
@@ -239,11 +252,11 @@ func TestScopedParentForkOwnerLookupWSPendingLeaseAndUserScopedImages(t *testing
 		t.Fatalf("subagent failover SimulateUpstream: %v", err)
 	}
 	bSubFailover, _ := upSubFailover.Build()
-	// Compare against non-failover caller-salted parent UUID on Account 22: forceSalted must rewrite it!
-	salt22, _ := wiredisguise.AccountFixedSalt(22, creds22Inst(creds2))
-	nonFailoverParent := wiredisguise.ResolveEntityUUIDv7ForCaller(salt22, 601, 21, parentUUID, 0, (curNow.Load() / int64(time.Millisecond)), false)
-	if gotParent := bSubFailover.GetHeaders()["x-codex-parent-thread-id"]; gotParent == "" || gotParent == nonFailoverParent || gotParent == parentUUID {
-		t.Fatalf("subagent cross-account failover missed scoped parent thr:owner: got=%q nonFailover=%q", gotParent, nonFailoverParent)
+	if gotParent := bSubFailover.GetHeaders()["x-codex-parent-thread-id"]; gotParent != "" {
+		t.Fatalf("orphan cross-account subagent must strip x-codex-parent-thread-id without ghost parent slot, got=%q", gotParent)
+	}
+	if gotSub := bSubFailover.GetHeaders()["x-openai-subagent"]; gotSub != "" {
+		t.Fatalf("orphan cross-account subagent must strip x-openai-subagent, got=%q", gotSub)
 	}
 
 	// Same user warm_fork on Account 22 with forked_from_thread_id: P MUST ALSO hit thr:owner:ck_<32hex> and set forceSalted=true!
