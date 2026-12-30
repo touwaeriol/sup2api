@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/persona"
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/simstate"
 )
 
@@ -58,7 +59,7 @@ func (p *IngestPool) syncThreadMetaObsCASWithInitial(
 }
 
 func (p *IngestPool) maybeTriggerThreadInitFromObs(ctx context.Context, accountID int64, obs BridgeWireObservation, rec *activeTurnRecord, meta simstate.ThreadMeta, isAux bool, now time.Time) {
-	if isAux || isNonTurnObsRequestKind(obs.RequestKind) {
+	if isNonTurnObsRequestKind(obs.RequestKind) {
 		return
 	}
 	auth, per, telemetryOn := p.resolveTurnTelemetryAuth(accountID, rec)
@@ -69,7 +70,12 @@ func (p *IngestPool) maybeTriggerThreadInitFromObs(ctx context.Context, accountI
 	isPrewarm := (rec != nil && rec.IsPrewarm) || meta.LastIsPrewarm || strings.EqualFold(obs.RequestKind, "prewarm")
 	threadSrc := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.ThreadSource }), meta.LastThreadSource)
 	reqKind := cmp.Or(strings.TrimSpace(obs.RequestKind), recString(rec, func(r *activeTurnRecord) string { return r.RequestKind }), meta.LastRequestKind)
-	if isPrewarm || simstate.IsAuxHelper(reqKind, threadSrc, false, false) {
+	subagent := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.Subagent }), meta.LastSubagent)
+	if isMemoryConsolidationSubagent(reqKind, threadSrc, subagent) && subagent == "" {
+		subagent = "memory_consolidation"
+	}
+	trackedAux := isTrackedAuxAnalyticsTurn(reqKind, threadSrc, subagent, rec)
+	if isPrewarm || isUntrackedMemoryStage1Turn(reqKind, threadSrc, subagent) || (!trackedAux && (isAux || simstate.IsAuxHelper(reqKind, threadSrc, false, false))) {
 		auth.zero()
 		return
 	}
@@ -81,7 +87,6 @@ func (p *IngestPool) maybeTriggerThreadInitFromObs(ctx context.Context, accountI
 	sessionID := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.SessionID }), meta.LastSessionID, finalThreadID)
 	model := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.Model }), meta.LastModel, "gpt-5")
 	parentThreadID := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.ParentThreadID }), meta.LastParentThread)
-	subagent := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.Subagent }), meta.LastSubagent)
 	isSubagent := (rec != nil && rec.IsSubagent) || meta.LastIsSubagent || subagent != ""
 	subDepth := meta.SubagentDepth
 	if rec != nil && rec.SubagentDepth > 0 {
@@ -94,6 +99,71 @@ func (p *IngestPool) maybeTriggerThreadInitFromObs(ctx context.Context, accountI
 	p.owners.EnsureThreadInitializedOnUpstreamStartWithMode(ctx, accountID, finalThreadID, sessionID, model, threadSrc, parentThreadID, subagent, initMode, wireSt.ForkedFromThreadID, isSubagent, max(subDepth, 1), auth, now)
 }
 
+func (p *IngestPool) maybeRecordConfirmedWSObs(obs BridgeWireObservation, rec *activeTurnRecord, meta simstate.ThreadMeta, turnID string, recordConnect bool, now time.Time) {
+	if !strings.EqualFold(obs.Transport, "ws") || isNonTurnObsRequestKind(obs.RequestKind) || isUntrackedTestObs(obs, rec) {
+		return
+	}
+	auth, per, telemetryOn := p.resolveTurnTelemetryAuth(obs.AccountID, rec)
+	auth.zero()
+	if !telemetryOn {
+		return
+	}
+	sm := resolveObsSessionSource(per, rec, meta)
+	nowMs, nowNano := now.UnixMilli(), now.UnixNano()
+	if recordConnect {
+		p.recordConfirmedWSConnect(obs, rec, per, sm, turnID, now, nowMs, nowNano)
+	}
+	if obs.Kind != ObsKindTurnStarted && obs.Status != http.StatusSwitchingProtocols {
+		return
+	}
+	if p.isAuxObservation(obs, rec, meta.LastThreadSource) {
+		return
+	}
+	hasPrev, afterPrewarm, shouldEmit := p.turns.TryClaimWSContinuation(obs.AccountID, turnID, rec, nowMs)
+	if !shouldEmit {
+		return
+	}
+	isPrewarm := (rec != nil && rec.IsPrewarm) || meta.LastIsPrewarm || strings.EqualFold(obs.RequestKind, "prewarm")
+	p.shards.Record(obs.AccountID, now, func(sh *OtelMinuteShard) {
+		sh.RecordWebSocketContinuation(per, sm.model, sm.sessSrc, hasPrev, isPrewarm, afterPrewarm, nowNano)
+	})
+}
+
+func (p *IngestPool) recordConfirmedWSConnect(
+	obs BridgeWireObservation, rec *activeTurnRecord, per persona.Persona, sm resolvedObsSessionMeta,
+	turnID string, now time.Time, nowMs, nowNano int64,
+) {
+	connOK := obs.Status == http.StatusSwitchingProtocols
+	hasDur := obs.ConnectMs != nil && *obs.ConnectMs >= 0
+	if connOK && !hasDur {
+		return
+	}
+	emitCnt, emitDur := p.turns.ClaimWSConnectEmission(obs.AccountID, turnID, rec, hasDur, nowMs)
+	if !emitCnt && !emitDur {
+		return
+	}
+	var durPtr *int64
+	if emitDur {
+		durPtr = obs.ConnectMs
+	}
+	p.shards.Record(obs.AccountID, now, func(sh *OtelMinuteShard) {
+		sh.recordWebSocketConnectParts(per, sm.model, sm.sessSrc, connOK, emitCnt, durPtr, nowNano)
+	})
+}
+
+func (p *IngestPool) observeWhamQuotaPairing(ctx context.Context, obs BridgeWireObservation, now time.Time) {
+	if obs.Status < 200 || obs.Status >= 300 {
+		return
+	}
+	if isObservedResetCreditsListObs(obs) {
+		p.owners.NoteResetCreditsObserved(obs.AccountID, now.UnixMilli())
+		return
+	}
+	if isObservedWhamUsageObs(obs) {
+		p.owners.MaybePairResetCreditsWithUsage(ctx, obs.AccountID, now)
+	}
+}
+
 func (p *IngestPool) ingestTurnStarted(ctx context.Context, obs BridgeWireObservation) {
 	now := p.store.Now()
 	nowMs := now.UnixMilli()
@@ -102,14 +172,14 @@ func (p *IngestPool) ingestTurnStarted(ctx context.Context, obs BridgeWireObserv
 	if isChatGPT && len(obs.SetCookies) > 0 {
 		p.stateMgr.ApplyCookieUpdatesForURL(ctx, obs.AccountID, proxyFP, obs.URL, obs.SetCookies, now)
 	}
-	if isTestRequestKind(obs.RequestKind) {
+	threadID, turnID := strings.TrimSpace(obs.ThreadID), strings.TrimSpace(obs.TurnID)
+	obsLogicalID := cmp.Or(strings.TrimSpace(obs.LogicalThreadID), threadID)
+	rec := p.turns.Lookup(obs.AccountID, obsLogicalID, threadID, turnID, false, false)
+	if isUntrackedTestObs(obs, rec) {
 		return
 	}
 	p.applyObsModelsETag(ctx, obs, isChatGPT, now)
 
-	threadID, turnID := strings.TrimSpace(obs.ThreadID), strings.TrimSpace(obs.TurnID)
-	obsLogicalID := cmp.Or(strings.TrimSpace(obs.LogicalThreadID), threadID)
-	rec := p.turns.Lookup(obs.AccountID, obsLogicalID, threadID, turnID, false, false)
 	isAux := p.isAuxObservation(obs, rec, "")
 	metaThreadID := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.LogicalThreadID }), obsLogicalID)
 	effThreadID := cmp.Or(threadID, recString(rec, func(r *activeTurnRecord) string { return r.FinalThreadID }))
@@ -120,15 +190,15 @@ func (p *IngestPool) ingestTurnStarted(ctx context.Context, obs BridgeWireObserv
 			p.stateMgr.RecordWSResponseConn(obs.AccountID, obs.ResponseID, obs.WSConnID)
 		}
 	}
-	if isAux {
-		return
-	}
 	var meta simstate.ThreadMeta
-	if metaThreadID != "" {
-		meta = p.syncThreadMetaObsCAS(ctx, obs.AccountID, metaThreadID, obs, false, false, nowMs)
+	if !isAux {
+		if metaThreadID != "" {
+			meta = p.syncThreadMetaObsCAS(ctx, obs.AccountID, metaThreadID, obs, false, false, nowMs)
+		}
+		p.stateMgr.PersistResponseLineage(ctx, obs.AccountID, obs.ResponseID, p.buildResponseLineage(obs, rec, meta, metaThreadID, effThreadID, turnID))
 	}
-	p.stateMgr.PersistResponseLineage(ctx, obs.AccountID, obs.ResponseID, p.buildResponseLineage(obs, rec, meta, metaThreadID, effThreadID, turnID))
-	p.maybeTriggerThreadInitFromObs(ctx, obs.AccountID, obs, rec, meta, false, now)
+	p.maybeRecordConfirmedWSObs(obs, rec, meta, turnID, false, now)
+	p.maybeTriggerThreadInitFromObs(ctx, obs.AccountID, obs, rec, meta, isAux, now)
 }
 
 func (p *IngestPool) ingestHeaders(ctx context.Context, obs BridgeWireObservation) {
@@ -141,10 +211,7 @@ func (p *IngestPool) ingestHeaders(ctx context.Context, obs BridgeWireObservatio
 
 	threadID, turnID := strings.TrimSpace(obs.ThreadID), strings.TrimSpace(obs.TurnID)
 	obsLogicalID := cmp.Or(strings.TrimSpace(obs.LogicalThreadID), threadID)
-	var rec *activeTurnRecord
-	if !isTestRequestKind(obs.RequestKind) {
-		rec = p.turns.Lookup(obs.AccountID, obsLogicalID, threadID, turnID, false, failed)
-	}
+	rec := p.turns.Lookup(obs.AccountID, obsLogicalID, threadID, turnID, false, failed)
 	metaThreadID := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.LogicalThreadID }), obsLogicalID)
 	effThreadID := cmp.Or(threadID, recString(rec, func(r *activeTurnRecord) string { return r.FinalThreadID }))
 
@@ -158,10 +225,14 @@ func (p *IngestPool) ingestHeaders(ctx context.Context, obs BridgeWireObservatio
 	if isChatGPT && len(obs.SetCookies) > 0 {
 		p.stateMgr.ApplyCookieUpdatesForURL(ctx, obs.AccountID, proxyFP, obs.URL, obs.SetCookies, now)
 	}
-	if isTestRequestKind(obs.RequestKind) {
+	p.observeWhamQuotaPairing(ctx, obs, now)
+	if isUntrackedTestObs(obs, rec) {
 		return
 	}
 	p.applyObsModelsETag(ctx, obs, isChatGPT, now)
+	if !is401 {
+		p.maybeRecordConfirmedWSObs(obs, rec, simstate.ThreadMeta{}, turnID, true, now)
+	}
 	p.maybeRecordWSFallbackToHTTP(obs, rec, metaThreadID, now)
 	if obs.IsWSUpgradeRequired() {
 		return
@@ -171,14 +242,11 @@ func (p *IngestPool) ingestHeaders(ctx context.Context, obs BridgeWireObservatio
 		return
 	}
 	isAux := p.isAuxObservation(obs, rec, "")
-	if isAux {
-		return
-	}
-	if obs.RateLimits != nil {
+	if !isAux && obs.RateLimits != nil {
 		p.turns.StashRateLimits(obs.AccountID, turnID, rec, obs.RateLimits, nowMs)
 	}
 	var meta simstate.ThreadMeta
-	if metaThreadID != "" {
+	if !isAux && metaThreadID != "" {
 		if !failed && strings.TrimSpace(obs.TurnState) == "" && strings.TrimSpace(obs.ResponseID) == "" {
 			kMeta := simstate.KeyThreadMeta(obs.AccountID, metaThreadID)
 			rawMeta, okMeta := p.store.PeekL1(kMeta)
@@ -193,7 +261,7 @@ func (p *IngestPool) ingestHeaders(ctx context.Context, obs BridgeWireObservatio
 		}
 	}
 	if !failed && (obs.Status == http.StatusSwitchingProtocols || (obs.Status >= 200 && obs.Status < 300)) {
-		p.maybeTriggerThreadInitFromObs(ctx, obs.AccountID, obs, rec, meta, false, now)
+		p.maybeTriggerThreadInitFromObs(ctx, obs.AccountID, obs, rec, meta, isAux, now)
 	}
 }
 
@@ -201,29 +269,31 @@ func (p *IngestPool) ingestTurnDone(ctx context.Context, obs BridgeWireObservati
 	now := p.store.Now()
 	nowMs := now.UnixMilli()
 	isChatGPT := obs.URL == "" || simstate.IsChatGPTCookieTarget(obs.URL, p.stateMgr.ChatGPTHost())
+	isWS426 := obs.IsWSUpgradeRequired()
 	failed := obs.IsUpstreamFailure()
 	is401 := obs.IsUnauthorized()
 
 	threadID, turnID := strings.TrimSpace(obs.ThreadID), strings.TrimSpace(obs.TurnID)
 	obsLogicalID := cmp.Or(strings.TrimSpace(obs.LogicalThreadID), threadID)
-	var rec *activeTurnRecord
-	if !isTestRequestKind(obs.RequestKind) {
-		rec = p.turns.Lookup(obs.AccountID, obsLogicalID, threadID, turnID, true, failed)
-		if rec != nil {
-			defer rec.zeroAll()
-		}
+	rec := p.turns.Lookup(obs.AccountID, obsLogicalID, threadID, turnID, !isWS426, failed)
+	if rec != nil {
+		defer rec.zeroAll()
 	}
 	metaThreadID := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.LogicalThreadID }), obsLogicalID)
 	effectiveThreadID := cmp.Or(threadID, recString(rec, func(r *activeTurnRecord) string { return r.FinalThreadID }))
 
 	p.applyTurnTransportState(ctx, obs, isChatGPT, failed, metaThreadID, effectiveThreadID, now)
-	if isTestRequestKind(obs.RequestKind) {
+	p.observeWhamQuotaPairing(ctx, obs, now)
+	if isUntrackedTestObs(obs, rec) || isNonTurnObsRequestKind(obs.RequestKind) {
+		return
+	}
+	if isWS426 {
+		p.applyObsModelsETag(ctx, obs, isChatGPT, now)
+		p.maybeRecordConfirmedWSObs(obs, rec, simstate.ThreadMeta{}, turnID, true, now)
+		p.maybeRecordWSFallbackToHTTP(obs, rec, metaThreadID, now)
 		return
 	}
 	p.maybeRecordWSFallbackToHTTP(obs, rec, metaThreadID, now)
-	if obs.IsWSUpgradeRequired() {
-		return
-	}
 	isTurn401 := is401 && !isNonTurnObsRequestKind(obs.RequestKind)
 	if !isTurn401 && obs.AccountID > 0 {
 		if len(obs.ReasoningItems) > 0 {
@@ -241,7 +311,7 @@ func (p *IngestPool) ingestTurnDone(ctx context.Context, obs BridgeWireObservati
 	isAux := p.isAuxObservation(obs, rec, "")
 	rollbackFirst := !isAux && obs.Status == 0 && rec != nil && rec.IsFirstTurn
 	p.settlePoolSlot(ctx, obs, isAux, failed, rollbackFirst, effectiveThreadID, turnID)
-	if is401 && !isNonTurnObsRequestKind(obs.RequestKind) {
+	if isTurn401 {
 		return
 	}
 
@@ -256,19 +326,25 @@ func (p *IngestPool) ingestTurnDone(ctx context.Context, obs BridgeWireObservati
 	if isAux {
 		hasMeta = false
 	}
+	p.maybeRecordConfirmedWSObs(obs, rec, meta, turnID, false, now)
 
-	if !isAux && !failed && (obs.Status == http.StatusSwitchingProtocols || (obs.Status >= 200 && obs.Status < 300)) {
-		p.maybeTriggerThreadInitFromObs(ctx, obs.AccountID, obs, rec, meta, false, now)
-	}
-	if !isAux && !failed {
-		p.stateMgr.PersistResponseLineage(ctx, obs.AccountID, obs.ResponseID, p.buildResponseLineage(obs, rec, meta, metaThreadID, effectiveThreadID, turnID))
-	}
-	p.recordTurnReasoning(ctx, obs, isAux, metaThreadID, nowMs)
-	if obs.Status == 0 && strings.TrimSpace(obs.ResponseID) == "" && obs.Usage == nil {
+	// Pre-first-frame abort (Status == 0) with zero registered turn state or PendingTurn is ignored;
+	// registered in-flight turns settle cleanly through completeTurnTelemetry (after ensuring thread_initialized).
+	if obs.Status == 0 && strings.TrimSpace(obs.ResponseID) == "" && obs.Usage == nil &&
+		rec == nil && meta.PendingTurn == nil && turnID == "" {
 		if hasMeta {
 			_ = p.syncThreadMetaObsCASWithInitial(ctx, obs.AccountID, metaThreadID, obs, true, rollbackFirst, metaKnown, rawMeta, nowMs)
 		}
 		return
 	}
+	if !failed && (obs.Status == http.StatusSwitchingProtocols || (obs.Status >= 200 && obs.Status < 300)) {
+		p.maybeTriggerThreadInitFromObs(ctx, obs.AccountID, obs, rec, meta, isAux, now)
+	} else if obs.Status == 0 || failed {
+		p.maybeTriggerThreadInitFromObs(ctx, obs.AccountID, obs, rec, meta, isAux, now)
+	}
+	if !isAux && !failed {
+		p.stateMgr.PersistResponseLineage(ctx, obs.AccountID, obs.ResponseID, p.buildResponseLineage(obs, rec, meta, metaThreadID, effectiveThreadID, turnID))
+	}
+	p.recordTurnReasoning(ctx, obs, isAux, metaThreadID, nowMs)
 	p.completeTurnTelemetry(ctx, obs, rec, meta, hasMeta, metaKnown, rawMeta, isAux, metaThreadID, effectiveThreadID, turnID, failed, rollbackFirst, now, nowMs)
 }

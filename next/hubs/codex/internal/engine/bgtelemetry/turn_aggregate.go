@@ -11,8 +11,7 @@ import (
 
 func mergeStepIntoAggregate(agg *simstate.PendingTurnAggregate, obs BridgeWireObservation, nowMs int64) {
 	effNowMs := max(nowMs, agg.StartedAtMs)
-	isCompactionStep := strings.EqualFold(obs.RequestKind, "compaction") || strings.EqualFold(obs.RequestKind, "compact") || obs.CompactionCompleted
-	curStepReportable := isCompactionStep || reportableObsToolTotal(obs) > 0 ||
+	curStepReportable := reportableObsToolTotal(obs) > 0 ||
 		len(obs.WebSearchCalls) > 0 || len(obs.ImageGenCalls) > 0 ||
 		len(obs.WebSearchIDs) > 0 || len(obs.ImageGenerationIDs) > 0
 
@@ -23,20 +22,15 @@ func mergeStepIntoAggregate(agg *simstate.PendingTurnAggregate, obs BridgeWireOb
 	stepStartMs := effNowMs - int64(stepDur)
 	if agg.SamplingRequestCount == 0 {
 		agg.SamplingRequestCount = 1
-	} else {
-		// [P0-8] Every real upstream /responses step in a multi-step tool loop MUST increment
-		// SamplingRequestCount and record wall-clock ToolBlockingMs regardless of reportable tool category.
+	} else if agg.LastStepHadReportableWork {
+		// [MF-03] Only increment SamplingRequestCount and ToolBlockingMs across steps when the
+		// preceding step had reportable first-party tool work, preserving reducer.rs invariant
+		// sampling_request_count - 1 <= total_tool_call_count and total_tool_call_count == 0 ==> tool_blocking_ms == 0.
 		agg.SamplingRequestCount++
-		if agg.LastStepCompletedMs > 0 && stepStartMs > agg.LastStepCompletedMs {
-			gap := uint64(stepStartMs - agg.LastStepCompletedMs)
-			if obs.PreSamplingMs != nil && *obs.PreSamplingMs > 0 {
-				stepPre := min(uint64(*obs.PreSamplingMs), gap)
-				agg.OverheadMs += stepPre
-				agg.ToolBlockingMs += gap - stepPre
-			} else {
-				agg.ToolBlockingMs += gap
-			}
-		}
+		addInterStepBlockingToAggregate(agg, obs.PreSamplingMs, stepStartMs)
+	} else if agg.LastStepCompletedMs > 0 && stepStartMs > agg.LastStepCompletedMs && agg.StartedAtMs > 0 {
+		foldedGap := stepStartMs - agg.LastStepCompletedMs
+		agg.StartedAtMs = min(agg.StartedAtMs+foldedGap, stepStartMs)
 	}
 	agg.SamplingRetryCount += obs.RetryCount
 	agg.LastStepCompletedMs = max(effNowMs, agg.LastStepCompletedMs)
@@ -67,6 +61,20 @@ func mergeStepIntoAggregate(agg *simstate.PendingTurnAggregate, obs BridgeWireOb
 	mergeStepUsageAndToolTotals(agg, obs)
 	mergeObservedToolsIntoAggregate(agg, obs, respID, effNowMs)
 	mergeObservedMediaCallsIntoAggregate(agg, obs, respID)
+}
+
+func addInterStepBlockingToAggregate(agg *simstate.PendingTurnAggregate, preSamplingMs *int64, stepStartMs int64) {
+	if agg.LastStepCompletedMs <= 0 || stepStartMs <= agg.LastStepCompletedMs {
+		return
+	}
+	gap := uint64(stepStartMs - agg.LastStepCompletedMs)
+	if preSamplingMs != nil && *preSamplingMs > 0 {
+		stepPre := min(uint64(*preSamplingMs), gap)
+		agg.OverheadMs += stepPre
+		agg.ToolBlockingMs += gap - stepPre
+		return
+	}
+	agg.ToolBlockingMs += gap
 }
 
 func stampSubsequentResponseID(agg *simstate.PendingTurnAggregate, respID string) {

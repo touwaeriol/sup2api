@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/codexprim"
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/persona"
@@ -157,10 +158,7 @@ func (o *OwnerSupervisor) bootstrapStatsigWithState(ctx context.Context, account
 		} else {
 			st.Bootstrapped, st.LastBootstrapMs = true, endMs
 			st.NextDueMs = endMs + jitterPeriodicIntervalMs(StatsigRefreshInterval)
-			gates, configs := st.GatesCount, st.ConfigsCount
-			o.shards.Record(accountID, end, func(sh *OtelMinuteShard) {
-				sh.RecordStatsigUpdate("bootstrap", durMs, "", 0, gates, configs, end.UnixNano())
-			})
+			o.recordStatsigBootstrapSuccess(accountID, freshAuth.Persona, durMs, st.GatesCount, st.ConfigsCount, end)
 		}
 	}
 	if failCat != "" {
@@ -172,6 +170,17 @@ func (o *OwnerSupervisor) bootstrapStatsigWithState(ctx context.Context, account
 	}
 	o.saveStatsigState(ctx, accountID, *st)
 	return false
+}
+
+func (o *OwnerSupervisor) recordStatsigBootstrapSuccess(accountID int64, p persona.Persona, durMs float64, gates, configs int, end time.Time) {
+	isLinux := strings.EqualFold(strings.TrimSpace(p.RuntimeOS), "linux")
+	endNano := end.UnixNano()
+	o.shards.Record(accountID, end, func(sh *OtelMinuteShard) {
+		sh.RecordStatsigUpdate("bootstrap", durMs, "", 0, gates, configs, endNano)
+		if isLinux {
+			sh.RecordStatsigEvaluation("codex_linux_pin_sandbox_helpers", "gate", "evaluated", endNano)
+		}
+	})
 }
 
 func (o *OwnerSupervisor) maybeStepStatsigLifecycle(

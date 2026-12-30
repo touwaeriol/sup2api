@@ -41,17 +41,26 @@ func (a *AuthSync) TouchClientLastActive(ctx context.Context, accountID, nowMs i
 		return
 	}
 	residencyReset := false
+	var oldFlushPer persona.Persona
+	if p, ok := a.owners.OwnerPersonaSnapshot(accountID); ok && p.UserAgent != "" {
+		oldFlushPer = p
+	}
 	_, updated := a.mutateClientStateWithInitial(ctx, accountID, simstate.BroadcastEventClientStateSync, hasL1 && len(rawL1) > 0, rawL1, func(st *ClientState, exists bool) bool {
 		if !exists {
 			return false
 		}
 		prevBoot := st.BootedAtMs
+		hadStarted := st.ProcessStartRecorded || prevBoot > 0
 		expired := a.isResidencyExpired(ctx, accountID, *st, nowMs) && st.expireProcessResidencyIfDue(nowMs)
 		if !expired && st.ProcessResidentUntilMs > 0 && (st.BootedAtMs == 0 || (st.LastActiveMs > 0 && nowMs-st.LastActiveMs < ActiveWriteStepMs)) {
 			return false
 		}
 		if expired {
 			residencyReset = true
+			if hadStarted && st.PendingFlushPersona == nil && oldFlushPer.UserAgent != "" {
+				cp := oldFlushPer.WithSanitizedProxyFP()
+				st.PendingFlushPersona = &cp
+			}
 			st.BootedAtMs = max(nowMs, prevBoot+1)
 		} else if st.BootedAtMs == 0 {
 			st.BootedAtMs = nowMs
@@ -65,47 +74,12 @@ func (a *AuthSync) TouchClientLastActive(ctx context.Context, accountID, nowMs i
 	if updated {
 		if residencyReset {
 			_ = a.store.DeleteNow(ctx, KeyStatsigState(accountID))
+			a.owners.resetWarmupLatch(accountID)
 		}
 		a.TouchClientAuthTTL(ctx, accountID)
 	}
 }
 
-func (a *AuthSync) EmitSupersededPendingTurn(accountID int64, threadID string, agg *simstate.PendingTurnAggregate, auth accountAuthSnapshot, nowMs int64) {
-	if agg == nil || a.shuttingDown.Load() || !a.sender.IsTelemetryEnabled() {
-		return
-	}
-	if cutoff := a.sender.TelemetryDisabledCutoffMs(); cutoff > 0 && agg.StartedAtMs <= cutoff {
-		return
-	}
-	payload, sessionSrc, e2eMs, err := buildSupersededTurnAnalytics(accountID, threadID, agg, auth.Persona, nowMs)
-	sanitizedTools := sanitizeToolsObservation(&agg.Tools, nil, agg.PendingTools)
-	totTools := 0
-	if sanitizedTools != nil {
-		totTools = sanitizedTools.Total
-	}
-	now := a.store.Now()
-	a.shards.Record(accountID, now, func(sh *OtelMinuteShard) {
-		sh.RecordInterruptedTurnCompletion(auth.Persona, cmp.Or(agg.Model, "gpt-5"), sessionSrc, e2eMs, totTools, now.UnixNano())
-		if simstate.IsMultiAgentSpawnSource(agg.Subagent, agg.ThreadSource, agg.IsSubagent) {
-			tKind := "follow_up"
-			if agg.IsFirstTurn {
-				tKind = "initial"
-			}
-			sh.RecordMultiAgentTurnLifecycle(auth.Persona, tKind, "interrupted", "", "interrupted", now.UnixNano())
-		}
-	})
-	if err != nil || auth.AccessToken == "" {
-		return
-	}
-	authCopy := auth
-	a.sender.EnqueueHTTP(accountID, func() { authCopy.zero() }, func(sctx context.Context) {
-		defer authCopy.zero()
-		_, _ = a.PostAnalyticsEvents(sctx, accountID, authCopy, payload)
-	})
-}
-
-// ActivateRequestTelemetry updates client activity, persists BackendOnly auth when appropriate,
-// and wakes the per-account owner loop asynchronously with zero synchronous lock RPCs ([P1] F-06).
 func (a *AuthSync) ActivateRequestTelemetry(
 	ctx context.Context,
 	in PrepareInput,
@@ -260,6 +234,7 @@ func (a *AuthSync) activateFreshRequestAuth(
 		stateDirty = applied
 		if applied && residencyReset {
 			_ = a.store.DeleteNow(ctx, KeyStatsigState(in.AccountID))
+			a.owners.resetWarmupLatch(in.AccountID)
 		}
 		if rejectedByState {
 			isStaleTok = true
@@ -295,9 +270,14 @@ func applyRequestClientStateMutation(
 ) bool {
 	*residencyReset = false
 	prevBoot := st.BootedAtMs
+	hadStarted := st.ProcessStartRecorded || prevBoot > 0
 	changed := !hasLiveWS && st.expireProcessResidencyIfDue(nowMs)
 	if changed {
 		*residencyReset = true
+		if hadStarted && st.PendingFlushPersona == nil && authSnap.Persona.UserAgent != "" {
+			cp := authSnap.Persona.WithSanitizedProxyFP()
+			st.PendingFlushPersona = &cp
+		}
 		st.BootedAtMs = max(nowMs, prevBoot+1)
 	}
 	staleInCAS := isStaleTok || (curTokHash != "" && slices.Contains(st.RetiredTokenHashes, curTokHash)) ||
@@ -352,14 +332,6 @@ func (a *AuthSync) recordActivationStartMetrics(in PrepareInput, out *PrepareOut
 	pm := out.Meta
 	if pm.AuxHelper {
 		return
-	}
-	if in.WebSocket {
-		sessionSource := persona.ResolveOTLPSessionSourceWithDepth(p, pm.EffectiveThreadSource, pm.EffectiveSubagent, out.PoolDecision.ParentThreadID, pm.EffectiveIsSubagent, max(pm.SubagentDepth, 1))
-		hasPrev := strings.TrimSpace(in.PreviousResponseID) != ""
-		afterPrewarm := out.LookupPrevTurn != nil && out.LookupPrevTurn.IsPrewarm
-		a.shards.Record(in.AccountID, now, func(sh *OtelMinuteShard) {
-			sh.RecordWebSocketContinuation(p, in.Model, sessionSource, hasPrev, in.IsPrewarm, afterPrewarm, now.UnixNano())
-		})
 	}
 	if pm.EmitMultiAgentStart && pm.MultiAgentTurnKind != "" {
 		a.shards.Record(in.AccountID, now, func(sh *OtelMinuteShard) {

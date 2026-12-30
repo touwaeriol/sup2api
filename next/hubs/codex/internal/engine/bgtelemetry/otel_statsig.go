@@ -68,6 +68,7 @@ func (s *OtelMinuteShard) RecordToolsRegistered(p persona.Persona, sessTags map[
 	if s == nil || len(exposures) == 0 {
 		return
 	}
+	sanitized := SanitizeOfficialToolExposures(exposures, nil, false)
 	base := SessionMetricTagsWithSource(p, sessTags["model"], sessTags["session_source"])
 	for k, v := range sessTags {
 		if k != "tool_mode" && k != "incremental_tools" && k != "exposure" && strings.TrimSpace(v) != "" {
@@ -81,7 +82,7 @@ func (s *OtelMinuteShard) RecordToolsRegistered(p persona.Persona, sessTags map[
 		tags["exposure"] = exp
 		tags["tool_mode"] = toolMode
 		tags["incremental_tools"] = incTools
-		s.AddHistogram("codex.tools.registered", float64(max(exposures[exp], 0)), tags, nowNano)
+		s.AddHistogram("codex.tools.registered", float64(max(sanitized[exp], 0)), tags, nowNano)
 	}
 }
 

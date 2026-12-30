@@ -249,14 +249,15 @@ func TestP0_1ForeignToolLoopHoldsPendingAndAggregatesSingleTurnEvent(t *testing.
 	if !ok {
 		t.Fatalf("missing folded foreign-tool codex_turn_event for %s (got=%v)", s1.Meta.FinalTurnID, turnByID)
 	}
-	// [P0-8] Foreign-tool multi-step turns MUST report real sampling_request_count=3 and wall-clock tool_blocking_ms=2300
-	// while still suppressing all foreign/private tool counts and tool detail events!
-	if foreignEP.Get("sampling_request_count").Int() != 3 || foreignEP.Get("tool_blocking_ms").Int() != 2300 ||
-		foreignEP.Get("duration_ms").Int() != 2900 ||
+	// [MF-03] Pure foreign-tool intermediate steps fold via LastStepHadReportableWork so
+	// sampling_request_count - 1 <= total_tool_call_count and total_tool_call_count == 0 => tool_blocking_ms == 0,
+	// while still preserving cumulative tokens, sampling_ms, and 0 leaked foreign tool names/events!
+	if foreignEP.Get("sampling_request_count").Int() != 1 || foreignEP.Get("tool_blocking_ms").Int() != 0 ||
+		foreignEP.Get("duration_ms").Int() != 600 ||
 		foreignEP.Get("total_tool_call_count").Int() != 0 || foreignEP.Get("dynamic_tool_call_count").Int() != 0 ||
 		foreignEP.Get("sampling_ms").Int() != 600 || foreignEP.Get("input_tokens").Int() != 450 ||
 		foreignEP.Get("output_tokens").Int() != 100 || foreignEP.Get("total_tokens").Int() != 550 {
-		t.Fatalf("expected [P0-8] 3-step self-consistent codex_turn_event with tool_blocking_ms=2300 & 0 leaked foreign tools, got %s", foreignEP.Raw)
+		t.Fatalf("expected [MF-03] folded self-consistent codex_turn_event (sampling_request_count=1, tool_blocking_ms=0, total_tool_call_count=0), got %s", foreignEP.Raw)
 	}
 	officialEP, ok := turnByID[o1.Meta.FinalTurnID]
 	if !ok || officialEP.Get("sampling_request_count").Int() != 2 || officialEP.Get("tool_blocking_ms").Int() != 500 ||
@@ -362,10 +363,10 @@ func TestHTTPFallbackFiveMinuteWindowAndProbeAnalyticsClosure(t *testing.T) {
 	initsBeforeProbe := countThreadInits()
 	ch.advance(1 * time.Minute)
 	probeOut := runTurn("probe-1", "http", true)
-	if got := countThreadInits(); got != initsBeforeProbe {
-		t.Fatalf("IsProbe must not emit codex_thread_initialized (before=%d after=%d)", initsBeforeProbe, got)
+	if got := countThreadInits(); got != initsBeforeProbe+1 {
+		t.Fatalf("[MF-01] IsProbe with TelemetryEnabled=true must emit 24h-deduped codex_thread_initialized (before=%d after=%d)", initsBeforeProbe, got)
 	}
-	// Also test a cold-account probe (account 8) to ensure fresh probe threads never emit codex_thread_initialized either!
+	// Also test a cold-account probe (account 8) to ensure fresh probe threads close the loop with 24h-deduped codex_thread_initialized + codex_turn_event!
 	coldProbeOut, err := svc.PrepareRequest(ctx, PrepareInput{
 		PrepareInput: simstate.PrepareInput{
 			AccountID: 8, IsProbe: true, SessionPoolSize: 4, TurnPoolSize: 5,
@@ -384,8 +385,8 @@ func TestHTTPFallbackFiveMinuteWindowAndProbeAnalyticsClosure(t *testing.T) {
 	})
 	svc.OnStdoutLine(coldObs)
 	_ = svc.Flush(ctx)
-	if got := countThreadInits(); got != initsBeforeProbe {
-		t.Fatalf("cold IsProbe must not emit codex_thread_initialized (before=%d after=%d)", initsBeforeProbe, got)
+	if got := countThreadInits(); got != initsBeforeProbe+2 {
+		t.Fatalf("[MF-01] cold IsProbe with TelemetryEnabled=true must emit 24h-deduped codex_thread_initialized (before=%d after=%d)", initsBeforeProbe+1, got)
 	}
 	ch.advance(65 * time.Second)
 	svc.TriggerOwnerTick(ctx)
@@ -413,7 +414,7 @@ func TestHTTPFallbackFiveMinuteWindowAndProbeAnalyticsClosure(t *testing.T) {
 		t.Fatalf("WS 529 failure after 5m window must emit a 2nd fallback_to_http (want 2, got %d)", got)
 	}
 
-	// 4. [A7-P1-2] Verify IsProbe skips orphaned codex_turn_event (matching codex_thread_initialized skip) and creates 0 thr:meta!
+	// 4. [MF-01] Verify IsProbe with TelemetryEnabled=true closes analytics loop (1 codex_turn_event each) while creating 0 thr:meta!
 	sawProbeTurnEvent, sawColdProbeTurnEvent := false, false
 	for _, r := range ch.snapshotReqs() {
 		if !strings.Contains(r.URL, "/analytics-events/events") {
@@ -430,8 +431,8 @@ func TestHTTPFallbackFiveMinuteWindowAndProbeAnalyticsClosure(t *testing.T) {
 			}
 		}
 	}
-	if sawProbeTurnEvent || sawColdProbeTurnEvent {
-		t.Fatalf("IsProbe must NOT emit orphaned codex_turn_event without codex_thread_initialized (active=%v cold=%v)",
+	if !sawProbeTurnEvent || !sawColdProbeTurnEvent {
+		t.Fatalf("[MF-01] IsProbe with TelemetryEnabled=true must emit single-step codex_turn_event matching codex_thread_initialized (active=%v cold=%v)",
 			sawProbeTurnEvent, sawColdProbeTurnEvent)
 	}
 	if _, found := svc.Store().GetFresh(ctx, simstate.KeyThreadMeta(8, coldProbeOut.Meta.FinalThreadID), simstate.TTLThreadMeta); found {
@@ -544,7 +545,7 @@ func TestP1_7IdleParkWarmResumeWithin8hAndColdRestartAfter8hOrPersonaChange(t *t
 		t.Fatalf("expected resident 10m refresh to keep ProcessSessionID %q, got %q", stStatsig1.ProcessSessionID, stStatsig2.ProcessSessionID)
 	}
 
-	// 2. Idle >= 15m (16m) cleanly parks worker AND resets process residency (0.180.0 realistic process exit).
+	// 2. [MF-09] Idle >= 15m (16m) cleanly parks worker and flushes OTLP WITHOUT clearing ProcessStartRecorded / ProcessResidentUntilMs.
 	ch.advance(16 * time.Minute)
 	svc.TriggerOwnerTick(ctx)
 	if svc.owners.HasLocalOwner(7) {
@@ -561,34 +562,50 @@ func TestP1_7IdleParkWarmResumeWithin8hAndColdRestartAfter8hOrPersonaChange(t *t
 	rawParked, _ := svc.Store().GetFresh(ctx, simstate.KeyClientState(7), simstate.TTLClientState)
 	var stParked ClientState
 	_ = json.Unmarshal(rawParked, &stParked)
-	if stParked.BootCompleted || stParked.ProcessStartRecorded || stParked.LastActiveMs != 0 || stParked.ProcessResidentUntilMs != 0 {
-		t.Fatalf("expected >=15m idle shutdown to reset process residency cleanly, got %+v", stParked)
+	if !stParked.BootCompleted || !stParked.ProcessStartRecorded || stParked.LastActiveMs != 0 || stParked.ProcessResidentUntilMs <= 0 {
+		t.Fatalf("expected >=15m idle park to preserve ProcessStartRecorded and ProcessResidentUntilMs, got %+v", stParked)
 	}
 	if stParked.PlanType != "enterprise" {
 		t.Fatalf("expected durable PlanType preserved across idle shutdown, got %+v", stParked)
 	}
-	if _, hasStatsigParked := svc.Store().GetFresh(ctx, KeyStatsigState(7), TTLStatsigState); hasStatsigParked {
-		t.Fatal("expected tel:statsig:7 to be cleared on >=15m idle shutdown")
+	if _, hasStatsigParked := svc.Store().GetFresh(ctx, KeyStatsigState(7), TTLStatsigState); !hasStatsigParked {
+		t.Fatal("expected tel:statsig:7 to remain intact within ProcessResidentUntilMs residency window")
 	}
 	p1, ac1, b1, m1 := countCalls()
 	if p1 != 1 || ac1 != 1 || b1 != 1 || m1 < 2 {
 		t.Fatalf("after initial boot + 10m active + 16m park: proc=%d acct=%d bundle=%d models=%d", p1, ac1, b1, m1)
 	}
 
-	// 3. Waking up after >=15m idle shutdown triggers a fresh process.start + cold boot + regenerated Statsig sid!
+	// 3a. Waking up at +2h (still within 6h..10h ProcessResidentUntilMs) resumes warmly with 0 duplicate codex.process.start!
 	ch.advance(2 * time.Hour)
 	sendTurn("01970000-0000-7000-8000-000000000303", tuiUA, "codex-tui")
+	rawStatsigWarm, _ := svc.Store().GetFresh(ctx, KeyStatsigState(7), TTLStatsigState)
+	var stStatsigWarm StatsigState
+	_ = json.Unmarshal(rawStatsigWarm, &stStatsigWarm)
+	if !stStatsigWarm.Bootstrapped || stStatsigWarm.ProcessSessionID != stStatsig1.ProcessSessionID {
+		t.Fatalf("expected warm wakeup within residency window to preserve ProcessSessionID %q, got %+v", stStatsig1.ProcessSessionID, stStatsigWarm)
+	}
+	ch.advance(16 * time.Minute)
+	svc.TriggerOwnerTick(ctx)
+	pWarm, _, _, _ := countCalls()
+	if pWarm != 1 {
+		t.Fatalf("warm wakeup at +2h within residency window must NOT emit duplicate process.start, got proc=%d", pWarm)
+	}
+
+	// 3b. Advancing >= 10h past ProcessResidentUntilMs rotates the process cycle, force-flushes old shards, and emits a 2nd process.start + regenerated Statsig sid!
+	ch.advance(10 * time.Hour)
+	sendTurn("01970000-0000-7000-8000-000000000304", tuiUA, "codex-tui")
 	rawStatsig3, _ := svc.Store().GetFresh(ctx, KeyStatsigState(7), TTLStatsigState)
 	var stStatsig3 StatsigState
 	_ = json.Unmarshal(rawStatsig3, &stStatsig3)
 	if !stStatsig3.Bootstrapped || stStatsig3.ProcessSessionID == "" || stStatsig3.ProcessSessionID == stStatsig1.ProcessSessionID {
-		t.Fatalf("expected fresh Statsig ProcessSessionID after idle restart (prev=%q got=%+v)", stStatsig1.ProcessSessionID, stStatsig3)
+		t.Fatalf("expected fresh Statsig ProcessSessionID after residency expiry (prev=%q got=%+v)", stStatsig1.ProcessSessionID, stStatsig3)
 	}
 	ch.advance(16 * time.Minute)
 	svc.TriggerOwnerTick(ctx)
 	p3, ac3, b3, m3 := countCalls()
-	if p3 != 2 || ac3 != 2 || b3 <= b1 || m3 <= m1 {
-		t.Fatalf("wakeup after >=15m idle shutdown must trigger fresh process.start and cold-boot: proc=%d acct=%d bundle=%d models=%d", p3, ac3, b3, m3)
+	if p3 != 2 || ac3 < 2 || b3 <= b1 || m3 <= m1 {
+		t.Fatalf("wakeup after ProcessResidentUntilMs expiry must trigger fresh process.start and cold-boot: proc=%d acct=%d bundle=%d models=%d", p3, ac3, b3, m3)
 	}
 
 	// 4. Persona change also triggers fresh codex.process.start + cold boot!
@@ -597,8 +614,8 @@ func TestP1_7IdleParkWarmResumeWithin8hAndColdRestartAfter8hOrPersonaChange(t *t
 	ch.advance(16 * time.Minute)
 	svc.TriggerOwnerTick(ctx)
 	p4, ac4, _, _ := countCalls()
-	if p4 != 3 || ac4 != 3 {
-		t.Fatalf("persona change after idle park must trigger fresh process.start and cold-boot: proc=%d acct=%d", p4, ac4)
+	if p4 != 3 || ac4 <= ac3 {
+		t.Fatalf("persona change after idle park must trigger fresh process.start and cold-boot: proc=%d acct=%d (prevAcct=%d)", p4, ac4, ac3)
 	}
 }
 

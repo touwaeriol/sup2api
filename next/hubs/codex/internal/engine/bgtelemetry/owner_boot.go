@@ -178,6 +178,7 @@ func (o *OwnerSupervisor) flushPendingPersonaShards(ctx context.Context, account
 //   - Step 3: wham/statsig/bootstrap (default-enabled statsig_gates; 60s retry backoff on failure without blocking boot)
 //   - Step 4: [if codex-tui && !FedRAMP] wham/security-setup (3s non-aborting startup prefetch)
 func (o *OwnerSupervisor) runColdBootHandshakes(ctx context.Context, accountID int64, auth accountAuthSnapshot, st ClientState) {
+	defer o.signalWarmupDone(accountID)
 	leaseCtx, cancelLease := o.deriveLeaseContext(ctx, o.lookupWorker(accountID))
 	defer cancelLease()
 	if !o.checkAccountBeforeBootStep(leaseCtx, nil, accountID) {
@@ -206,10 +207,12 @@ func (o *OwnerSupervisor) runColdBootHandshakes(ctx context.Context, accountID i
 
 	steps := []func() bool{
 		func() bool {
-			return o.store.NowMs() < st.AccountsCheckDueMs || o.runBootStep(bootKeepCtx, accountID, func() bool {
+			ok := o.store.NowMs() < st.AccountsCheckDueMs || o.runBootStep(bootKeepCtx, accountID, func() bool {
 				abort, _ := o.fetchAccountsCheckBackground(bootKeepCtx, accountID, auth, &st)
 				return !abort
 			})
+			o.signalWarmupDone(accountID)
+			return ok
 		},
 		func() bool {
 			nowMs := o.store.NowMs()
@@ -241,6 +244,7 @@ func (o *OwnerSupervisor) runColdBootHandshakes(ctx context.Context, accountID i
 			if !wasBootCompleted && isCodexTUIPersona(auth.Persona) && !auth.FedRAMP &&
 				o.checkAccountBeforeBootStep(bootKeepCtx, bootKeepCtx, accountID) {
 				o.prefetchSecuritySetupBackground(bootKeepCtx, accountID, auth)
+				o.prefetchWorkspaceMessagesBackground(bootKeepCtx, accountID, auth)
 			}
 			return true
 		},

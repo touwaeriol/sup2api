@@ -34,6 +34,7 @@ type accountWorker struct {
 	otlpDueMs      atomic.Int64
 	modelsDueMs    atomic.Int64
 	bundleDueMs    atomic.Int64
+	pendingSweepMs atomic.Int64
 }
 
 func ensureWorkerIntervalMs(slot *atomic.Int64, base time.Duration) int64 {
@@ -109,6 +110,8 @@ type OwnerSupervisor struct {
 	mu             sync.Mutex
 	owners         map[int64]*accountWorker
 	settingsClaims map[int64]*settingsFetchClaim
+	warmups        map[int64]*accountWarmupSlot
+	quotaPairs     map[int64]*quotaPairState
 }
 
 type ownerSupervisorConfig struct {
@@ -144,6 +147,8 @@ func newOwnerSupervisor(cfg ownerSupervisorConfig) *OwnerSupervisor {
 		onPlanVerified: cfg.onPlanVerified,
 		owners:         make(map[int64]*accountWorker),
 		settingsClaims: make(map[int64]*settingsFetchClaim),
+		warmups:        make(map[int64]*accountWarmupSlot),
+		quotaPairs:     make(map[int64]*quotaPairState),
 	}
 }
 

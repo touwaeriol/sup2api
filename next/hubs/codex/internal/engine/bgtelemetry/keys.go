@@ -52,6 +52,11 @@ func KeyThreadInit(accountID int64, finalThreadID string) string {
 	return "thr:init:" + strconv.FormatInt(accountID, 10) + ":" + kvstore.SafeKeySegment(finalThreadID, 128)
 }
 
+// KeyThreadInitResumed formats `thr:init_resumed:<acct_id>:<final_thread_id>` for new->resumed deduplication.
+func KeyThreadInitResumed(accountID int64, finalThreadID string) string {
+	return "thr:init_resumed:" + strconv.FormatInt(accountID, 10) + ":" + kvstore.SafeKeySegment(finalThreadID, 128)
+}
+
 // KeyOtelNodePrefix returns `otel:node:<acct_id>:` for per-account OTel node heartbeats.
 func KeyOtelNodePrefix(accountID int64) string {
 	return "otel:node:" + strconv.FormatInt(accountID, 10) + ":"

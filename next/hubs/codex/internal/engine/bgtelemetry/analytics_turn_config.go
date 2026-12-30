@@ -2,6 +2,7 @@ package bgtelemetry
 
 import (
 	"cmp"
+	"net/http"
 	"strconv"
 	"strings"
 )
@@ -46,9 +47,9 @@ func normalizeThreadInitializationMode(rawMode, forkedFromThreadID string) strin
 	switch strings.ToLower(strings.TrimSpace(rawMode)) {
 	case "forked", "fork", "warm_fork", "cold_fork":
 		return "forked"
-	case "resumed", "resume", "cold_resume":
+	case "resumed", "resume", "cold_resume", "supplied_history":
 		return "resumed"
-	case "new", "cleared", "supplied_history":
+	case "new", "cleared":
 		return "new"
 	}
 	if strings.TrimSpace(forkedFromThreadID) != "" {
@@ -161,19 +162,29 @@ func resolveUsageLimitWindowMinutes(in TurnAnalyticsInput, obs BridgeWireObserva
 
 // buildConservedTurnTiming enforces the 6-component duration_ms conservation identity:
 // duration_ms == before_first_sampling_ms + sampling_ms + compaction_ms + between_sampling_overhead_ms + tool_blocking_ms + after_last_sampling_ms,
-// without counting server-internal ws_timing.overhead_ms in client between_sampling_overhead_ms.
+// without counting server-internal ws_timing.overhead_ms in client between_sampling_overhead_ms,
+// while strictly guaranteeing sampling_request_count - 1 <= total_tool_call_count and total_tool_call_count == 0 ==> tool_blocking_ms == 0.
 func buildConservedTurnTiming(
 	in TurnAnalyticsInput, obs BridgeWireObservation,
-	completedAtMs int64, durMs uint64, durPtr *uint64, startedSec, completedSec uint64, isCompaction bool,
+	completedAtMs int64, durMs uint64, durPtr *uint64, startedSec, completedSec uint64,
+	isStandaloneCompact bool, totalToolCalls int,
 ) TurnTimingParams {
 	reqCount := cmp.Or(in.SamplingRequestCount, uint32(1))
+	maxAllowedReq := uint32(max(totalToolCalls, 0) + 1)
+	if reqCount > maxAllowedReq {
+		reqCount = maxAllowedReq
+	}
 	retryCount := cmp.Or(in.SamplingRetryCount, obs.RetryCount)
 	beforeMs := in.BeforeFirstSamplingMs
 	if beforeMs == 0 && reqCount <= 1 && obs.PreSamplingMs != nil && *obs.PreSamplingMs > 0 {
 		beforeMs = uint64(*obs.PreSamplingMs)
 	}
-	samplingMs, compactionMs, overheadMs := computeSamplingBreakdown(in, obs, durMs, isCompaction)
+	samplingMs, compactionMs, overheadMs := computeSamplingBreakdown(in, obs, durMs, isStandaloneCompact)
 	toolBlockingMs := in.ToolBlockingMs
+	if totalToolCalls <= 0 {
+		toolBlockingMs = 0
+		overheadMs = 0
+	}
 	afterMs := in.AfterLastSamplingMs
 	if afterMs == 0 && in.LastStepCompletedMs > 0 && completedAtMs > in.LastStepCompletedMs {
 		afterMs = uint64(completedAtMs - in.LastStepCompletedMs)
@@ -225,14 +236,25 @@ func reconcileConservedDuration(
 	}
 }
 
-func isMemoryConsolidationTurn(reqKind, threadSrc, subagent string) bool {
+// isMemoryConsolidationSubagent reports whether the turn belongs to a Stage-2 memory_consolidation
+// subagent thread, which official analytics/src/reducer.rs should_track_events DOES track.
+func isMemoryConsolidationSubagent(reqKind, threadSrc, subagent string) bool {
 	for _, v := range []string{reqKind, threadSrc, subagent} {
-		s := strings.ToLower(strings.TrimSpace(v))
-		if s == "memory" || s == "memory_consolidation" {
+		if strings.EqualFold(strings.TrimSpace(v), "memory_consolidation") {
 			return true
 		}
 	}
 	return false
+}
+
+// isUntrackedMemoryStage1Turn reports whether the turn is a stateless Stage-1 memory extraction
+// helper ("memory") rather than a tracked memory_consolidation subagent thread.
+func isUntrackedMemoryStage1Turn(reqKind, threadSrc, subagent string) bool {
+	if isMemoryConsolidationSubagent(reqKind, threadSrc, subagent) {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(reqKind), "memory") ||
+		strings.EqualFold(strings.TrimSpace(threadSrc), "memory")
 }
 
 func normalizeAnalyticsThreadSource(threadSrc string) string {
@@ -243,32 +265,68 @@ func normalizeAnalyticsThreadSource(threadSrc string) string {
 	return ts
 }
 
+// wsFallbackMetricTags returns OTLP codex.transport.fallback_to_http tags ONLY for genuine
+// WebSocket transport fallback conditions (handshake 426 / 5xx / 529 / connection failure,
+// websocket_message_too_large / HTTP 413, or mid-stream WS transport drop without business 4xx).
+// In-stream 400 / 401 / 403 / 429 business errors NEVER emit fallback_to_http.
 func wsFallbackMetricTags(obs BridgeWireObservation) (reason, httpStatus string, ok bool) {
-	if !strings.EqualFold(obs.Transport, "ws") || isTestRequestKind(obs.RequestKind) || isNonTurnObsRequestKind(obs.RequestKind) {
+	if !strings.EqualFold(obs.Transport, "ws") || isNonTurnObsRequestKind(obs.RequestKind) || obs.IsUnauthorized() {
 		return "", "", false
 	}
-	if obs.IsUnauthorized() {
-		return "", "", false
+	errCode := strings.ToLower(strings.TrimSpace(obs.ErrorCode))
+	if errCode == "websocket_message_too_large" || obs.Status == http.StatusRequestEntityTooLarge ||
+		(obs.HTTPErrorStatus != nil && *obs.HTTPErrorStatus == http.StatusRequestEntityTooLarge) {
+		return "websocket_message_too_large", "none", true
 	}
-	code := 0
-	if obs.Status >= 400 {
-		code = obs.Status
-	} else if obs.HTTPErrorStatus != nil && *obs.HTTPErrorStatus >= 400 {
-		code = *obs.HTTPErrorStatus
+	if obs.Kind == ObsKindHeaders {
+		return wsHandshakeFallbackTags(obs)
 	}
-	if code >= 400 {
-		if code == 529 {
-			return "server_overloaded", "529", true
-		}
-		return "unexpected_status", strconv.Itoa(code), true
+	if obs.Kind == ObsKindTurnDone {
+		return wsTurnDoneFallbackTags(obs, errCode)
+	}
+	return "", "", false
+}
+
+func wsHandshakeFallbackTags(obs BridgeWireObservation) (string, string, bool) {
+	if obs.Status == http.StatusUpgradeRequired {
+		return "unexpected_status", "426", true
+	}
+	if obs.Status == 529 {
+		return "server_overloaded", "529", true
+	}
+	if obs.Status >= 500 {
+		return "unexpected_status", strconv.Itoa(obs.Status), true
 	}
 	if obs.Status == 0 && obs.IsUpstreamFailure() {
-		if obs.Kind == ObsKindHeaders {
-			return "connection_failed", "none", true
-		}
-		if obs.Kind == ObsKindTurnDone {
+		return "connection_failed", "none", true
+	}
+	return "", "", false
+}
+
+func wsTurnDoneFallbackTags(obs BridgeWireObservation, errCode string) (string, string, bool) {
+	if obs.Status == http.StatusUpgradeRequired {
+		return "unexpected_status", "426", true
+	}
+	if errCode != "" {
+		if errCode == "stream_error" || errCode == "transport_error" || errCode == "connection_closed" {
 			return "stream", "none", true
 		}
+		return "", "", false
+	}
+	if obs.HTTPErrorStatus != nil && *obs.HTTPErrorStatus >= 400 {
+		return "", "", false
+	}
+	if obs.Status >= 400 && obs.Status < 500 {
+		return "", "", false
+	}
+	if obs.Status == 529 {
+		return "server_overloaded", "529", true
+	}
+	if obs.Status >= 500 {
+		return "unexpected_status", strconv.Itoa(obs.Status), true
+	}
+	if (obs.Status == 0 || (obs.Status == http.StatusSwitchingProtocols && strings.TrimSpace(obs.CompletedStatus) == "")) && obs.IsUpstreamFailure() {
+		return "stream", "none", true
 	}
 	return "", "", false
 }

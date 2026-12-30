@@ -116,18 +116,22 @@ type ObsTimingWire struct {
 
 // ObsPayloadWire groups token usage, tool calls, web/image media calls, and reasoning anchors.
 type ObsPayloadWire struct {
-	Usage               *simstate.UsageObservation       `json:"usage,omitempty"`
-	Tools               *simstate.ToolsObservation       `json:"tools,omitempty"`
-	HasPendingToolCalls bool                             `json:"has_pending_tool_calls,omitempty"`
-	CompactionCompleted bool                             `json:"compaction_completed,omitempty"`
-	ObservedTools       []ObservedToolCall               `json:"observed_tools,omitempty"`
-	WebSearchCalls      []simstate.ObservedWebSearchCall `json:"web_search_calls,omitempty"`
-	ImageGenCalls       []simstate.ObservedImageGenCall  `json:"image_gen_calls,omitempty"`
-	WebSearchIDs        []string                         `json:"web_search_ids,omitempty"`
-	ImageGenerationIDs  []string                         `json:"image_generation_ids,omitempty"`
-	ReasoningItems      []simstate.ReasoningObservedItem `json:"reasoning_items,omitempty"`
-	EncItems            []simstate.ReasoningIDBinding    `json:"enc_items,omitempty"`
-	RectifiedEncHashes  []string                         `json:"rectified_enc_hashes,omitempty"`
+	Usage                   *simstate.UsageObservation       `json:"usage,omitempty"`
+	Tools                   *simstate.ToolsObservation       `json:"tools,omitempty"`
+	HasPendingToolCalls     bool                             `json:"has_pending_tool_calls,omitempty"`
+	CompactionCompleted     bool                             `json:"compaction_completed,omitempty"`
+	CompactionTokensBefore  *int64                           `json:"compaction_tokens_before,omitempty"`
+	CompactionTokensAfter   *int64                           `json:"compaction_tokens_after,omitempty"`
+	CompactionSummaryTokens *int64                           `json:"compaction_summary_tokens,omitempty"`
+	ReasoningItemsRemoved   int                              `json:"reasoning_items_removed,omitempty"`
+	ObservedTools           []ObservedToolCall               `json:"observed_tools,omitempty"`
+	WebSearchCalls          []simstate.ObservedWebSearchCall `json:"web_search_calls,omitempty"`
+	ImageGenCalls           []simstate.ObservedImageGenCall  `json:"image_gen_calls,omitempty"`
+	WebSearchIDs            []string                         `json:"web_search_ids,omitempty"`
+	ImageGenerationIDs      []string                         `json:"image_generation_ids,omitempty"`
+	ReasoningItems          []simstate.ReasoningObservedItem `json:"reasoning_items,omitempty"`
+	EncItems                []simstate.ReasoningIDBinding    `json:"enc_items,omitempty"`
+	RectifiedEncHashes      []string                         `json:"rectified_enc_hashes,omitempty"`
 }
 
 // ObservedRateLimitsWire carries passive x-codex-* header and WebSocket codex.rate_limits
@@ -174,7 +178,8 @@ type BridgeWireObservation struct {
 
 // IsWSUpgradeRequired reports whether the observation is a WebSocket handshake HTTP 426 response.
 func (o BridgeWireObservation) IsWSUpgradeRequired() bool {
-	return o.Kind == ObsKindHeaders && strings.EqualFold(o.Transport, "ws") && o.Status == http.StatusUpgradeRequired
+	return (o.Kind == ObsKindHeaders || o.Kind == ObsKindTurnDone) &&
+		strings.EqualFold(o.Transport, "ws") && o.Status == http.StatusUpgradeRequired
 }
 
 // IsUnauthorized reports whether the observation carries an HTTP 401 status or error status.
@@ -185,7 +190,7 @@ func (o BridgeWireObservation) IsUnauthorized() bool {
 // IsUpstreamFailure reports whether the observation indicates an HTTP error or failed stream completion.
 // CompletedStatus == "incomplete" is NOT an upstream transport/HTTP failure unless HTTP status >= 400.
 func (o BridgeWireObservation) IsUpstreamFailure() bool {
-	if o.Kind == ObsKindWSClosed || o.Kind == ObsKindTurnStarted || o.Kind == ObsKindEncItems {
+	if o.Kind == ObsKindWSClosed || o.Kind == ObsKindTurnStarted || o.Kind == ObsKindEncItems || o.IsWSUpgradeRequired() {
 		return false
 	}
 	if o.Status == 0 {
@@ -299,10 +304,12 @@ func (st *ClientState) expireProcessResidencyIfDue(nowMs int64) bool {
 
 // ThreadInitState is stored at thr:init:<acct_id>:<final_thread_id> (TTL 73h).
 type ThreadInitState struct {
-	Initialized      bool   `json:"init"`
-	InitializedAtSec uint64 `json:"init_sec,omitempty"`
-	SettingsFetched  bool   `json:"settings_fetched,omitempty"`
-	SettingsTokenGen uint64 `json:"settings_gen,omitempty"`
+	Initialized        bool   `json:"init"`
+	InitializedAtSec   uint64 `json:"init_sec,omitempty"`
+	LastInitMode       string `json:"init_mode,omitempty"`
+	ResumedInitialized bool   `json:"resumed_init,omitempty"`
+	SettingsFetched    bool   `json:"settings_fetched,omitempty"`
+	SettingsTokenGen   uint64 `json:"settings_gen,omitempty"`
 }
 
 func decodeThreadInitState(raw []byte) ThreadInitState {
