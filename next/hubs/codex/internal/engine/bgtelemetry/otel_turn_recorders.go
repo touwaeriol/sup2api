@@ -152,10 +152,13 @@ func (s *OtelMinuteShard) RecordTurnStepMetricsWithExtras(
 	}
 
 	isWS := strings.EqualFold(obs.Transport, "ws")
+	wsHandshakeFailed := isWS && obs.IsWSHandshakeFailure()
 	if isWS {
-		s.recordWSTransportMetrics(withTags, obs, failed, skipWSConnect, nowNano)
+		s.recordWSTransportMetrics(withTags, obs, failed, skipWSConnect, wsHandshakeFailed, nowNano)
 	}
-	s.RecordStreamEvents(baseTags, isWS, obs.StreamEvents, evKind, evSuccess, nowNano)
+	if !wsHandshakeFailed {
+		s.RecordStreamEvents(baseTags, isWS, obs.StreamEvents, evKind, evSuccess, nowNano)
+	}
 
 	removedReasoning := max(obs.ReasoningItemsRemoved, len(obs.RectifiedEncHashes)) + max(extraStrippedReasoning, 0)
 	if removedReasoning > 0 {
@@ -200,12 +203,11 @@ func (s *OtelMinuteShard) RecordTurnStepMetricsWithExtras(
 }
 
 func (s *OtelMinuteShard) recordWSTransportMetrics(
-	withTags func(extra ...string) map[string]string, obs BridgeWireObservation, failed, skipConnect bool, nowNano int64,
+	withTags func(extra ...string) map[string]string, obs BridgeWireObservation, failed, skipConnect, handshakeFailed bool, nowNano int64,
 ) {
-	handshakeFailed := obs.Status != http.StatusSwitchingProtocols && (obs.Status == 0 || obs.Status >= 400) && strings.TrimSpace(obs.ResponseID) == ""
 	if !skipConnect && ((obs.ConnectMs != nil && *obs.ConnectMs >= 0) || handshakeFailed) {
 		connOK := "true"
-		if obs.Status != http.StatusSwitchingProtocols && (obs.Status < 200 || obs.Status >= 300) {
+		if obs.Status != http.StatusSwitchingProtocols {
 			connOK = "false"
 		}
 		connTags := withTags("success", connOK, "reauth", "false")
@@ -213,6 +215,9 @@ func (s *OtelMinuteShard) recordWSTransportMetrics(
 		if obs.ConnectMs != nil && *obs.ConnectMs >= 0 {
 			s.AddDurationMs("codex.websocket.connect.duration_ms", float64(*obs.ConnectMs), connTags, nowNano)
 		}
+	}
+	if handshakeFailed {
+		return
 	}
 	reqOK := "true"
 	if failed {

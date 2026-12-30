@@ -18,6 +18,7 @@ type activeTurnRecord struct {
 	FinalThreadID      string
 	SessionID          string
 	TurnID             string
+	WSPendingKey       string
 	RootTurnID         string
 	ParentTurnID       string
 	ParentThreadID     string

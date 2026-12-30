@@ -126,42 +126,6 @@ func (s *TurnRecordStore) ClaimTerminalTurnEmission(
 	return cancelFlag, true
 }
 
-// MarkWSConnectRecorded marks codex.websocket.connect as recorded for (accountID, finalTurnID)
-// and reports whether it was already recorded on an earlier observation of the same turn step.
-func (s *TurnRecordStore) MarkWSConnectRecorded(accountID int64, finalTurnID string, rec *activeTurnRecord, nowMs int64) bool {
-	emitCnt, _ := s.ClaimWSConnectEmission(accountID, finalTurnID, rec, false, nowMs)
-	return !emitCnt
-}
-
-// ClaimWSConnectEmission claims one-time emission of codex.websocket.connect and its
-// duration histogram across paired headers(ws, 426) + turn_done(ws, 426, connect_ms) observations.
-func (s *TurnRecordStore) ClaimWSConnectEmission(
-	accountID int64, finalTurnID string, rec *activeTurnRecord, hasDuration bool, nowMs int64,
-) (emitCounter, emitDuration bool) {
-	cleanTurn := cmp.Or(strings.TrimSpace(finalTurnID), recString(rec, func(r *activeTurnRecord) string { return r.TurnID }))
-	if s == nil || accountID <= 0 || cleanTurn == "" {
-		return true, hasDuration
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	alreadyCnt, alreadyDur := false, false
-	if mk := turnMemoKey(accountID, cleanTurn); s.memos[mk] != nil {
-		alreadyCnt = s.memos[mk].wsConnectRecorded
-		alreadyDur = s.memos[mk].wsConnectDurRecorded
-	}
-	s.forEachTurnRecordLocked(accountID, cleanTurn, func(r *activeTurnRecord) {
-		alreadyCnt = alreadyCnt || r.wsConnectRecorded
-		alreadyDur = alreadyDur || r.wsConnectDurRecorded
-		r.wsConnectRecorded = true
-		r.wsConnectDurRecorded = r.wsConnectDurRecorded || hasDuration
-	})
-	s.upsertMemoLocked(accountID, cleanTurn, nowMs, func(m *turnWireMemo) {
-		m.wsConnectRecorded = true
-		m.wsConnectDurRecorded = m.wsConnectDurRecorded || hasDuration
-	})
-	return !alreadyCnt, hasDuration && !alreadyDur
-}
-
 // TryClaimWSContinuation claims one-time emission of codex.websocket.continuation once a WS
 // turn observation confirms the WebSocket connection is active.
 func (s *TurnRecordStore) TryClaimWSContinuation(
