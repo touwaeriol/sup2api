@@ -113,6 +113,20 @@ func (s *OtelMinuteShard) RecordTurnStepMetrics(
 	isFirstSamplingStep, emitTTFT, emitTTFM, isFinalTurn bool,
 	e2eOverrideMs *int64, totalTurnToolCalls int, nowNano int64,
 ) {
+	s.RecordTurnStepMetricsWithExtras(
+		p, model, sessionSource, isPrewarm, obs,
+		isFirstSamplingStep, emitTTFT, emitTTFM, isFinalTurn,
+		e2eOverrideMs, totalTurnToolCalls, 0, false, nowNano,
+	)
+}
+
+// RecordTurnStepMetricsWithExtras records turn step metrics plus pre-stripped reasoning counts
+// and deduplicated WebSocket connect observations.
+func (s *OtelMinuteShard) RecordTurnStepMetricsWithExtras(
+	p persona.Persona, model, sessionSource string, isPrewarm bool, obs BridgeWireObservation,
+	isFirstSamplingStep, emitTTFT, emitTTFM, isFinalTurn bool,
+	e2eOverrideMs *int64, totalTurnToolCalls, extraStrippedReasoning int, skipWSConnect bool, nowNano int64,
+) {
 	baseTags := SessionMetricTagsWithSource(p, model, sessionSource)
 	withTags := func(extra ...string) map[string]string {
 		m := maps.Clone(baseTags)
@@ -139,9 +153,14 @@ func (s *OtelMinuteShard) RecordTurnStepMetrics(
 
 	isWS := strings.EqualFold(obs.Transport, "ws")
 	if isWS {
-		s.recordWSTransportMetrics(withTags, obs, failed, nowNano)
+		s.recordWSTransportMetrics(withTags, obs, failed, skipWSConnect, nowNano)
 	}
 	s.RecordStreamEvents(baseTags, isWS, obs.StreamEvents, evKind, evSuccess, nowNano)
+
+	removedReasoning := max(obs.ReasoningItemsRemoved, len(obs.RectifiedEncHashes)) + max(extraStrippedReasoning, 0)
+	if removedReasoning > 0 {
+		s.RecordReasoningItemsRemoved(p, model, sessionSource, removedReasoning, "organization_mismatch", nowNano)
+	}
 
 	if !isPrewarm && !strings.EqualFold(obs.RequestKind, "prewarm") {
 		preMs := 0.0
@@ -160,7 +179,11 @@ func (s *OtelMinuteShard) RecordTurnStepMetrics(
 			s.AddDurationMs("codex.turn.ttfm.duration_ms", float64(*obs.TTFMMs), baseTags, nowNano)
 		}
 		if isCompleted {
-			s.AddCounter("codex.responses.reasoning_replay", 1, withTags("report", "unavailable"), nowNano)
+			replayReport := "unavailable"
+			if removedReasoning > 0 {
+				replayReport = "removals_reported"
+			}
+			s.AddCounter("codex.responses.reasoning_replay", 1, withTags("report", replayReport), nowNano)
 		}
 		if isFinalTurn {
 			e2ePtr := obs.DurationMs
@@ -177,16 +200,19 @@ func (s *OtelMinuteShard) RecordTurnStepMetrics(
 }
 
 func (s *OtelMinuteShard) recordWSTransportMetrics(
-	withTags func(extra ...string) map[string]string, obs BridgeWireObservation, failed bool, nowNano int64,
+	withTags func(extra ...string) map[string]string, obs BridgeWireObservation, failed, skipConnect bool, nowNano int64,
 ) {
-	if obs.ConnectMs != nil && *obs.ConnectMs >= 0 {
+	handshakeFailed := obs.Status != http.StatusSwitchingProtocols && (obs.Status == 0 || obs.Status >= 400) && strings.TrimSpace(obs.ResponseID) == ""
+	if !skipConnect && ((obs.ConnectMs != nil && *obs.ConnectMs >= 0) || handshakeFailed) {
 		connOK := "true"
 		if obs.Status != http.StatusSwitchingProtocols && (obs.Status < 200 || obs.Status >= 300) {
 			connOK = "false"
 		}
 		connTags := withTags("success", connOK, "reauth", "false")
 		s.AddCounter("codex.websocket.connect", 1, connTags, nowNano)
-		s.AddDurationMs("codex.websocket.connect.duration_ms", float64(*obs.ConnectMs), connTags, nowNano)
+		if obs.ConnectMs != nil && *obs.ConnectMs >= 0 {
+			s.AddDurationMs("codex.websocket.connect.duration_ms", float64(*obs.ConnectMs), connTags, nowNano)
+		}
 	}
 	reqOK := "true"
 	if failed {

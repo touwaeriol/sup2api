@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"time"
 
@@ -76,17 +77,34 @@ func (p *IngestPool) completeTurnTelemetry(
 
 	effTurnID := cmp.Or(turnID, recString(rec, func(r *activeTurnRecord) string { return r.TurnID }), meta.LastTurnID)
 	effReqKind := cmp.Or(strings.TrimSpace(obs.RequestKind), recString(rec, func(r *activeTurnRecord) string { return r.RequestKind }), meta.LastRequestKind)
-	isMemAux := isMemoryConsolidationTurn(effReqKind, sm.threadSrc, sm.subagent)
+	if isMemoryConsolidationSubagent(effReqKind, sm.threadSrc, sm.subagent) && sm.subagent == "" {
+		sm.subagent, sm.isSub = "memory_consolidation", true
+	}
+	isMemStage1 := isUntrackedMemoryStage1Turn(effReqKind, sm.threadSrc, sm.subagent)
+	trackedAux := isTrackedAuxAnalyticsTurn(effReqKind, sm.threadSrc, sm.subagent, rec)
+	isUntrackedAux := isAux && !trackedAux
 
-	if telemetryOn && !isPrewarm && !isMemAux && !failed {
+	if telemetryOn && !isPrewarm && !isMemStage1 && !isUntrackedAux && !failed {
 		p.auth.TouchClientLastActive(ctx, obs.AccountID, nowMs)
 	}
-	if isPrewarm || effTurnID == "" || isMemAux || strings.EqualFold(effReqKind, "probe") || (isAux && failed) {
+	// [MF-06 & MF-01] Suppress orphaned codex_turn_event for ALL untracked auxiliary helpers (whether HTTP 200 or failed),
+	// while closing the analytics loop for memory_consolidation subagent threads and telemetry-enabled probes/tests.
+	if isPrewarm || effTurnID == "" || isMemStage1 || isUntrackedAux {
 		if telemetryOn {
 			p.recordUntrackedTurn(obs, per, sm, isPrewarm, now)
 		}
 		if hasMeta {
 			_ = p.syncThreadMetaObsCASWithInitial(ctx, obs.AccountID, metaThreadID, obs, failed, rollbackFirst, metaKnown, rawMeta, nowMs)
+		}
+		auth.zero()
+		return
+	}
+
+	wsDisconnect := isRetryableWSDisconnectObs(obs, failed)
+	if wsDisconnect && p.turns.HasOtherActiveAttempt(obs.AccountID, metaThreadID, effectiveThreadID, effTurnID) {
+		p.turns.AddSamplingRetry(obs.AccountID, effTurnID, 1, nowMs)
+		if telemetryOn {
+			p.recordUntrackedTurn(obs, per, sm, isPrewarm, now)
 		}
 		auth.zero()
 		return
@@ -128,9 +146,14 @@ func (p *IngestPool) completeTurnTelemetry(
 
 	completedMs := max(nowMs, finalAgg.StartedAtMs)
 	if telemetryOn {
-		p.recordCompletedTurnOTLPMetrics(obs, rec, per, &finalAgg, isPrewarm, isFirstStep, emitTTFT, emitTTFM, !holdPending, failed, completedMs, now)
+		p.recordCompletedTurnOTLPMetrics(obs, rec, per, &finalAgg, isPrewarm, isFirstStep, emitTTFT, emitTTFM, !holdPending, failed, wireSt.wsConnectRecorded, completedMs, now)
 	}
 	if holdPending || !telemetryOn || auth.AccessToken == "" {
+		auth.zero()
+		return
+	}
+	cancelFlag, claimed := p.turns.ClaimTerminalTurnEmission(obs.AccountID, cmp.Or(effectiveThreadID, finalAgg.ThreadID), effTurnID, wsDisconnect, nowMs)
+	if !claimed {
 		auth.zero()
 		return
 	}
@@ -140,11 +163,37 @@ func (p *IngestPool) completeTurnTelemetry(
 		auth.zero()
 		return
 	}
+	var guardianPayload []byte
+	if isGuardianSubagentTurn(finalAgg.Subagent, finalAgg.ThreadSource, effReqKind) && finalAgg.ParentThreadID != "" {
+		if pSess, pTurn, pRoot, knownParent := p.lookupKnownParentThreadLineage(ctx, obs.AccountID, finalAgg.ParentThreadID, rec); knownParent {
+			guardianPayload, _ = BuildGuardianReviewPayload(per, finalAgg.ParentThreadID, pSess, pTurn, pRoot, &finalAgg, obs, completedMs)
+		}
+	}
 	acctID := obs.AccountID
 	p.sender.EnqueueHTTP(acctID, func() { auth.zero() }, func(sctx context.Context) {
 		defer auth.zero()
+		if cancelFlag != nil && cancelFlag.Load() {
+			return
+		}
 		_, _ = p.auth.PostAnalyticsEvents(sctx, acctID, auth, payload)
+		if len(guardianPayload) > 0 {
+			_, _ = p.auth.PostAnalyticsEvents(sctx, acctID, auth, guardianPayload)
+		}
 	})
+}
+
+func isRetryableWSDisconnectObs(obs BridgeWireObservation, failed bool) bool {
+	if !failed || !strings.EqualFold(obs.Transport, "ws") {
+		return false
+	}
+	if obs.HTTPErrorStatus != nil && *obs.HTTPErrorStatus >= 400 && *obs.HTTPErrorStatus < 500 {
+		return false
+	}
+	if obs.Status >= 400 && obs.Status < 500 && obs.Status != http.StatusUpgradeRequired {
+		return false
+	}
+	ec := strings.ToLower(strings.TrimSpace(obs.ErrorCode))
+	return ec == "" || ec == "stream_error" || ec == "transport_error" || ec == "connection_closed"
 }
 
 // recordUntrackedTurn counts a turn that belongs to no thread the client would report: prewarms, probes, memory work.
@@ -196,21 +245,24 @@ func (p *IngestPool) recordCompletedTurnOTLPMetrics(
 	rec *activeTurnRecord,
 	per persona.Persona,
 	finalAgg *simstate.PendingTurnAggregate,
-	isPrewarm, isFirstStep, emitTTFT, emitTTFM, isFinal, failed bool,
+	isPrewarm, isFirstStep, emitTTFT, emitTTFM, isFinal, failed, wsConnectRecorded bool,
 	completedMs int64,
 	now time.Time,
 ) {
 	var e2eOverride *int64
-	if isFinal && finalAgg.StartedAtMs > 0 && (finalAgg.SamplingRequestCount > 1 || obs.DurationMs == nil) {
+	if isFinal && finalAgg.StartedAtMs > 0 {
 		d := max(completedMs-finalAgg.StartedAtMs, 0)
-		e2eOverride = &d
+		if finalAgg.SamplingRequestCount > 1 || obs.DurationMs == nil || d > *obs.DurationMs {
+			e2eOverride = &d
+		}
 	}
+	extraStripped := p.turns.ConsumePreStrippedReasoning(obs.AccountID, finalAgg.TurnID, rec)
 	aggSrc := persona.ResolveOTLPSessionSourceWithDepth(per, finalAgg.ThreadSource, finalAgg.Subagent, finalAgg.ParentThreadID, finalAgg.IsSubagent, max(finalAgg.SubagentDepth, 1))
 	nowNano := now.UnixNano()
 	p.shards.Record(obs.AccountID, now, func(sh *OtelMinuteShard) {
-		sh.RecordTurnStepMetrics(per, finalAgg.Model, aggSrc, isPrewarm, obs, isFirstStep, emitTTFT, emitTTFM, isFinal, e2eOverride, finalAgg.Tools.Total, nowNano)
+		sh.RecordTurnStepMetricsWithExtras(per, finalAgg.Model, aggSrc, isPrewarm, obs, isFirstStep, emitTTFT, emitTTFM, isFinal, e2eOverride, finalAgg.Tools.Total, extraStripped, wsConnectRecorded, nowNano)
 		if isFinal {
-			sh.RecordCollabToolMetrics(per, finalAgg.Model, aggSrc, finalAgg.MultiAgentVersion, finalAgg.IsSubagent, finalAgg.PendingTools, now.UnixNano())
+			sh.RecordCollabToolMetrics(per, finalAgg.Model, aggSrc, finalAgg.MultiAgentVersion, finalAgg.IsSubagent, finalAgg.PendingTools, nowNano)
 		}
 		if isFinal && simstate.IsMultiAgentSpawnSource(finalAgg.Subagent, finalAgg.ThreadSource, finalAgg.IsSubagent) {
 			tKind := "follow_up"
@@ -220,13 +272,13 @@ func (p *IngestPool) recordCompletedTurnOTLPMetrics(
 				tKind = "initial"
 			}
 			stTag, errKind, abortReason := resolveMultiAgentTerminalTags(obs, failed)
-			sh.RecordMultiAgentTurnLifecycle(per, tKind, stTag, errKind, abortReason, now.UnixNano())
+			sh.RecordMultiAgentTurnLifecycle(per, tKind, stTag, errKind, abortReason, nowNano)
 		}
 	})
 }
 
 func (p *IngestPool) stageDrainedObservationOnShutdown(ctx context.Context, obs BridgeWireObservation) {
-	if obs.AccountID <= 0 || obs.Kind == ObsKindWSClosed || isTestRequestKind(obs.RequestKind) || obs.IsWSUpgradeRequired() {
+	if obs.AccountID <= 0 || obs.Kind == ObsKindWSClosed || obs.IsWSUpgradeRequired() {
 		return
 	}
 	if ctx == nil {
@@ -235,7 +287,7 @@ func (p *IngestPool) stageDrainedObservationOnShutdown(ctx context.Context, obs 
 	now := p.store.Now()
 	nowMs := now.UnixMilli()
 	if obs.Kind == ObsKindEncItems {
-		if len(obs.EncItems) > 0 {
+		if !isTestRequestKind(obs.RequestKind) && len(obs.EncItems) > 0 {
 			casCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 			defer cancel()
 			if casCtx.Err() == nil {
@@ -251,7 +303,11 @@ func (p *IngestPool) stageDrainedObservationOnShutdown(ctx context.Context, obs 
 
 	consumeRec := obs.Kind == ObsKindTurnDone
 	rec := p.turns.Lookup(obs.AccountID, obsLogicalID, threadID, turnID, consumeRec, failed)
-	_, per, telemetryOn := p.resolveTurnTelemetryAuth(obs.AccountID, rec)
+	if isUntrackedTestObs(obs, rec) {
+		return
+	}
+	auth, per, telemetryOn := p.resolveTurnTelemetryAuth(obs.AccountID, rec)
+	defer auth.zero()
 	if consumeRec && rec != nil {
 		defer rec.zeroAll()
 	}
@@ -265,46 +321,6 @@ func (p *IngestPool) stageDrainedObservationOnShutdown(ctx context.Context, obs 
 			_ = json.Unmarshal(rawL1, &meta)
 		}
 	}
-	if !isAux && (obs.Kind == ObsKindTurnStarted || obs.Kind == ObsKindTurnDone) && !failed && effThreadID != "" && strings.TrimSpace(obs.ResponseID) != "" {
-		lin := p.buildResponseLineage(obs, rec, meta, metaThreadID, effThreadID, turnID)
-		if b, err := json.Marshal(lin); err == nil {
-			p.store.StageDirty(simstate.KeyResponseLineage(obs.AccountID, strings.TrimSpace(obs.ResponseID)), b, simstate.TTLResponseLineage)
-		}
-	}
-
-	casCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
-	defer cancel()
-	if obs.Kind == ObsKindTurnDone && obs.Status != 0 {
-		if obs.AccountID > 0 && len(obs.ReasoningItems) > 0 && casCtx.Err() == nil {
-			p.stateMgr.RecordAccountEncHashes(casCtx, obs.AccountID, obs.ReasoningItems, nowMs)
-			if !isAux && metaThreadID != "" {
-				p.stateMgr.MergeReasoningItems(casCtx, obs.AccountID, metaThreadID, obs.ReasoningItems, nowMs)
-			}
-		}
-		if obs.AccountID > 0 && len(obs.RectifiedEncHashes) > 0 && casCtx.Err() == nil {
-			p.stateMgr.EvictAccountEncHashes(casCtx, obs.AccountID, obs.RectifiedEncHashes)
-			if !isAux && metaThreadID != "" {
-				p.stateMgr.EvictReasoningEncHashes(casCtx, obs.AccountID, metaThreadID, obs.RectifiedEncHashes)
-			}
-		}
-		if telemetryOn && !is401 {
-			sm := resolveObsSessionSource(per, rec, meta)
-			isPrewarm := (rec != nil && rec.IsPrewarm) || meta.LastIsPrewarm || strings.EqualFold(obs.RequestKind, "prewarm")
-			totTools := reportableObsToolTotal(obs)
-			p.shards.Record(obs.AccountID, now, func(sh *OtelMinuteShard) {
-				sh.RecordTurnMetricsForSession(per, sm.model, sm.sessSrc, isPrewarm, obs, nil, totTools, now.UnixNano())
-			})
-		}
-	}
-	if !isAux && metaThreadID != "" && !is401 && casCtx.Err() == nil {
-		rollbackFirst := obs.Status == 0 && rec != nil && rec.IsFirstTurn
-		clearPending := obs.Kind == ObsKindTurnDone && obs.Status != 0 && !(telemetryOn && !failed && strings.EqualFold(strings.TrimSpace(obs.CompletedStatus), "completed") && obs.HasPendingToolCalls)
-		_, _, _ = p.stateMgr.UpdateThreadMetaCAS(casCtx, obs.AccountID, metaThreadID, nowMs, nil, func(cur *simstate.ThreadMeta, _ bool) bool {
-			changed := simstate.ApplyObsFieldsToMeta(cur, obs.TurnState, obs.ResponseID, failed, rollbackFirst)
-			if clearPending && cur.PendingTurn != nil {
-				cur.PendingTurn, cur.LastTurnFirstClaimed, changed = nil, false, true
-			}
-			return changed
-		})
-	}
+	p.stageShutdownLineageAndEnc(ctx, obs, rec, meta, isAux, failed, metaThreadID, effThreadID, turnID, nowMs)
+	p.settleDrainedTurnOnShutdown(ctx, obs, rec, meta, auth, per, telemetryOn, isAux, failed, is401, metaThreadID, effThreadID, turnID, now, nowMs)
 }

@@ -375,7 +375,7 @@ func Test0180ConvergenceValkeyAuthUpgradeWireConfigSupersedeRLiteAndHistograms(t
 		{"warm_fork", "", "forked"},
 		{"cold_fork", "", "forked"},
 		{"cleared", "", "new"},
-		{"supplied_history", "", "new"},
+		{"supplied_history", "", "resumed"},
 		{"new", "", "new"},
 		{"", "01970000-0000-7000-8000-000000000099", "forked"},
 	}

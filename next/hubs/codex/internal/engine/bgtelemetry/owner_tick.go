@@ -10,7 +10,6 @@ import (
 
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/persona"
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/simstate"
-	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/kvstore"
 )
 
 func (o *OwnerSupervisor) RefreshHeldOwnerAuthByID(ctx context.Context, accountID int64) (accountAuthSnapshot, bool) {
@@ -167,6 +166,7 @@ func (o *OwnerSupervisor) stepAccountOwner(ctx context.Context, w *accountWorker
 		o.flushPendingPersonaShards(leaseCtx, w.accountID, &st)
 	}
 	o.expireStaleOwnerResidency(leaseCtx, w, p, &st, nowMs)
+	o.maybeReapExpiredPendingTurns(leaseCtx, w, auth, p, nowMs)
 	o.maybeDispatchOwnerColdBoot(w, st, auth, nowMs)
 
 	if o.maybeStepStatsigLifecycle(leaseCtx, w, auth, p, st, nowMs) {
@@ -217,6 +217,14 @@ func (o *OwnerSupervisor) expireStaleOwnerResidency(ctx context.Context, w *acco
 	if !expired && !mismatch {
 		return
 	}
+	flushPersona := p
+	if st.PendingFlushPersona != nil && st.PendingFlushPersona.UserAgent != "" {
+		flushPersona = *st.PendingFlushPersona
+	}
+	_ = o.shards.FlushLocalShardsAndDirty(ctx)
+	if flushPersona.UserAgent != "" {
+		o.harvestAndExportShards(ctx, w.accountID, flushPersona, st, o.store.Now(), true)
+	}
 	updated, ok := o.auth.MutateClientState(ctx, w.accountID, simstate.BroadcastEventClientStateSync, func(cur *ClientState, _ bool) bool {
 		prevBoot := cur.BootedAtMs
 		curExp := expired && cur.expireProcessResidencyIfDue(nowMs)
@@ -227,6 +235,7 @@ func (o *OwnerSupervisor) expireStaleOwnerResidency(ctx context.Context, w *acco
 		if curMismatch {
 			cur.resetProcessResidency()
 		}
+		cur.PendingFlushPersona = nil
 		if pHash != "" {
 			cur.PersonaHash = pHash
 		}
@@ -236,53 +245,14 @@ func (o *OwnerSupervisor) expireStaleOwnerResidency(ctx context.Context, w *acco
 	if ok {
 		*st = updated
 		o.resetAccountStatsigState(ctx, w.accountID)
+		o.resetWarmupLatch(w.accountID)
 		o.resetBootDispatched(w.accountID)
-	}
-}
-
-func (o *OwnerSupervisor) drainStalePendingTurnsOnIdle(ctx context.Context, accountID int64, auth accountAuthSnapshot, p persona.Persona, idleCutoffMs, nowMs int64) {
-	keys := o.stateMgr.DiscoverAccountThreadMetaKeys(ctx, accountID)
-	if len(keys) == 0 {
-		return
-	}
-	emitAuth := auth
-	if emitAuth.Persona.UserAgent == "" {
-		emitAuth.Persona = p
-	}
-	for _, kMeta := range keys {
-		if ctx.Err() != nil || o.shuttingDown.Load() {
-			return
-		}
-		var drained *simstate.PendingTurnAggregate
-		_, _, _ = kvstore.CASUpdateJSON(ctx, o.store, kMeta, simstate.TTLThreadMeta, kvstore.CASOptions[simstate.ThreadMeta]{
-			BroadcastEvent:  simstate.BroadcastEventThreadStateSync,
-			BroadcastAcctID: accountID,
-			BroadcastRev:    func(t *simstate.ThreadMeta) uint64 { return t.Revision },
-		}, func(cur *simstate.ThreadMeta, exists bool) (bool, error) {
-			drained = nil
-			if !exists || cur.PendingTurn == nil {
-				return false, nil
-			}
-			if max(cur.UpdatedAtMs, cur.PendingTurn.LastStepCompletedMs, cur.PendingTurn.StartedAtMs) > idleCutoffMs {
-				return false, nil
-			}
-			cp := cur.PendingTurn.Clone()
-			drained, cur.PendingTurn = &cp, nil
-			cur.Revision++
-			cur.UpdatedAtMs = nowMs
-			return true, nil
-		})
-		if drained != nil && o.sender.IsTelemetryEnabled() {
-			if cutoff := o.sender.TelemetryDisabledCutoffMs(); cutoff <= 0 || drained.StartedAtMs > cutoff {
-				o.auth.EmitSupersededPendingTurn(accountID, drained.ThreadID, drained, emitAuth, nowMs)
-			}
-		}
 	}
 }
 
 func (o *OwnerSupervisor) executeSafeIdleShutdown(ctx context.Context, w *accountWorker, auth accountAuthSnapshot, p persona.Persona, st *ClientState, idleCutoffMs int64, now time.Time) bool {
 	o.flushPendingPersonaShards(ctx, w.accountID, st)
-	o.drainStalePendingTurnsOnIdle(ctx, w.accountID, auth, p, idleCutoffMs, now.UnixMilli())
+	o.reapStalePendingTurnsByCutoff(ctx, w.accountID, auth, p, idleCutoffMs, now.UnixMilli(), true)
 	_ = o.shards.FlushLocalShardsAndDirty(ctx)
 	o.harvestAndExportShards(ctx, w.accountID, p, st, now, true)
 	if o.shuttingDown.Load() {
@@ -301,13 +271,27 @@ func (o *OwnerSupervisor) executeSafeIdleShutdown(ctx context.Context, w *accoun
 		for _, h := range st.RetiredTokenHashes {
 			retired = appendRetiredTokenHash(retired, h)
 		}
+		// [MF-09] 15m idle park stops the owner goroutine after draining PendingTurns & OTLP shards,
+		// WITHOUT calling resetProcessResidency(): ProcessStartRecorded and ProcessResidentUntilMs (6h..10h)
+		// remain intact so traffic returning within the residency window resumes warmly with 0 duplicate process.start.
 		*cur = ClientState{
+			BootedAtMs:             max(cur.BootedAtMs, st.BootedAtMs),
+			BootCompleted:          cur.BootCompleted || st.BootCompleted,
+			ProcessStartRecorded:   cur.ProcessStartRecorded || st.ProcessStartRecorded,
+			ProcessResidentUntilMs: max(cur.ProcessResidentUntilMs, st.ProcessResidentUntilMs),
 			PersonaHash:            cmp.Or(cur.PersonaHash, st.PersonaHash, personaTelemetryHash(p)),
+			LastActiveMs:           0,
+			AccountsCheckDueMs:     max(cur.AccountsCheckDueMs, st.AccountsCheckDueMs),
 			PlanType:               cmp.Or(cur.PlanType, st.PlanType),
 			AccountRoutingOverride: cmp.Or(cur.AccountRoutingOverride, st.AccountRoutingOverride),
 			ModelsETag:             cmp.Or(cur.ModelsETag, st.ModelsETag),
 			LastFetchedModelsETag:  cmp.Or(cur.LastFetchedModelsETag, st.LastFetchedModelsETag),
+			LastModelsMs:           max(cur.LastModelsMs, st.LastModelsMs),
+			LastModelsAttemptMs:    max(cur.LastModelsAttemptMs, st.LastModelsAttemptMs),
+			LastBundleMs:           max(cur.LastBundleMs, st.LastBundleMs),
 			LastOTLPExportNano:     max(cur.LastOTLPExportNano, st.LastOTLPExportNano),
+			SettingsFetched:        cur.SettingsFetched || st.SettingsFetched,
+			SettingsFetchedGen:     max(cur.SettingsFetchedGen, st.SettingsFetchedGen),
 			RebindGeneration:       max(cur.RebindGeneration, st.RebindGeneration),
 			TokenGeneration:        max(cur.TokenGeneration, st.TokenGeneration),
 			LastTokenHash:          cmp.Or(cur.LastTokenHash, st.LastTokenHash),
@@ -315,13 +299,11 @@ func (o *OwnerSupervisor) executeSafeIdleShutdown(ctx context.Context, w *accoun
 			LastTokenExpiresAtSec:  max(cur.LastTokenExpiresAtSec, st.LastTokenExpiresAtSec),
 			RetiredTokenHashes:     retired,
 		}
-		cur.resetProcessResidency()
 		return true
 	})
 	if aborted || (!casApplied && o.store.Host() != nil && o.store.Host().KV() != nil) {
 		return false
 	}
-	o.resetAccountStatsigState(ctx, w.accountID)
 	o.stateMgr.ClearIdleSessionSlots(ctx, w.accountID, idleCutoffMs, o.store.NowMs())
 	o.auth.DeleteClientAuthIfIdle(ctx, w.accountID, idleCutoffMs)
 	w.mu.Lock()

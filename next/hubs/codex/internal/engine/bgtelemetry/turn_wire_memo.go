@@ -19,8 +19,16 @@ type activeTurnWireState struct {
 	HistoryInit           string
 	ForkedFromThreadID    string
 	BeforeFirstSamplingMs uint64
+	SamplingRetryCount    uint32
 	LastRateLimits        *ObservedRateLimitsWire
+	synthesizedClient     bool
 	toolsRegRecorded      bool
+	wsConnectRecorded     bool
+	wsConnectDurRecorded  bool
+	wsContRecorded        bool
+	wsHasPrevResp         bool
+	wsAfterPrewarm        bool
+	preStrippedReasoning  int
 }
 
 func (w *activeTurnWireState) mergeFrom(src activeTurnWireState) {
@@ -45,10 +53,18 @@ func (w *activeTurnWireState) mergeFrom(src activeTurnWireState) {
 	if w.BeforeFirstSamplingMs == 0 && src.BeforeFirstSamplingMs > 0 {
 		w.BeforeFirstSamplingMs = src.BeforeFirstSamplingMs
 	}
+	w.SamplingRetryCount = max(w.SamplingRetryCount, src.SamplingRetryCount)
 	if src.LastRateLimits != nil {
 		cp := *src.LastRateLimits
 		w.LastRateLimits = &cp
 	}
+	w.synthesizedClient = w.synthesizedClient || src.synthesizedClient
+	w.wsConnectRecorded = w.wsConnectRecorded || src.wsConnectRecorded
+	w.wsConnectDurRecorded = w.wsConnectDurRecorded || src.wsConnectDurRecorded
+	w.wsContRecorded = w.wsContRecorded || src.wsContRecorded
+	w.wsHasPrevResp = w.wsHasPrevResp || src.wsHasPrevResp
+	w.wsAfterPrewarm = w.wsAfterPrewarm || src.wsAfterPrewarm
+	w.preStrippedReasoning = max(w.preStrippedReasoning, src.preStrippedReasoning)
 }
 
 // snapshotLocked copies r without its history. The store mutex must be held.
@@ -67,7 +83,7 @@ type turnWireMemo struct {
 // SyncWireFields updates post-rewrite model, sandbox, approval, history, and tool registration facts.
 func (s *TurnRecordStore) SyncWireFields(
 	in SyncActiveTurnWireInput, metaThreadID, finalThreadID, finalTurnID string,
-) (p persona.Persona, model, sessSrc string, recordTools bool) {
+) (p persona.Persona, model, sessSrc string, synthForeign, recordTools bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ws := activeTurnWireState{
@@ -110,9 +126,7 @@ func (s *TurnRecordStore) SyncWireFields(
 	}
 	if m := strings.TrimSpace(in.Model); m != "" {
 		rec.Model = m
-		if rec.MultiAgentVersion == "" {
-			rec.MultiAgentVersion = simstate.MultiAgentVersionForModel(m)
-		}
+		rec.MultiAgentVersion = simstate.MultiAgentVersionForModel(m)
 	}
 	if st := strings.TrimSpace(in.ServiceTier); st != "" {
 		rec.ServiceTier = st
@@ -121,16 +135,17 @@ func (s *TurnRecordStore) SyncWireFields(
 	rec.Summary = strings.TrimSpace(in.Summary)
 	if rk := strings.TrimSpace(in.RequestKind); rk != "" {
 		rec.RequestKind = rk
-		if simstate.IsAuxHelper(rk, rec.ThreadSource, false, false) {
+		if simstate.IsAuxHelper(rk, rec.ThreadSource, false, false) || isTestRequestKind(rk) {
 			rec.AuxHelper = true
 		}
 	}
 	rec.activeTurnWireState.mergeFrom(ws)
-	if len(in.ToolExposures) > 0 && rec.TelemetryEnabled && !rec.IsPrewarm && !rec.AuxHelper && !rec.toolsRegRecorded {
+	if (len(in.ToolExposures) > 0 || len(in.RegisteredTools) > 0) && rec.TelemetryEnabled && !rec.IsPrewarm && !rec.AuxHelper && !rec.toolsRegRecorded {
 		rec.toolsRegRecorded = true
 		p = rec.Auth.Persona
 		model = rec.Model
 		sessSrc = persona.ResolveOTLPSessionSourceWithDepth(p, rec.ThreadSource, rec.Subagent, rec.ParentThreadID, rec.IsSubagent, max(rec.SubagentDepth, 1))
+		synthForeign = rec.synthesizedClient
 		recordTools = true
 	}
 	return
