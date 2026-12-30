@@ -328,11 +328,12 @@ impl WireTap {
         connect_ms: Option<u64>,
         error_code: &str,
     ) {
-        let has_ws_pending = transport == "ws" && !obs.ws_pending_key.is_empty();
-        if !self.is_enabled()
-            || obs.account_id <= 0
-            || (obs.thread_id.is_none() && obs.turn_id.is_none() && !has_ws_pending)
-        {
+        let correlated = if transport == "ws" {
+            obs.has_ws_correlation()
+        } else {
+            obs.account_id > 0 && (obs.thread_id.is_some() || obs.turn_id.is_some())
+        };
+        if !self.is_enabled() || !correlated {
             return;
         }
         let ws_pending = if transport == "ws" {
@@ -360,29 +361,33 @@ impl WireTap {
         headers: &HeaderMap,
         body: &[u8],
     ) {
-        // HTTP 426 on WS `/responses` is protocol negotiation (Go falls back to HTTP SSE
-        // under the same active turn record), so do not terminate the turn prematurely.
-        if !self.is_enabled()
-            || status == 426
-            || obs.account_id <= 0
-            || (obs.thread_id.is_none() && obs.turn_id.is_none() && obs.ws_pending_key.is_empty())
-        {
+        if !self.is_enabled() || status == 101 || !obs.has_ws_correlation() {
             return;
         }
-        let error_code = serde_json::from_slice::<Value>(body).ok().and_then(|doc| {
-            doc.get("error")
-                .filter(|e| !e.is_null())
-                .and_then(accumulator::extract_error_code)
-                .or_else(|| accumulator::extract_error_code(&doc))
-        });
+        let error_code = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|doc| {
+                doc.get("error")
+                    .filter(|e| !e.is_null())
+                    .and_then(accumulator::extract_error_code)
+                    .or_else(|| accumulator::extract_error_code(&doc))
+            })
+            .or_else(|| {
+                Some(if status == 426 {
+                    "upgrade_required".to_string()
+                } else {
+                    format!("http_{status}")
+                })
+            });
         let models_etag = header_map_trimmed(headers, "x-models-etag");
+        let http_error_status = (status >= 400).then_some(status);
         let mut ev = TurnDoneEvent::failed_transport(
             "ws",
             status,
             obs,
             Some(connect_ms),
             error_code,
-            Some(status),
+            http_error_status,
             models_etag,
             obs.ws_pending_key.clone(),
         );

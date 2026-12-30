@@ -754,7 +754,7 @@ POST `/me/api-keys/:id/rotate` 强制匹配当前登录用户 ID，不设管理�
 | `customized` | 只读；`builtin` 规则的定义被管理员改过为 `true`（迁移 0071），启动同步不再覆盖它，直到恢复默认；`admin` 规则总是 `false` |
 | `updated_by`、`updated_at` | |
 
-内置规则只按协议匹配，`match.models` 一律留空（不限模型，2026-11-10 用户要求），且 `key_includes` 均为 `["group", "rule"]`（2026-12-24 讨论串 #112 去掉 `"model"`，使同一会话内的主模型与标题/分类等轻量辅助模型命中同一粘性绑定键 `sticky:{name}:{group}:_:{sha256}`、不断粘性）：`claude-code-session` 匹配 `anthropic.messages`（键源 `body:metadata.user_id`、`header:x-session-id`），`openai-prompt-cache-key` 匹配 `openai.chat`、`openai.responses`、`openai.responses_ws`（键源依次为会话粒度的 `body:prompt_cache_key`、`header:session_id`、`header:conversation_id`、`header:x-session-id`，不含用户粒度的 `body:user`）。改动无迁移：未改过的内置规则（`customized=false`）由核心启动时的同步（`SyncBuiltinDefaults`）改写为新定义，管理员改过的规则保持原样，点“恢复默认”后同样变为新默认定义。控制台规则编辑框的模型、User-Agent 输入框为空时占位文字是“任意”，有值后退回“输入后按回车”（原先固定是 `claude-*`、`claude-cli` 示例，空字段看着像已填值）。
+内置规则只按协议匹配，`match.models` 一律留空（不限模型，2026-11-10 用户要求），`key_includes` 均为 `["group", "rule"]`（2026-12-24 讨论串 #112 去掉 `"model"`，使同一会话内的主模型与标题/分类等轻量辅助模型命中同一粘性绑定键 `sticky:{name}:{group}:_:{sha256}`、不断粘性），默认 `ttl_seconds` 均为 `14400`（4 小时，对齐 `codex-hub` 会话存活窗口）：`claude-code-session` 匹配 `anthropic.messages`（键源依次为 `body:metadata.user_id`、`header:x-claude-code-session-id`、`header:x-session-id`），`openai-prompt-cache-key` 匹配 `openai.chat`、`openai.responses`、`openai.responses_ws`、`openai.images`（键源依次为父线程优先的 `header:x-codex-parent-thread-id`、`body:client_metadata.x-codex-parent-thread-id`，再到会话粒度的 `body:prompt_cache_key`、`header:session-id`、`header:thread-id`、`header:session_id`、`header:conversation_id`、`header:x-session-id`，最后兜底 `body:metadata.user_id`、`body:user`）。改动无迁移：未改过的内置规则（`customized=false`）由核心启动时的同步（`SyncBuiltinDefaults`）改写为新定义，管理员改过的规则保持原样，点“恢复默认”后同样变为新默认定义。控制台规则编辑框的模型、User-Agent 输入框为空时占位文字是“任意”，有值后退回“输入后按回车”（原先固定是 `claude-*`、`claude-cli` 示例，空字段看着像已填值）。
 
 | 方法 路径 | 权限 | 请求 / 响应 | 约定 |
 |---|---|---|---|
@@ -11745,8 +11745,8 @@ var ErrKVCASUnsupported = errors.New("pluginsdk: KV compare-and-swap is not supp
 - **不经转换的请求不变**：同协议直通（客户端协议就是账号的声明协议，以及 WebSocket 转 HTTP Responses 的 `wsPassthrough`）不经 IR，请求体原样，客户端带的 `prompt_cache_key` 本来就在，核心不改写。
 
 **各入口改后**：
-- `/v1/messages`：内置规则 `claude-code-session` 取到 `metadata.user_id` 时，转到 Responses、Chat 的请求带 `prompt_cache_key` = 该值（Claude Code 的 user_id 超过 64 个字符，写成它的 SHA-256）；不带 `metadata.user_id` 时不写，和以前一样。
-- `/v1/chat/completions`、`/v1/responses`、Responses WebSocket：内置规则 `openai-prompt-cache-key`（`keyIncludes: ["group", "rule"]`）按 `body:prompt_cache_key` → `header:session_id` → `header:conversation_id` → `header:x-session-id` 顺序取第一个非空会话值；客户端已带 `prompt_cache_key` 时转换后 IR 里已有、不覆盖，客户端没带而由上述会话级回退请求头或管理员规则取到值时，转换后的请求自动补写该 `prompt_cache_key`（超过 64 字符写 SHA-256），且同一会话切换辅助子模型时粘性绑定与会话键保持一致。
+- `/v1/messages`：内置规则 `claude-code-session`（`ttlSeconds: 14400`，键源 `body:metadata.user_id` → `header:x-claude-code-session-id` → `header:x-session-id`）取到会话值时，转到 Responses、Chat 的请求带 `prompt_cache_key` = 该值（超过 64 个字符时写成它的 SHA-256）；未取到会话值时不写，和以前一样。
+- `/v1/chat/completions`、`/v1/responses`、Responses WebSocket、`/v1/images/*`：内置规则 `openai-prompt-cache-key`（`ttlSeconds: 14400`，`keyIncludes: ["group", "rule"]`）按 `header:x-codex-parent-thread-id` → `body:client_metadata.x-codex-parent-thread-id` → `body:prompt_cache_key` → `header:session-id` → `header:thread-id` → `header:session_id` → `header:conversation_id` → `header:x-session-id` → `body:metadata.user_id` → `body:user` 顺序取第一个非空值；客户端已带 `prompt_cache_key` 时转换后 IR 里已有、不覆盖，客户端没带而由上述回退键源或管理员规则取到值时，转换后的请求自动补写该 `prompt_cache_key`（超过 64 字符写 SHA-256），且同一会话切换辅助子模型或派生原生子代理 / Guardian / 生图请求时粘性绑定与父会话保持一致。
 - codex 插件不用改：收到 `prompt_cache_key` 后走已有的 `pck:` 分支，按账号加盐派生会话。已有会话第一次带上 key 时，插件派生的会话（和上游缓存）变一次。
 - **粘性规则的取值应是会话粒度**（讨论串 #83 S10）：转换来的请求只要带了 key，codex 就不再用内容锚点。规则按用户或 API Key 取值（而不是按会话）时，同一用户的所有会话会派生成同一个 thread-id，占同一个会话槽，共用同一个 `prompt_cache_key` 和同一个 `ts:` 键，相当于一个会话。控制台粘性规则“会话 key 来源”的说明写了同样的提示。
 
@@ -12047,17 +12047,20 @@ var ErrKVCASUnsupported = errors.New("pluginsdk: KV compare-and-swap is not supp
   - 声明了 `platform.websocket.v1` 但不带本地 CLI 传输桥（未实现 `UpstreamTransportProvider`）的平台插件（如 `codex` 0.9.5）可实现可选接口 `pluginsdk.UpstreamWebSocketReporter`（`UpstreamWebSocket() bool`，`sdk/pluginsdk/host.go`）；`pluginsdk` 在每次接受的 `Configure` 响应中将 `UpstreamWebSocket()` 写入 `ConfigureResponse.upstream_websocket`（`sdk/pluginsdk/serve.go`）。
   - `grpcruntime` 在每个插件进程 `proc` 上维护 `upstreamWS atomic.Bool`（新进程与无桥 `InitHost` 默认 `true`，有桥进程默认 `InitHost` 的 `transportWS`），每次接受的 `Configure` 均刷新 `proc.upstreamWS`（有桥时同步调用 `transport.SetWebSocket`）；`platformAdapter.UpstreamWebSocket()` 调用 `Instance.upstreamWebSocket()`，先检查活跃进程的 `proc.upstreamWS`（为 `false` 时立即返回 `false`，网关 `core.ServesNatively` 按 §157.5 自动回退至 §154.3 核心 HTTP SSE 桥），再检查 `UpstreamTransports.UpstreamWebSocket(key)`。
 
-### 177.3 `codex` 0.9.10 瘦身适配插件与独立单实例服务 `codex-hub`（远端唯一权威配置源 Remote-SSOT、单客户端特征收敛与安全边界）
+### 177.3 `codex` 0.9.11 瘦身适配插件与独立单实例服务 `codex-hub`（远端唯一权威配置源 Remote-SSOT、单客户端特征收敛与安全边界）
 
 `codex-hub` 的源码现在在 `next/hubs/codex`（`codex` 0.9.7 及以前在 `next/plugins/codex/codex-hub`），通用部分移到 `next/subhub`，插件的 Hub 客户端移到 `next/subhub-client`（§179）。本节的行为约定不变，下文的 `internal/...` 路径相对 `next/hubs/codex`。
 
-`codex` 0.9.9 与同期 `codex-hub` 的变化（`PLUGIN-CODEX.md` 第 77 节）：
+`codex` 0.9.9–0.9.11 与同期 `codex-hub`、`sub2api-codex-cli` 的变化（`PLUGIN-CODEX.md` 第 77–79 节）：
 
 - **有代理时不再额外查一次上游域名**：`socks5://` 与 `socks5h://` 严格按配置使用，见 §143.1。Go 侧禁止查 DNS（`archtest.NoEgress()`，§179.1）。
-- **新账号默认 Linux CLI 身份**：新授权的账号没有填写 `user_agent` 时，按 `installation_id` 确定性地写入一个官方 Linux CLI（`codex-tui`，x86_64）身份，走静态 OpenSSL HTTP/1.1；已有账号的身份不变，没有单独设置的继续使用 `MacOS · Desktop`。
+- **客户端身份全平台可选与默认 30 组 `Linux · CLI` 确定性派生（`0.9.11`）**：插件原生界面与 `codex-hub` 管理台完整保留 `Linux · CLI`、`MacOS · CLI`、`Windows · CLI`、`MacOS · Desktop`、`Windows · Desktop` 及自定义 `User-Agent` 自由可选；全局与单账号均未显式指定时，默认一律按账号 `installation_id` 从 30 组官方真实 `Linux · CLI`（`codex-tui/0.180.0`，6 发行版 × 5 终端）确定性派生（走静态 OpenSSL HTTP/1.1），不再回退静态 `MacOS · Desktop`，消除授权后保存跳变与多账号同 UA，且保存未改身份表单时不误发清场覆盖。
 - **后台遥测核对代理**：发送前比对排队时的 `ProxyFP` 与账号当前的代理，已换代理的不带旧代理下得到的 Cookie。
-- **`require_proxy`**（Hub 设置，默认 `false`）与 **`POST /api/v1/proxies/test`**：约定见 §179.7。
+- **`require_proxy`**（Hub 设置，默认 `false`）与 **`POST /api/v1/proxies/test`**：约定见 §179.7；`0.9.11` 起 `TestProxy` 改为经 `sub2api-codex-cli` 访问公开免鉴权的 `/backend-api/codex/models?client_version=0.180.0`（不再无令牌请求 `/backend-api/wham/usage`）。
 - **插件由核心调用 `PlatformService.TestProxy` 测代理**（清单 `proxyTest: true`），`hostCompat` 因此为 `>=0.3.34 <0.4.0`。
+- **探针 `IsProbe` 跨跳签发与只读探针槽位（`0.9.11`）**：薄插件识别 `modelcheck` 等探针请求并签发 `X-Codex-Hub-Is-Probe: 1`；`IsProbe` 与管理台 `TestAccount` 只读借用专用探测槽位（不驱逐真实用户 4 个 `SessionSlots`），补齐 Persona `<environment_context>` 骨架并使线级 `analytics_enabled` 与后台单步初始化/轮次事件闭合。
+- **会话池 4 小时保号、防洗槽、父子谱系与保守清洗（`0.9.11`）**：4 槽 LRU 驱逐空闲 `SessionSlot` 时保留 4h `SessionRoutes` 路由映射防同会话中途 `thread-id` 突变，无状态单轮请求复用瞬态借用槽防洗槽（单号 `>4` 并发不强制换号）；废除跨号 `assignSubagentSession` 1ms 幽灵父线程铸造，`/v1/images/*` 还原复用主对话 `thread-id`/`turn-id`，Claude Code 子代理分流为独立普通用户窗口会话且不再伪造 `collab_spawn`；`wiredisguise` 保持保守清洗（不注入伪造 `model.base_instructions`、不改用户本机 `<cwd>`/`<shell>`），对齐头体 `workspace_kind`/`sandbox_mode`，`HasHistory` 进入新槽自动升格 `cold_resume`/`supplied_history`（Analytics 映射 `"resumed"`）并保持历史消息单调 UUIDv7 时间戳。
+- **遥测闭环与 WebSocket 握手失败 `wire_tap` 观测（`0.9.11`）**：`ingest_complete` 修正 `isAux` 根除辅助请求孤儿 `codex_turn_event`、消解外源动态工具多步计数悖论、修正独立 `/compact` 反转条件；15m 空闲休眠保留 `ProcessStartRecorded`，满 `6h..10h` 驻留期轮换先 flush 残余 OTLP 分片再转 `cold_resume`；`sub2api-codex-cli` 在携带合法观测头（`x-sub2api-codex-obs-ctx` / `x-sub2api-codex-obs`）的上游 WS 握手失败（含 `426 Upgrade Required`、`403`、`502` 及连接/TLS 失败）时发射唯一 1 条 `transport: "ws"` 的 `turn_done` 失败观测以准确记录 `codex.websocket.connect{success="false"}`，`websocket.continuation` 移至建连/发帧确认后记录，`fallback_to_http` 仅在真实传输降级时上报并支持短窗口 WS 重连合并防双终态；冷启动首包有界微等 `accounts/check` 预热 Cookie，并补齐 `/wham/rate-limit-reset-credits`、`/wham/workspace-messages` 与父线程 `codex_guardian_review` 配对。
 
 - **架构解耦与单实例单客户端收敛定位**：原 `codex` 0.8.x 内置的 `codex-rs` `rust-v0.180.0` 线级协议伪装、双栈 TLS/HTTP2/HTTP1.1/WebSocket 传输桥监管（`sub2api-codex-cli 0.180.0`）、OpenAI OAuth/设备码换令牌与单飞续期、有界会话槽池（`SessionPoolSize`）/ 根轮次池（`TurnPoolSize`）、RFC 6265 Cookie 罐、同号实时密文归属环（`hotEnc` + `cli:enc:<acct>`）、周配额 `auto_reset` 唯一执行及后台 Statsig / OTLP / Analytics 遥测（含 `6h..10h` 非滑动驻留窗口）全部下沉至独立部署的**单实例（single-instance）**单客户端特征收敛反代服务 **`codex-hub`**（源码位于独立 Go 模块 `next/hubs/codex`，使用自有 PostgreSQL 16 行主键绑定 AES-256-GCM AAD 存储上游令牌与账号身份，使用 Valkey 默认 DB 1 持久化 KV、刷新/重置锁与 `SingletonLeaseGuard` 失主自围栏，**严禁多实例双活共享同一客户端身份**；CI `plugins` 任务用 `next-check-hubs.sh` 在真实 PostgreSQL 16 上门禁验证）。
 - **远端唯一权威配置源（Remote-SSOT）与本地极简配置存储**：
@@ -12087,7 +12090,7 @@ var ErrKVCASUnsupported = errors.New("pluginsdk: KV compare-and-swap is not supp
   - **被截断的错误**：插件只能看到错误体的前 4 KiB。OpenAI 的长错误（如 429 `usage_limit_reached`）和流内错误帧被截断时，插件读取截断前已完整出现的字段，照常识别错误码与重置时间；核心用 500 或 502 转述的流内错误按错误码判断。
 - **测试**：`TestCodexEndToEndHubAdapter`（内置插件到 Hub 适配）、`TestCodexRealHubTwoNodeConvergenceAndLifecycleSyncE2E` 与 `TestCodexRealHubFaultsTwoNodeE2E`（双节点 + 真实 `codex-hub`；后者测代理被拒、断流和线上请求头）。`CODEX_E2E_EMBEDDED_HUB_BIN` 指向 `-tags embedcli` 构建的 `codex-hub` 时，用内嵌的真实 `sub2api-codex-cli` 跑；不设时用 Go 写的替身。
 
-详见 [PLUGIN-CODEX.md](PLUGIN-CODEX.md) 第 65–76 节与 [`next/plugins/codex/AGENTS.md`](../plugins/codex/AGENTS.md)。
+详见 [PLUGIN-CODEX.md](PLUGIN-CODEX.md) 第 65–79 节与 [`next/plugins/codex/AGENTS.md`](../plugins/codex/AGENTS.md)。
 
 ## 178. Anthropic `/v1/messages` 请求体 `speed: "fast"` 到 OpenAI 协议 `service_tier: "priority"` 的转换（2026-12-28；核心 0.3.32；无数据库迁移，可滚动；插件协议 4、Host API 11、IR 1.1 不变）
 
@@ -12118,7 +12121,7 @@ var ErrKVCASUnsupported = errors.New("pluginsdk: KV compare-and-swap is not supp
 
 | 平台 | Hub 服务 | 薄插件 | 传输 CLI | 约定 |
 |---|---|---|---|---|
-| Codex | `codex-hub`（`next/hubs/codex`） | `codex` 0.9.10 | `sub2api-codex-cli` | §177.3 |
+| Codex | `codex-hub`（`next/hubs/codex`） | `codex` 0.9.11 | `sub2api-codex-cli` | §177.3 |
 | Grok Build | `grok-hub`（`next/hubs/grok`） | `grok_build` 0.4.2 | `sub2api-grok-cli` | §180 |
 | Google Antigravity | `antigravity-hub`（`next/hubs/antigravity`） | `antigravity` 0.1.2 | 官方 `agy` CLI 子进程 | §181 |
 

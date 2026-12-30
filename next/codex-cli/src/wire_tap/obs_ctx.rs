@@ -8,6 +8,8 @@ use crate::header_order::{find_pair_header_ci, OBS_CTX_HEADER};
 use crate::http_client::HttpRequestSpec;
 use crate::scope::{parse_account_id_from_scope, proxy_fingerprint};
 
+const OBS_CTX_HEADER_ALIAS: &str = "x-sub2api-codex-obs";
+
 fn clean_opt_str(opt: Option<String>) -> Option<String> {
     opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
@@ -28,6 +30,8 @@ pub struct ObsCtx {
     pub request_kind: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ws_pending_key: String,
+    #[serde(skip)]
+    pub has_obs_header: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -43,13 +47,16 @@ struct FrameObsOverride {
 }
 
 impl ObsCtx {
-    /// Extracts observation correlation metadata from `x-sub2api-codex-obs-ctx`,
-    /// falling back to `spec.cookie_scope` (`"account:<id>"`) and `spec.proxy`
-    /// fingerprint when the header is omitted or partial.
+    /// Extracts observation correlation metadata from `x-sub2api-codex-obs-ctx`
+    /// (or `x-sub2api-codex-obs`), falling back to `spec.cookie_scope`
+    /// (`"account:<id>"`) and `spec.proxy` fingerprint when the header is omitted or partial.
     pub fn from_spec(spec: &HttpRequestSpec) -> Self {
-        let mut ctx = find_pair_header_ci(&spec.headers, OBS_CTX_HEADER)
-            .and_then(|raw| serde_json::from_str::<ObsCtx>(raw).ok())
-            .unwrap_or_default();
+        let parsed_header = find_pair_header_ci(&spec.headers, OBS_CTX_HEADER)
+            .or_else(|| find_pair_header_ci(&spec.headers, OBS_CTX_HEADER_ALIAS))
+            .and_then(|raw| serde_json::from_str::<ObsCtx>(raw).ok());
+        let has_obs_header = parsed_header.is_some();
+        let mut ctx = parsed_header.unwrap_or_default();
+        ctx.has_obs_header = has_obs_header;
 
         if ctx.account_id <= 0 {
             if let Some(id) = parse_account_id_from_scope(spec.cookie_scope.as_deref()) {
@@ -67,6 +74,15 @@ impl ObsCtx {
         ctx.request_kind = clean_opt_str(ctx.request_kind);
         ctx.ws_pending_key = ctx.ws_pending_key.trim().to_string();
         ctx
+    }
+
+    /// True when this WebSocket request carries a valid account observation context.
+    pub fn has_ws_correlation(&self) -> bool {
+        self.account_id > 0
+            && (self.has_obs_header
+                || self.thread_id.is_some()
+                || self.turn_id.is_some()
+                || !self.ws_pending_key.is_empty())
     }
 
     /// Resolves per-frame correlation context for a WebSocket `response.create`
@@ -120,6 +136,7 @@ impl ObsCtx {
                         }
                     }),
                     ws_pending_key: String::new(),
+                    has_obs_header: self.has_obs_header,
                 };
             }
         }
@@ -150,6 +167,7 @@ impl ObsCtx {
             turn_id,
             request_kind,
             ws_pending_key: String::new(),
+            has_obs_header: self.has_obs_header,
         }
     }
 }
