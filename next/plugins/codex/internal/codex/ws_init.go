@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/tidwall/gjson"
+
+	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/codexprim"
 )
 
 const (
@@ -59,20 +61,24 @@ var preservedMetadataKeys = [...]string{
 
 var wsClaudeSubagentSignatures = [...]string{
 	"you are an agent for claude code",
+	"you are an agent for the coding agent",
+	"you are a subagent",
+	"running as a subagent",
 	"command execution specialist",
 	"file search specialist",
 	"software architect and planning specialist",
+	"codebase exploration specialist",
 	"general-purpose agent",
 	"spawned subagent",
 }
 
-func encodeWSInitHeader(bodyBytes []byte, root gjson.Result, effModel string) string {
+func encodeWSInitHeader(bodyBytes []byte, root gjson.Result, effModel string, inboundHeaders map[string]string) string {
 	seed := wsInitSeed{
 		Type:  "response.create",
 		Model: utf8Prefix(strings.TrimSpace(effModel), maxWSScalarIDBytes),
 	}
 	if root.IsObject() {
-		populateWSInitSeed(&seed, bodyBytes, root)
+		populateWSInitSeed(&seed, bodyBytes, root, inboundHeaders)
 	}
 	raw := marshalBoundedWSInitSeed(&seed, effModel)
 	return base64.RawURLEncoding.EncodeToString(raw)
@@ -130,7 +136,7 @@ func marshalBoundedWSInitSeed(seed *wsInitSeed, effModel string) []byte {
 	return raw
 }
 
-func populateWSInitSeed(seed *wsInitSeed, bodyBytes []byte, root gjson.Result) {
+func populateWSInitSeed(seed *wsInitSeed, bodyBytes []byte, root gjson.Result, inboundHeaders map[string]string) {
 	seed.Type = utf8Prefix(cmp.Or(strings.TrimSpace(root.Get("type").Str), "response.create"), maxWSShortTokenBytes)
 	seed.ServiceTier = wsServiceTierSeed(root.Get("service_tier"))
 	seed.PromptCacheKey = utf8Prefix(strings.TrimSpace(root.Get("prompt_cache_key").Str), maxWSScalarIDBytes)
@@ -157,7 +163,7 @@ func populateWSInitSeed(seed *wsInitSeed, bodyBytes []byte, root gjson.Result) {
 	seed.InstructionsSample = utf8Prefix(strings.TrimSpace(instr), maxWSSampleBytes)
 	seed.HasTurnInput, seed.LeadingAnchorItems, seed.UserTurnTexts, seed.FirstUserSample =
 		extractWSTurnInputSamples(root.Get("input"), bodyBytes)
-	seed.ClaudeTaskSubagent = detectWSClaudeTaskSubagent(root)
+	seed.ClaudeTaskSubagent = detectWSClaudeTaskSubagent(root, inboundHeaders)
 	seed.ClientMetadata = scrubWSClientMetadata(root.Get("client_metadata"))
 }
 
@@ -285,9 +291,21 @@ func appendWSUserTurnIfNonEmpty(turns []string, content gjson.Result) []string {
 	return append(turns, sample)
 }
 
-func detectWSClaudeTaskSubagent(root gjson.Result) bool {
-	toolCount, hasMainOnly := inspectWSClaudeTools(root.Get("tools"))
-	if toolCount == 0 || hasMainOnly {
+func extractWSClaudeParentHeader(inboundHeaders map[string]string) string {
+	return cmp.Or(
+		codexprim.LookupHeaderCI(inboundHeaders, "x-claude-code-parent-agent-id"),
+		codexprim.LookupHeaderCI(inboundHeaders, "x-claude-code-parent-session-id"),
+	)
+}
+
+func detectWSClaudeTaskSubagent(root gjson.Result, inboundHeaders map[string]string) bool {
+	if parentHdr := extractWSClaudeParentHeader(inboundHeaders); parentHdr != "" && !strings.HasPrefix(strings.ToLower(parentHdr), "conformance-client-") {
+		return true
+	}
+	switch strings.ToLower(codexprim.LookupHeaderCI(inboundHeaders, "x-claude-code-request-class")) {
+	case "subagent":
+		return true
+	case "main", "interactive", "background", "helper", "title":
 		return false
 	}
 	sys := collectWSLeadingSystemLower(root)
@@ -300,40 +318,6 @@ func detectWSClaudeTaskSubagent(root gjson.Result) bool {
 		}
 	}
 	return false
-}
-
-func inspectWSClaudeTools(tools gjson.Result) (int, bool) {
-	if !tools.IsArray() {
-		return 0, false
-	}
-	total := 0
-	for _, t := range tools.Array() {
-		cnt, mainOnly := classifyWSClaudeToolEntry(t)
-		total += cnt
-		if mainOnly {
-			return total, true
-		}
-	}
-	return total, false
-}
-
-func classifyWSClaudeToolEntry(t gjson.Result) (int, bool) {
-	if !t.IsObject() {
-		return 0, false
-	}
-	if t.Get("type").Str == "namespace" && t.Get("tools").IsArray() {
-		return inspectWSClaudeTools(t.Get("tools"))
-	}
-	name := cmp.Or(strings.TrimSpace(t.Get("name").Str), strings.TrimSpace(t.Get("function.name").Str))
-	if name == "" {
-		return 0, false
-	}
-	switch strings.ToLower(name) {
-	case "task", "agent", "todowrite", "taskcreate", "enterplanmode", "exitplanmode", "askuserquestion":
-		return 1, true
-	default:
-		return 1, false
-	}
 }
 
 func collectWSLeadingSystemLower(root gjson.Result) string {

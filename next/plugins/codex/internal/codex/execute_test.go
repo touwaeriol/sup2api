@@ -497,7 +497,7 @@ func TestWSInitHard2500ByteCapOnOversizedInputs(t *testing.T) {
 
 	// Worst-case JSON quote-expansion stress test (every character expands 2x-6x in JSON).
 	quoteBomb := strings.Repeat("\"\x01\x02\\", 1024)
-	bombRaw := encodeWSInitHeader([]byte(body), gjson.Parse(body), quoteBomb)
+	bombRaw := encodeWSInitHeader([]byte(body), gjson.Parse(body), quoteBomb, nil)
 	decodedBomb, err := base64.RawURLEncoding.DecodeString(bombRaw)
 	if err != nil || len(decodedBomb) > maxWSSeedJSONBytes || !gjson.ValidBytes(decodedBomb) {
 		t.Fatalf("quote-expansion stress WS-Init exceeded %d bytes: len=%d err=%v", maxWSSeedJSONBytes, len(decodedBomb), err)

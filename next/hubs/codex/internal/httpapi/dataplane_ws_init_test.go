@@ -156,4 +156,22 @@ func TestBuildSyntheticWSInitPayloadPreservesRawJSONObjects(t *testing.T) {
 	if len(histItems) != 2 || histItems[1].Get("role").Str != "assistant" {
 		t.Fatalf("expected synthetic assistant history item when has_history=true, got %s", histSubSynth)
 	}
+
+	// Expanded 10-signature parity with wiredisguise/claude_subagent.go: existing signature in instructions_sample
+	// must not be double-prefixed with claudeSubagentPromptMarker.
+	for _, sig := range []string{
+		"You are an agent for the coding agent.",
+		"You are a subagent working on tests.",
+		"Context: running as a subagent.",
+		"Role: codebase exploration specialist.",
+	} {
+		sigSeed := base64.RawURLEncoding.EncodeToString([]byte(`{"model":"gpt-5.4-codex","claude_task_subagent":true,"instructions_sample":"` + sig + `"}`))
+		sigSynth, err := buildSyntheticWSInitPayload(sigSeed)
+		if err != nil {
+			t.Fatalf("buildSyntheticWSInitPayload(%q) error: %v", sig, err)
+		}
+		if gotInstr := gjson.GetBytes(sigSynth, "instructions").Str; gotInstr != sig {
+			t.Fatalf("expected recognized subagent signature %q preserved verbatim without duplicate marker prefix, got %q", sig, gotInstr)
+		}
+	}
 }

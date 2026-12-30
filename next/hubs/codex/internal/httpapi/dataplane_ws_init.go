@@ -15,9 +15,13 @@ const claudeSubagentPromptMarker = "You are an agent for Claude Code."
 
 var wsClaudeSubagentSignatures = [...]string{
 	"you are an agent for claude code",
+	"you are an agent for the coding agent",
+	"you are a subagent",
+	"running as a subagent",
 	"command execution specialist",
 	"file search specialist",
 	"software architect and planning specialist",
+	"codebase exploration specialist",
 	"general-purpose agent",
 	"spawned subagent",
 }
