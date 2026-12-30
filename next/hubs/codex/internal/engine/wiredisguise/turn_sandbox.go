@@ -17,14 +17,14 @@ var officialSandboxTags = map[string]bool{
 }
 
 // SandboxForUserAgent derives the effective and explicit sandbox tags for ua,
-// falling back to "seatbelt" so a Linux/Windows server host never leaks host OS tags.
+// falling back to "seccomp" matching the built-in Linux · CLI default identity.
 func SandboxForUserAgent(ua string) (sandbox, explicit string) {
 	if strings.Contains(ua, "(") {
 		if exp := codexprim.DefaultSandboxForOSFamily(codexprim.ClassifyOSFamily(ua)); exp != "" {
 			return exp, exp
 		}
 	}
-	return "seatbelt", ""
+	return "seccomp", ""
 }
 
 func sandboxOSFamily(s string) string {

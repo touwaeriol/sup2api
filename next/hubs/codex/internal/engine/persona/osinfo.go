@@ -19,12 +19,12 @@ const (
 	DesktopOriginator = codexprim.DesktopOriginator
 	// TUIOriginator is the interactive TUI app-server client name.
 	TUIOriginator = codexprim.TUIOriginator
-	// DefaultOriginator is the built-in default client originator (MacOS · Desktop).
+	// DefaultOriginator is the built-in default client originator (Linux · CLI).
 	DefaultOriginator = codexprim.DefaultOriginator
 	// LegacyOriginator is DEFAULT_ORIGINATOR in codex-rs ("codex_cli_rs").
 	LegacyOriginator = codexprim.LegacyOriginator
-	// DefaultUserAgent is the deterministic built-in MacOS · Desktop User-Agent.
-	DefaultUserAgent = DesktopOriginator + "/" + OfficialVersion + " (Mac OS 15.7.1; arm64) unknown (" + DesktopOriginator + "; " + codexprim.DefaultDesktopCalVer + ")"
+	// DefaultUserAgent is the deterministic built-in Linux · CLI User-Agent.
+	DefaultUserAgent = "codex-tui/" + OfficialVersion + " (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; " + OfficialVersion + ")"
 )
 
 // FormatDesktopUserAgent formats an official Codex Desktop User-Agent:

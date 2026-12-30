@@ -9,8 +9,8 @@ import (
 )
 
 // NewAccountIdentity returns the client identity to store with a new account that was given none: an official Linux
-// CLI chosen by installationID, or nothing when the hub settings name an identity for such accounts. Accounts that
-// already exist without an identity keep resolving to persona.DefaultUserAgent.
+// CLI chosen deterministically by installationID, or nothing when the hub settings name an identity for such accounts.
+// Unconfigured existing accounts likewise derive DefaultLinuxClientIdentity from their installationID at resolution time.
 func (e *Engine) NewAccountIdentity(installationID string) (originator, userAgent string) {
 	s := e.Settings()
 	if strings.TrimSpace(s.UserAgent) != "" || strings.TrimSpace(s.Originator) != "" {

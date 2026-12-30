@@ -693,8 +693,22 @@ func TestGoldenSettingsAnswersByteForByte(t *testing.T) {
 	hub := startGoldenHub(t, g, http.NotFoundHandler())
 	ctx, admin := t.Context(), g.Deployment.AdminKey
 	for _, tc := range g.Settings {
-		// The only key added since: deployed plugins skip what they do not know in an answer.
+		// Deployed plugins skip new keys in an answer, and unconfigured built-in identity defaults moved to Linux · CLI.
+		const (
+			oldDesktopOrig = "Codex Desktop"
+			oldDesktopUA   = "Codex Desktop/0.180.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)"
+			newLinuxOrig   = "codex-tui"
+			newLinuxUA     = "codex-tui/0.180.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.180.0)"
+		)
 		want := strings.Replace(tc.Answer, `,"session_pool_size":`, `,"require_proxy":false,"session_pool_size":`, 1)
+		if !strings.Contains(tc.Submitted, oldDesktopOrig) {
+			want = strings.ReplaceAll(want, `"default_originator":"`+oldDesktopOrig+`"`, `"default_originator":"`+newLinuxOrig+`"`)
+			want = strings.ReplaceAll(want, `"originator":"`+oldDesktopOrig+`"`, `"originator":"`+newLinuxOrig+`"`)
+		}
+		if !strings.Contains(tc.Submitted, oldDesktopUA) {
+			want = strings.ReplaceAll(want, `"default_user_agent":"`+oldDesktopUA+`"`, `"default_user_agent":"`+newLinuxUA+`"`)
+			want = strings.ReplaceAll(want, `"user_agent":"`+oldDesktopUA+`"`, `"user_agent":"`+newLinuxUA+`"`)
+		}
 		// As a row of the deployed database, read at startup.
 		if err := hub.st.SaveHubSettings(ctx, []byte(tc.Submitted)); err != nil {
 			t.Fatal(err)

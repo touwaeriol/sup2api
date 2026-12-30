@@ -80,7 +80,7 @@ func (ids TurnIdentity) effectiveSandbox() string {
 	if officialSandboxTags[ids.Sandbox] {
 		return ids.Sandbox
 	}
-	return "seatbelt"
+	return "seccomp"
 }
 
 func (ids TurnIdentity) withAgentDefaults(agent persona.Agent) TurnIdentity {

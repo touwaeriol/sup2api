@@ -15,7 +15,7 @@ import (
 
 func Test0180SamplingLineageAndImagesHeaders(t *testing.T) {
 	nowMs := time.Date(2026, 8, 15, 10, 0, 0, 0, time.UTC).UnixMilli()
-	macAgent := persona.ResolveAgent("", "", false, "", "")
+	macAgent := persona.ResolveAgent(persona.FormatDesktopUserAgent("Mac OS 15.7.1", "arm64", "unknown"), persona.DesktopOriginator, false, "", "")
 	linuxAgent := persona.ResolveAgent("codex-tui/0.180.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.180.0)", "codex-tui", false, "", "")
 	auth := HeaderAuthInput{
 		AccessToken:            "at-img",
@@ -155,7 +155,7 @@ func Test0180SamplingLineageAndImagesHeaders(t *testing.T) {
 
 func Test0180TurnMetadataConvergenceCompactionForkAndMemory(t *testing.T) {
 	nowMs := time.Date(2026, 8, 15, 10, 0, 0, 0, time.UTC).UnixMilli()
-	macAgent := persona.ResolveAgent("", "", false, "", "")
+	macAgent := persona.ResolveAgent(persona.FormatDesktopUserAgent("Mac OS 15.7.1", "arm64", "unknown"), persona.DesktopOriginator, false, "", "")
 	auth := HeaderAuthInput{AccessToken: "at", ChatGPTAccountID: "acct"}
 	forkUUID := makeUUIDv7At(nowMs-50_000, 0x444)
 
@@ -217,7 +217,7 @@ func Test0180TurnMetadataConvergenceCompactionForkAndMemory(t *testing.T) {
 
 func Test0180ScrubbingReplayPassthroughPooledTimestampsAndControls(t *testing.T) {
 	nowMs := time.Date(2026, 8, 15, 10, 0, 0, 0, time.UTC).UnixMilli()
-	macAgent := persona.ResolveAgent("", "", false, "", "")
+	macAgent := persona.ResolveAgent(persona.FormatDesktopUserAgent("Mac OS 15.7.1", "arm64", "unknown"), persona.DesktopOriginator, false, "", "")
 	auth := HeaderAuthInput{AccessToken: "at", ChatGPTAccountID: "acct"}
 
 	// 1. Pooled thread newer than client turn (threadTs > turnTs) NEVER inverts create_time > turnTs;
@@ -489,7 +489,7 @@ func Test0180ConvergencePinnedVersionSamplingIdempotencyRLiteAndSchema(t *testin
 		}],
 		"input": "check endpoint"
 	}`)
-	macAgent := persona.ResolveAgent("", "", false, "", "")
+	macAgent := persona.ResolveAgent(persona.FormatDesktopUserAgent("Mac OS 15.7.1", "arm64", "unknown"), persona.DesktopOriginator, false, "", "")
 	_, objBody, objInfo := shapeTestHTTP(t, 33, 4, "", macAgent, auth, nil, objTCReq, nowMs)
 	gObj := gjson.ParseBytes(objBody)
 	if objInfo.ResponsesLite || !gObj.Get("tools").IsArray() || gObj.Get("tools.#").Int() != 1 ||
@@ -583,7 +583,7 @@ func Test0180RedTeamPinnedLegacyGateToolExposuresRLiteAndJitteredUUIDv7(t *testi
 
 	// 2. [P1-1, P2-3, P2-4] Hosted tools excluded from direct exposure counts; inbound additional_tools folds flat
 	//    function/custom into "functions" namespace and drops malformed namespace sub-tools without fail-open.
-	macAgent := persona.ResolveAgent("", "", false, "", "")
+	macAgent := persona.ResolveAgent(persona.FormatDesktopUserAgent("Mac OS 15.7.1", "arm64", "unknown"), persona.DesktopOriginator, false, "", "")
 	toolReq := []byte(`{
 		"model": "gpt-6.3-astra",
 		"tools": [
