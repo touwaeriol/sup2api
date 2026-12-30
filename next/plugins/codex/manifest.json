@@ -94,7 +94,8 @@
             "x-claude-code-parent-agent-id",
             "x-claude-code-request-class",
             "x-client-request-id",
-            "x-codex-routing-hint"
+            "x-codex-routing-hint",
+            "x-codex-image-turn-id"
           ],
           "accountBoundHeaders": ["x-codex-turn-state"],
           "streamOnly": ["openai.responses"]
@@ -168,7 +169,8 @@
             "x-claude-code-parent-agent-id",
             "x-claude-code-request-class",
             "x-client-request-id",
-            "x-codex-routing-hint"
+            "x-codex-routing-hint",
+            "x-codex-image-turn-id"
           ],
           "accountBoundHeaders": ["x-codex-turn-state"],
           "streamOnly": ["openai.responses"]

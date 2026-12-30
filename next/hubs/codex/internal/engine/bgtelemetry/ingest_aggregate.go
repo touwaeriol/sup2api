@@ -64,6 +64,7 @@ func applyStepToTurnAggregate(
 		agg.SamplingRetryCount = max(agg.SamplingRetryCount, in.wireSt.SamplingRetryCount)
 		agg.WireConfig.HistoryInit = cmp.Or(agg.WireConfig.HistoryInit, in.wireSt.HistoryInit, in.meta.HistoryInit)
 		agg.WireConfig.ForkedFromThreadID = cmp.Or(agg.WireConfig.ForkedFromThreadID, in.wireSt.ForkedFromThreadID)
+		agg.WireConfig.WorkspaceKind = cmp.Or(agg.WireConfig.WorkspaceKind, in.wireSt.WorkspaceKind)
 		agg.WireConfig.ApprovalPolicy = cmp.Or(agg.WireConfig.ApprovalPolicy, in.wireSt.ApprovalPolicy)
 		agg.WireConfig.SandboxMode = cmp.Or(agg.WireConfig.SandboxMode, in.wireSt.SandboxMode)
 		if in.wireSt.SandboxNetworkAccess {
@@ -110,6 +111,7 @@ func applyStepToTurnAggregate(
 			WireConfig: simstate.PendingTurnWireConfig{
 				HistoryInit:           cmp.Or(in.wireSt.HistoryInit, in.meta.HistoryInit),
 				ForkedFromThreadID:    in.wireSt.ForkedFromThreadID,
+				WorkspaceKind:         in.wireSt.WorkspaceKind,
 				ApprovalPolicy:        in.wireSt.ApprovalPolicy,
 				SandboxMode:           in.wireSt.SandboxMode,
 				SandboxNetworkAccess:  in.wireSt.SandboxNetworkAccess,

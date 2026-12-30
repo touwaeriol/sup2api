@@ -72,7 +72,8 @@ func (s *Service) RecordDispatchedTurn(ctx context.Context, in PrepareInput, out
 		rec = &activeTurnRecord{
 			AccountID: in.AccountID, LogicalThreadID: recLogical,
 			FinalThreadID: pm.FinalThreadID, SessionID: pm.FinalSessionID,
-			TurnID: pm.FinalTurnID, RootTurnID: out.PoolDecision.RootTurnID,
+			TurnID: pm.FinalTurnID, WSPendingKey: strings.TrimSpace(in.WSPendingKey),
+			RootTurnID:   out.PoolDecision.RootTurnID,
 			ParentTurnID: parentTurnID, ParentThreadID: parentThrID,
 			Model: strings.TrimSpace(in.Model), MultiAgentVersion: pm.MultiAgentVersion,
 			ServiceTier: strings.TrimSpace(in.ServiceTier), Effort: strings.TrimSpace(in.ReasoningEffort),

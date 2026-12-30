@@ -57,6 +57,7 @@ var PassHeaders = []string{
 	"x-claude-code-request-class",
 	"x-client-request-id",
 	"x-codex-routing-hint",
+	"x-codex-image-turn-id",
 }
 
 // HeaderAuthInput carries the account credentials fields required to construct

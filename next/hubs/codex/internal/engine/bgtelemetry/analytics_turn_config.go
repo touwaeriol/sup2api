@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/persona"
 )
 
 // TurnWireConfig carries 0.180.0 sandbox, approval, history initialization, image count,
@@ -12,6 +14,7 @@ import (
 type TurnWireConfig struct {
 	InitializationMode      string
 	ForkedFromThreadID      string
+	WorkspaceKind           string
 	ApprovalPolicy          string
 	ApprovalsReviewer       string
 	GranularApprovalConfig  *GranularApprovalConfig
@@ -113,6 +116,18 @@ func resolveTurnApprovalAndSandbox(in TurnAnalyticsInput, effSub bool) (
 		approvalsReviewer = "user"
 	}
 	return sandboxPolicy, sandboxNet, approvalPolicy, approvalsReviewer, granularCfg
+}
+
+func resolveTurnWorkspaceKind(in TurnAnalyticsInput, effSub bool) *string {
+	if effSub || strings.EqualFold(strings.TrimSpace(in.RequestKind), "thread_title") ||
+		strings.EqualFold(strings.TrimSpace(in.ThreadSource), "thread_title") ||
+		strings.EqualFold(strings.TrimSpace(in.ThreadSource), "guardian_review") {
+		return nil
+	}
+	if wk := strings.ToLower(strings.TrimSpace(in.WorkspaceKind)); wk == "project" || wk == "projectless" {
+		return &wk
+	}
+	return persona.ResolveAnalyticsWorkspaceKind(in.Persona, effSub, in.RequestKind, in.ThreadSource)
 }
 
 func resolveUsageLimitWindowMinutes(in TurnAnalyticsInput, obs BridgeWireObservation, errKindPtr *string) *int {

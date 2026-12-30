@@ -182,6 +182,16 @@ func (o BridgeWireObservation) IsWSUpgradeRequired() bool {
 		strings.EqualFold(o.Transport, "ws") && o.Status == http.StatusUpgradeRequired
 }
 
+// IsWSHandshakeFailure reports whether the observation is a WebSocket dial or HTTP upgrade failure
+// that never completed a 101 Switching Protocols handshake (0 response.create frames exchanged).
+func (o BridgeWireObservation) IsWSHandshakeFailure() bool {
+	return strings.EqualFold(o.Transport, "ws") &&
+		o.Status != http.StatusSwitchingProtocols &&
+		strings.TrimSpace(o.ResponseID) == "" &&
+		strings.TrimSpace(o.CompletedStatus) != "completed" &&
+		strings.TrimSpace(o.CompletedStatus) != "incomplete"
+}
+
 // IsUnauthorized reports whether the observation carries an HTTP 401 status or error status.
 func (o BridgeWireObservation) IsUnauthorized() bool {
 	return o.Status == http.StatusUnauthorized || (o.HTTPErrorStatus != nil && *o.HTTPErrorStatus == http.StatusUnauthorized)

@@ -59,7 +59,7 @@ func (p *Plugin) BuildUpstream(ctx context.Context, in *pluginv1.ExecuteRequest)
 		u = pluginsdk.NewUpstream(http.MethodGet, pluginsdk.WebSocketURL(hubBase+hubResponsesPath))
 		subhubclient.ApplyInboundPassHeaders(persona.HubIdentity, u, in.GetInboundHeaders())
 		if gjson.ParseBytes(in.GetBody()).IsObject() {
-			u.DefaultHeader(HeaderHubWSInit, encodeWSInitHeader(bodyBytes, root, effModel))
+			u.DefaultHeader(HeaderHubWSInit, encodeWSInitHeader(bodyBytes, root, effModel, in.GetInboundHeaders()))
 		}
 	case ProtocolImages:
 		targetPath := hubImagesGenerationsPath

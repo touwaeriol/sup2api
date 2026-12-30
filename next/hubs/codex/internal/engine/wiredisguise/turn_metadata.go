@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"strings"
 
+	"github.com/tidwall/gjson"
+
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/codexprim"
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/persona"
 )
@@ -293,10 +295,13 @@ func mergeTurnMetadataMap(
 	autoReview := applyTurnMetadataAgentAndFlags(m, ids, subagent, saltedParentThread, model, reasoningEffort, reqKind, effSandboxMode, prewarm, isGuardian, isSubagentTurn)
 	approvalPolicy, netAccess := resolveConvergedApprovalAndNetwork(effSandboxMode, isGuardian)
 
+	headerJSON := fitTurnMetadataASCII(m, false, effSandbox)
+	bodyJSON := fitTurnMetadataASCII(m, true, effSandbox)
 	return turnMetaResolved{
-		HeaderJSON:         fitTurnMetadataASCII(m, false, effSandbox),
-		BodyJSON:           fitTurnMetadataASCII(m, true, effSandbox),
+		HeaderJSON:         headerJSON,
+		BodyJSON:           bodyJSON,
 		RequestKind:        reqKind,
+		WorkspaceKind:      strings.TrimSpace(gjson.Get(bodyJSON, "workspace_kind").Str),
 		SandboxMode:        effSandboxMode,
 		ApprovalPolicy:     approvalPolicy,
 		SandboxNetwork:     netAccess,

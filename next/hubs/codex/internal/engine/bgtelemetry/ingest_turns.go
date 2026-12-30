@@ -138,7 +138,7 @@ func (p *IngestPool) recordConfirmedWSConnect(
 	if connOK && !hasDur {
 		return
 	}
-	emitCnt, emitDur := p.turns.ClaimWSConnectEmission(obs.AccountID, turnID, rec, hasDur, nowMs)
+	emitCnt, emitDur := p.turns.ClaimWSConnectEmissionForObs(obs.AccountID, obs, turnID, rec, hasDur, nowMs)
 	if !emitCnt && !emitDur {
 		return
 	}
@@ -285,12 +285,18 @@ func (p *IngestPool) ingestTurnDone(ctx context.Context, obs BridgeWireObservati
 	p.applyTurnTransportState(ctx, obs, isChatGPT, failed, metaThreadID, effectiveThreadID, now)
 	p.observeWhamQuotaPairing(ctx, obs, now)
 	if isUntrackedTestObs(obs, rec) || isNonTurnObsRequestKind(obs.RequestKind) {
+		if isWS426 && (turnID == "" || (rec != nil && rec.IsPrewarm)) {
+			p.turns.ConsumePrewarmRecord(obs.AccountID, metaThreadID, effectiveThreadID, rec)
+		}
 		return
 	}
 	if isWS426 {
 		p.applyObsModelsETag(ctx, obs, isChatGPT, now)
 		p.maybeRecordConfirmedWSObs(obs, rec, simstate.ThreadMeta{}, turnID, true, now)
 		p.maybeRecordWSFallbackToHTTP(obs, rec, metaThreadID, now)
+		if turnID == "" || (rec != nil && rec.IsPrewarm) {
+			p.turns.ConsumePrewarmRecord(obs.AccountID, metaThreadID, effectiveThreadID, rec)
+		}
 		return
 	}
 	p.maybeRecordWSFallbackToHTTP(obs, rec, metaThreadID, now)
@@ -326,7 +332,7 @@ func (p *IngestPool) ingestTurnDone(ctx context.Context, obs BridgeWireObservati
 	if isAux {
 		hasMeta = false
 	}
-	p.maybeRecordConfirmedWSObs(obs, rec, meta, turnID, false, now)
+	p.maybeRecordConfirmedWSObs(obs, rec, meta, turnID, obs.IsWSHandshakeFailure(), now)
 
 	// Pre-first-frame abort (Status == 0) with zero registered turn state or PendingTurn is ignored;
 	// registered in-flight turns settle cleanly through completeTurnTelemetry (after ensuring thread_initialized).

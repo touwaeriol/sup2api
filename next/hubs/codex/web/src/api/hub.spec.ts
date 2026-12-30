@@ -179,7 +179,7 @@ describe('hub settings normalization and serialization', () => {
   })
 
   it('covers exactly the fields of the server SettingsRules', async () => {
-    const goSource = readFileSync(resolve(process.cwd(), '../internal/engine/persona/agent.go'), 'utf8')
+    const goSource = readFileSync(resolve(process.cwd(), '../internal/engine/persona/settings.go'), 'utf8')
     const rules = /var SettingsRules = fieldcheck\.Fields\{\n([\s\S]*?)\n\}/.exec(goSource)?.[1] ?? ''
     const serverFields = [...rules.matchAll(/^\s*"(\w+)":/gm)].map((m) => m[1]).sort()
     expect(serverFields).toHaveLength(15)

@@ -26,6 +26,7 @@ type SyncActiveTurnWireInput struct {
 	AuxHelper            bool
 	IncrementalTools     bool
 	NumInputImages       int
+	WorkspaceKind        string
 	ApprovalPolicy       string
 	SandboxMode          string
 	SandboxNetworkAccess bool

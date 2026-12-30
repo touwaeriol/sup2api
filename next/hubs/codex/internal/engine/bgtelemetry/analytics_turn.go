@@ -172,7 +172,7 @@ func BuildTurnEventsPayload(in TurnAnalyticsInput, obs BridgeWireObservation) ([
 	tokCounts, compCachedTok, compWriteTok := buildTurnTokenUsage(obs.Usage)
 
 	triggerPtr := persona.ResolveAnalyticsTurnTrigger(in.Persona, effSub, in.RequestKind, in.ThreadSource)
-	workspaceKindPtr := persona.ResolveAnalyticsWorkspaceKind(in.Persona, effSub, in.RequestKind, in.ThreadSource)
+	workspaceKindPtr := resolveTurnWorkspaceKind(in, effSub)
 	sandboxPolicy, sandboxNet, approvalPolicy, approvalsReviewer, granularCfg := resolveTurnApprovalAndSandbox(in, effSub)
 	collabMode := "default"
 	initMode := normalizeThreadInitializationMode(in.InitializationMode, in.ForkedFromThreadID)

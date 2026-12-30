@@ -1,12 +1,18 @@
 package codex
 
 import (
+	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/tidwall/gjson"
+
+	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
+	"github.com/Sub2API-Devs/sup2api/next/sdk/manifest"
 )
 
 // The hub judges the tier from the seed before it dials the upstream, so a value
@@ -18,7 +24,7 @@ func TestWSInitSeedKeepsServiceTier(t *testing.T) {
 		if tier != "" {
 			body = fmt.Sprintf(`{"type":"response.create","input":"hi","service_tier":%s}`, tier)
 		}
-		raw, err := base64.RawURLEncoding.DecodeString(encodeWSInitHeader([]byte(body), gjson.Parse(body), model))
+		raw, err := base64.RawURLEncoding.DecodeString(encodeWSInitHeader([]byte(body), gjson.Parse(body), model, nil))
 		if err != nil || len(raw) > maxWSSeedJSONBytes || !gjson.ValidBytes(raw) {
 			t.Fatalf("seed of tier %.40s: %d bytes, err %v: %s", tier, len(raw), err, raw)
 		}
@@ -86,7 +92,7 @@ func TestWSInitSkipsAndStripsAlignedSyntheticContextBlocks(t *testing.T) {
 		]
 	}`
 
-	encoded := encodeWSInitHeader([]byte(body), gjson.Parse(body), "gpt-6.3-astra")
+	encoded := encodeWSInitHeader([]byte(body), gjson.Parse(body), "gpt-6.3-astra", nil)
 	raw, err := base64.RawURLEncoding.DecodeString(encoded)
 	if err != nil || len(raw) > maxWSSeedJSONBytes || !gjson.ValidBytes(raw) {
 		t.Fatalf("ws-init seed invalid or over %dB: len=%d err=%v raw=%s", maxWSSeedJSONBytes, len(raw), err, raw)
@@ -98,5 +104,178 @@ func TestWSInitSkipsAndStripsAlignedSyntheticContextBlocks(t *testing.T) {
 	turns := doc.Get("user_turn_texts").Array()
 	if len(turns) != 2 || turns[0].Str != "Fix the sticky routing bug in gateway" || turns[1].Str != "Run all unit tests" {
 		t.Fatalf("user_turn_texts = %v, want exact 2 real user prompts; full seed=%s", turns, raw)
+	}
+}
+
+func TestImageTurnIDPassHeaderForwardedAcrossGatewayAndBuildUpstream(t *testing.T) {
+	if !slices.Contains(PassHeaders, "x-codex-image-turn-id") {
+		t.Fatalf("PassHeaders missing x-codex-image-turn-id: %v", PassHeaders)
+	}
+	var m manifest.Manifest
+	if err := json.Unmarshal(testManifest, &m); err != nil {
+		t.Fatalf("unmarshal manifest.json: %v", err)
+	}
+	for _, at := range m.AccountTypes {
+		clientHdrs := at.Platforms[0].ClientHeaders(nil)
+		if !slices.Contains(clientHdrs, "x-codex-image-turn-id") {
+			t.Fatalf("accountType %s ClientHeaders missing x-codex-image-turn-id: %v", at.ID, clientHdrs)
+		}
+	}
+
+	p := newTestPlugin(defaultHubURL)
+	turnID := "01970000-0000-7000-8000-000000009999"
+	inbound := map[string]string{
+		"X-Codex-Image-Turn-Id": turnID,
+		"X-Codex-Turn-Metadata": `{"thread_id":"01970000-0000-7000-8000-000000001111","turn_id":"` + turnID + `"}`,
+	}
+	for _, acctType := range []string{TypeOAuth, TypeDevice} {
+		for _, ep := range []string{"images_generations", "images_edits"} {
+			up, err := p.BuildUpstream(context.Background(), &pluginv1.ExecuteRequest{
+				Account: account(acctType, deviceCreds),
+				Meta: &pluginv1.RequestMeta{
+					RequestId:        "req-img-1",
+					Protocol:         ProtocolImages,
+					ClientProtocol:   ProtocolImages,
+					Endpoint:         ep,
+					UpstreamEndpoint: ep,
+					Model:            DefaultImageModel,
+					UserId:           11,
+					ApiKeyId:         22,
+				},
+				InboundHeaders: inbound,
+				Body:           []byte(`{"model":"gpt-image-2","prompt":"draw a cat"}`),
+			})
+			if err != nil {
+				t.Fatalf("BuildUpstream(%s, %s): %v", acctType, ep, err)
+			}
+			if got := up.GetDefaultHeaders()["x-codex-image-turn-id"]; got != turnID {
+				t.Fatalf("BuildUpstream(%s, %s) defaultHeaders[x-codex-image-turn-id] = %q, want %q (defaultHeaders=%v)",
+					acctType, ep, got, turnID, up.GetDefaultHeaders())
+			}
+		}
+	}
+}
+
+func TestWSInitClaudeSubagentParityWithWireDisguise(t *testing.T) {
+	p := newTestPlugin(defaultHubURL)
+	hugePad := strings.Repeat(" padding-text", 350) // forces marshalBoundedWSInitSeed sample truncation
+
+	decodeSeedFromWSBuild := func(t *testing.T, hdrs map[string]string, body string) gjson.Result {
+		t.Helper()
+		up, err := p.BuildUpstream(context.Background(), &pluginv1.ExecuteRequest{
+			Account: account(TypeOAuth, deviceCreds),
+			Meta: &pluginv1.RequestMeta{
+				RequestId:      "req-ws-sub",
+				Protocol:       ProtocolResponsesWS,
+				ClientProtocol: ProtocolResponsesWS,
+				Endpoint:       "responses_websocket",
+				Model:          "gpt-6.3-astra",
+				UserId:         11,
+				ApiKeyId:       22,
+			},
+			InboundHeaders: hdrs,
+			Body:           []byte(body),
+		})
+		if err != nil {
+			t.Fatalf("BuildUpstream(ws): %v", err)
+		}
+		enc := up.GetDefaultHeaders()[HeaderHubWSInit]
+		raw, err := base64.RawURLEncoding.DecodeString(enc)
+		if err != nil || len(raw) > maxWSSeedJSONBytes || !gjson.ValidBytes(raw) {
+			t.Fatalf("invalid WS-Init header (len=%d err=%v): %s", len(raw), err, raw)
+		}
+		return gjson.ParseBytes(raw)
+	}
+
+	cases := []struct {
+		name string
+		hdrs map[string]string
+		body string
+		want bool
+	}{
+		{
+			name: "prompt_signature_after_96B_with_TodoWrite_and_Task_tools",
+			hdrs: map[string]string{"x-claude-code-session-id": "550e8400-e29b-41d4-a716-446655440000"},
+			body: `{
+				"type": "response.create",
+				"model": "gpt-6.3-astra",
+				"instructions": "Follow general coding guidelines carefully across all files in this workspace before answering. You are a codebase exploration specialist.` + hugePad + `",
+				"tools": [{"type":"function","name":"Read"},{"type":"function","name":"TodoWrite"},{"type":"function","name":"Task"}],
+				"input": [{"role":"user","content":"audit repository` + hugePad + `"}]
+			}`,
+			want: true,
+		},
+		{
+			name: "new_coding_agent_signature_with_no_tools",
+			hdrs: map[string]string{"x-claude-code-session-id": "550e8400-e29b-41d4-a716-446655440000"},
+			body: `{
+				"type": "response.create",
+				"model": "gpt-6.3-astra",
+				"instructions": "You are an agent for the coding agent. Summarize findings.",
+				"input": [{"role":"user","content":"check module layout"}]
+			}`,
+			want: true,
+		},
+		{
+			name: "inbound_request_class_subagent_with_custom_prompt_and_TodoWrite",
+			hdrs: map[string]string{
+				"x-claude-code-session-id":    "550e8400-e29b-41d4-a716-446655440000",
+				"X-Claude-Code-Request-Class": "subagent",
+			},
+			body: `{
+				"type": "response.create",
+				"model": "gpt-6.3-astra",
+				"instructions": "Custom .claude/agents/reviewer.md prompt without built-in phrase.` + hugePad + `",
+				"tools": [{"type":"function","name":"TodoWrite"},{"type":"function","name":"Task"}],
+				"input": [{"role":"user","content":"review diff` + hugePad + `"}]
+			}`,
+			want: true,
+		},
+		{
+			name: "inbound_parent_agent_id_header",
+			hdrs: map[string]string{
+				"x-claude-code-session-id":      "550e8400-e29b-41d4-a716-446655440000",
+				"X-Claude-Code-Parent-Agent-Id": "agent-worker-42",
+			},
+			body: `{
+				"type": "response.create",
+				"model": "gpt-6.3-astra",
+				"tools": [{"type":"function","name":"TodoWrite"}],
+				"input": [{"role":"user","content":"run worker"}]
+			}`,
+			want: true,
+		},
+		{
+			name: "inbound_parent_session_id_header",
+			hdrs: map[string]string{
+				"X-Claude-Code-Parent-Session-Id": "11111111-2222-4333-8444-555555555555",
+			},
+			body: `{"type":"response.create","model":"gpt-6.3-astra","input":"worker step"}`,
+			want: true,
+		},
+		{
+			name: "inbound_request_class_main_overrides_prompt_mention",
+			hdrs: map[string]string{
+				"x-claude-code-session-id":    "550e8400-e29b-41d4-a716-446655440000",
+				"x-claude-code-request-class": "main",
+			},
+			body: `{
+				"type": "response.create",
+				"model": "gpt-6.3-astra",
+				"instructions": "Main session note mentioning running as a subagent in docs.",
+				"tools": [{"type":"function","name":"Bash"}],
+				"input": [{"role":"user","content":"implement feature"}]
+			}`,
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := decodeSeedFromWSBuild(t, tc.hdrs, tc.body)
+			if got := doc.Get("claude_task_subagent").Bool(); got != tc.want {
+				t.Fatalf("claude_task_subagent = %v, want %v; seed=%s", got, tc.want, doc.Raw)
+			}
+		})
 	}
 }

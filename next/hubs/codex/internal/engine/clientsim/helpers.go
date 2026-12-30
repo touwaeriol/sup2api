@@ -199,6 +199,7 @@ func syncDispatchedTurnFields(
 		AuxHelper:            prepMeta.AuxHelper,
 		IncrementalTools:     info.ResponsesLite,
 		NumInputImages:       max(info.NumInputImages, env.NumInputImages),
+		WorkspaceKind:        info.WorkspaceKind,
 		ApprovalPolicy:       info.ApprovalPolicy,
 		SandboxMode:          info.SandboxMode,
 		SandboxNetworkAccess: info.SandboxNetworkAccess,

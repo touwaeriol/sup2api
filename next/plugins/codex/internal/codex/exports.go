@@ -73,6 +73,7 @@ var PassHeaders = []string{
 	"x-claude-code-request-class",
 	"x-client-request-id",
 	"x-codex-routing-hint",
+	"x-codex-image-turn-id",
 }
 
 // HubIdentity is what the shared hub client knows codex-hub by.

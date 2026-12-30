@@ -348,6 +348,7 @@ func buildSupersededTurnAnalytics(accountID int64, threadID string, agg *simstat
 		TurnWireConfig: TurnWireConfig{
 			InitializationMode:    agg.WireConfig.HistoryInit,
 			ForkedFromThreadID:    agg.WireConfig.ForkedFromThreadID,
+			WorkspaceKind:         agg.WireConfig.WorkspaceKind,
 			ApprovalPolicy:        agg.WireConfig.ApprovalPolicy,
 			SandboxMode:           agg.WireConfig.SandboxMode,
 			SandboxNetworkAccess:  agg.WireConfig.SandboxNetworkAccess,

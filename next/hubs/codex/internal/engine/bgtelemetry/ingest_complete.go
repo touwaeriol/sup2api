@@ -87,11 +87,12 @@ func (p *IngestPool) completeTurnTelemetry(
 	if telemetryOn && !isPrewarm && !isMemStage1 && !isUntrackedAux && !failed {
 		p.auth.TouchClientLastActive(ctx, obs.AccountID, nowMs)
 	}
+	wsConnRecorded := p.turns.HasWSConnectRecorded(obs.AccountID, obs, effTurnID, rec)
 	// [MF-06 & MF-01] Suppress orphaned codex_turn_event for ALL untracked auxiliary helpers (whether HTTP 200 or failed),
 	// while closing the analytics loop for memory_consolidation subagent threads and telemetry-enabled probes/tests.
 	if isPrewarm || effTurnID == "" || isMemStage1 || isUntrackedAux {
 		if telemetryOn {
-			p.recordUntrackedTurn(obs, per, sm, isPrewarm, now)
+			p.recordUntrackedTurn(obs, per, sm, isPrewarm, wsConnRecorded, now)
 		}
 		if hasMeta {
 			_ = p.syncThreadMetaObsCASWithInitial(ctx, obs.AccountID, metaThreadID, obs, failed, rollbackFirst, metaKnown, rawMeta, nowMs)
@@ -104,7 +105,7 @@ func (p *IngestPool) completeTurnTelemetry(
 	if wsDisconnect && p.turns.HasOtherActiveAttempt(obs.AccountID, metaThreadID, effectiveThreadID, effTurnID) {
 		p.turns.AddSamplingRetry(obs.AccountID, effTurnID, 1, nowMs)
 		if telemetryOn {
-			p.recordUntrackedTurn(obs, per, sm, isPrewarm, now)
+			p.recordUntrackedTurn(obs, per, sm, isPrewarm, wsConnRecorded, now)
 		}
 		auth.zero()
 		return
@@ -146,7 +147,7 @@ func (p *IngestPool) completeTurnTelemetry(
 
 	completedMs := max(nowMs, finalAgg.StartedAtMs)
 	if telemetryOn {
-		p.recordCompletedTurnOTLPMetrics(obs, rec, per, &finalAgg, isPrewarm, isFirstStep, emitTTFT, emitTTFM, !holdPending, failed, wireSt.wsConnectRecorded, completedMs, now)
+		p.recordCompletedTurnOTLPMetrics(obs, rec, per, &finalAgg, isPrewarm, isFirstStep, emitTTFT, emitTTFM, !holdPending, failed, wireSt.wsConnectRecorded || wsConnRecorded, completedMs, now)
 	}
 	if holdPending || !telemetryOn || auth.AccessToken == "" {
 		auth.zero()
@@ -197,10 +198,14 @@ func isRetryableWSDisconnectObs(obs BridgeWireObservation, failed bool) bool {
 }
 
 // recordUntrackedTurn counts a turn that belongs to no thread the client would report: prewarms, probes, memory work.
-func (p *IngestPool) recordUntrackedTurn(obs BridgeWireObservation, per persona.Persona, sm resolvedObsSessionMeta, isPrewarm bool, now time.Time) {
+func (p *IngestPool) recordUntrackedTurn(obs BridgeWireObservation, per persona.Persona, sm resolvedObsSessionMeta, isPrewarm, skipWSConnect bool, now time.Time) {
 	totTools := reportableObsToolTotal(obs)
+	failed := obs.IsUpstreamFailure()
+	st := strings.ToLower(strings.TrimSpace(obs.CompletedStatus))
+	isFinal := failed || st == "incomplete" || st == "interrupted" || !obs.HasPendingToolCalls
+	emitTTFM := obs.TTFMMs != nil && *obs.TTFMMs > 0
 	p.shards.Record(obs.AccountID, now, func(sh *OtelMinuteShard) {
-		sh.RecordTurnMetricsForSession(per, sm.model, sm.sessSrc, isPrewarm, obs, nil, totTools, now.UnixNano())
+		sh.RecordTurnStepMetricsWithExtras(per, sm.model, sm.sessSrc, isPrewarm, obs, true, true, emitTTFM, isFinal, nil, totTools, 0, skipWSConnect, now.UnixNano())
 	})
 }
 
@@ -227,6 +232,7 @@ func buildCompletedTurnPayload(
 		TurnWireConfig: TurnWireConfig{
 			InitializationMode:    cmp.Or(finalAgg.WireConfig.HistoryInit, wireSt.HistoryInit, meta.HistoryInit),
 			ForkedFromThreadID:    cmp.Or(finalAgg.WireConfig.ForkedFromThreadID, wireSt.ForkedFromThreadID),
+			WorkspaceKind:         cmp.Or(finalAgg.WireConfig.WorkspaceKind, wireSt.WorkspaceKind),
 			ApprovalPolicy:        cmp.Or(finalAgg.WireConfig.ApprovalPolicy, wireSt.ApprovalPolicy),
 			SandboxMode:           cmp.Or(finalAgg.WireConfig.SandboxMode, wireSt.SandboxMode),
 			SandboxNetworkAccess:  finalAgg.WireConfig.SandboxNetworkAccess || wireSt.SandboxNetworkAccess,

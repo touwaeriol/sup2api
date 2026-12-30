@@ -11,6 +11,7 @@ import (
 
 type activeTurnWireState struct {
 	NumInputImages        int
+	WorkspaceKind         string
 	ApprovalPolicy        string
 	SandboxMode           string
 	SandboxNetworkAccess  bool
@@ -33,6 +34,7 @@ type activeTurnWireState struct {
 
 func (w *activeTurnWireState) mergeFrom(src activeTurnWireState) {
 	w.NumInputImages = max(w.NumInputImages, src.NumInputImages)
+	w.WorkspaceKind = cmp.Or(src.WorkspaceKind, w.WorkspaceKind)
 	w.ApprovalPolicy = cmp.Or(src.ApprovalPolicy, w.ApprovalPolicy)
 	w.SandboxMode = cmp.Or(src.SandboxMode, w.SandboxMode)
 	if src.SandboxNetworkAccess {
@@ -88,6 +90,7 @@ func (s *TurnRecordStore) SyncWireFields(
 	defer s.mu.Unlock()
 	ws := activeTurnWireState{
 		NumInputImages:       max(in.NumInputImages, 0),
+		WorkspaceKind:        strings.TrimSpace(in.WorkspaceKind),
 		ApprovalPolicy:       strings.TrimSpace(in.ApprovalPolicy),
 		SandboxMode:          strings.TrimSpace(in.SandboxMode),
 		SandboxNetworkAccess: in.SandboxNetworkAccess,
