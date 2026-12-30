@@ -1,7 +1,6 @@
 package codex
 
 import (
-	"encoding/json"
 	"strings"
 	"unicode/utf8"
 
@@ -11,18 +10,67 @@ import (
 const (
 	systemReminderOpen  = "<system-reminder>"
 	systemReminderClose = "</system-reminder>"
+	agentsMDHeader      = "# AGENTS.md instructions"
+	instructionsOpen    = "<INSTRUCTIONS>"
+	instructionsClose   = "</INSTRUCTIONS>"
 )
+
+var syntheticDelimitedPairs = [...][2]string{
+	{"<local-command-caveat>", "</local-command-caveat>"},
+	{"<context_note>", "</context_note>"},
+	{"<environment_context>", "</environment_context>"},
+	{"<environment_context ", "</environment_context>"},
+	{"<time_reminder>", "</time_reminder>"},
+	{"<current_time_reminder>", "</current_time_reminder>"},
+	{"<current_time_unavailable>", "</current_time_unavailable>"},
+	{"<permissions instructions>", "</permissions instructions>"},
+	{"<collaboration_mode>", "</collaboration_mode>"},
+	{"<turn_aborted>", "</turn_aborted>"},
+	{"<skill>", "</skill>"},
+	{"<skills_instructions>", "</skills_instructions>"},
+	{"<plugins_instructions>", "</plugins_instructions>"},
+	{"<app-context>", "</app-context>"},
+	{"<app-context ", "</app-context>"},
+	{"<apps_instructions>", "</apps_instructions>"},
+	{"<realtime_conversation>", "</realtime_conversation>"},
+	{"<realtime_conversation ", "</realtime_conversation>"},
+	{"<subagent_notification>", "</subagent_notification>"},
+	{"<user_shell_command>", "</user_shell_command>"},
+	{"<budget_reminder>", "</budget_reminder>"},
+	{"<rollout_budget>", "</rollout_budget>"},
+	{"<context_window_reminder>", "</context_window_reminder>"},
+	{"<context_window>", "</context_window>"},
+	{agentsMDHeader, instructionsClose},
+	{instructionsOpen, instructionsClose},
+}
 
 var syntheticUserBlockPrefixes = [...]string{
 	"<environment_context>",
 	"<environment_context ",
-	"# AGENTS.md instructions",
+	agentsMDHeader,
+	instructionsOpen,
 	"<permissions instructions>",
 	"<collaboration_mode>",
+	"<skill>",
+	"<skills_instructions>",
+	"<plugins_instructions>",
 	"<app-context>",
 	"<app-context ",
+	"<apps_instructions>",
+	"<realtime_conversation>",
+	"<realtime_conversation ",
 	"<turn_aborted>",
 	"<subagent_notification>",
+	"<user_shell_command>",
+	"<budget_reminder>",
+	"<rollout_budget>",
+	"<context_window_reminder>",
+	"<context_window>",
+	"<time_reminder>",
+	"<current_time_reminder>",
+	"<current_time_unavailable>",
+	"<local-command-caveat>",
+	"<context_note>",
 }
 
 func isSyntheticUserContextBlock(s string) bool {
@@ -30,12 +78,59 @@ func isSyntheticUserContextBlock(s string) bool {
 	if trimmed == "" {
 		return false
 	}
+	if isWSMediaWrapperText(trimmed) {
+		return true
+	}
 	for _, prefix := range syntheticUserBlockPrefixes {
 		if strings.HasPrefix(trimmed, prefix) {
 			return true
 		}
 	}
 	return false
+}
+
+func isWSMediaWrapperText(trimmed string) bool {
+	if trimmed == "<image>" || trimmed == "</image>" || trimmed == "<audio>" || trimmed == "</audio>" {
+		return true
+	}
+	return (strings.HasPrefix(trimmed, "<image name=") || strings.HasPrefix(trimmed, "<audio name=")) &&
+		strings.HasSuffix(trimmed, ">") && !strings.Contains(trimmed, "\n")
+}
+
+func stripDelimitedSpan(s, openTag, closeTag string) string {
+	if !strings.Contains(s, openTag) {
+		return s
+	}
+	var sb strings.Builder
+	rest := s
+	for {
+		start := strings.Index(rest, openTag)
+		if start < 0 {
+			sb.WriteString(rest)
+			break
+		}
+		sb.WriteString(rest[:start])
+		afterOpen := rest[start+len(openTag):]
+		end := strings.Index(afterOpen, closeTag)
+		if end < 0 {
+			sb.WriteString(rest[start:])
+			break
+		}
+		rest = afterOpen[end+len(closeTag):]
+	}
+	return sb.String()
+}
+
+func cleanWSUserText(raw string) string {
+	s := stripSystemReminders(raw)
+	for _, pair := range syntheticDelimitedPairs {
+		s = stripDelimitedSpan(s, pair[0], pair[1])
+	}
+	cleaned := strings.TrimSpace(s)
+	if cleaned == "" || isSyntheticUserContextBlock(cleaned) {
+		return ""
+	}
+	return cleaned
 }
 
 func stripSystemReminders(s string) string {
@@ -72,8 +167,8 @@ func indexCaseInsensitive(s, needleLower string) int {
 
 func extractCleanUserTurnSample(content gjson.Result) string {
 	if content.Type == gjson.String {
-		cleaned := strings.TrimSpace(stripSystemReminders(content.Str))
-		if cleaned == "" || isSyntheticUserContextBlock(cleaned) {
+		cleaned := cleanWSUserText(content.Str)
+		if cleaned == "" {
 			return ""
 		}
 		return utf8Prefix(cleaned, maxWSSampleBytes)
@@ -87,8 +182,8 @@ func extractCleanUserTurnSample(content gjson.Result) string {
 		if raw == "" {
 			continue
 		}
-		cleaned := strings.TrimSpace(stripSystemReminders(raw))
-		if cleaned == "" || isSyntheticUserContextBlock(cleaned) {
+		cleaned := cleanWSUserText(raw)
+		if cleaned == "" {
 			continue
 		}
 		if sb.Len() > 0 {
@@ -148,153 +243,4 @@ func utf8Prefix(s string, maxBytes int) string {
 		maxBytes--
 	}
 	return s[:maxBytes]
-}
-
-func scrubWSClientMetadata(cm gjson.Result) json.RawMessage {
-	if !cm.IsObject() {
-		return nil
-	}
-	var m map[string]any
-	if err := json.Unmarshal([]byte(cm.Raw), &m); err != nil || len(m) == 0 {
-		return nil
-	}
-	for k, v := range m {
-		if strings.EqualFold(k, "x-codex-turn-metadata") {
-			m[k] = scrubTurnMetadataValue(v, false)
-		}
-	}
-	if b, err := json.Marshal(m); err == nil && len(b) <= maxWSClientMetaBytes {
-		return json.RawMessage(b)
-	}
-	return slimWSClientMetadata(m)
-}
-
-func scrubTurnMetadataValue(v any, compactOnly bool) any {
-	s, ok := v.(string)
-	if !ok {
-		if obj, isObj := v.(map[string]any); isObj {
-			return scrubTurnMetadataMap(obj, compactOnly)
-		}
-		return v
-	}
-	var tm map[string]any
-	if err := json.Unmarshal([]byte(s), &tm); err != nil || tm == nil {
-		return s
-	}
-	cleaned := scrubTurnMetadataMap(tm, compactOnly)
-	b, err := json.Marshal(cleaned)
-	if err != nil {
-		return s
-	}
-	return string(b)
-}
-
-func scrubTurnMetadataMap(tm map[string]any, compactOnly bool) map[string]any {
-	delete(tm, "workspaces")
-	delete(tm, "tool_namespaces_info")
-	if !compactOnly {
-		return tm
-	}
-	slim := make(map[string]any, 4)
-	for _, k := range []string{"turn_id", "session_id", "thread_id", "sandbox"} {
-		if val, ok := tm[k]; ok {
-			slim[k] = val
-		}
-	}
-	return slim
-}
-
-func slimWSClientMetadata(m map[string]any) json.RawMessage {
-	slim := make(map[string]any, 4)
-	for k, v := range m {
-		if strings.EqualFold(k, "x-codex-turn-metadata") {
-			slim[k] = scrubTurnMetadataValue(v, true)
-			continue
-		}
-		if s, ok := v.(string); ok && len(k)+len(s) <= 256 {
-			slim[k] = s
-		}
-	}
-	if len(slim) == 0 {
-		return nil
-	}
-	b, err := json.Marshal(slim)
-	if err != nil || len(b) > maxWSClientMetaBytes {
-		return nil
-	}
-	return json.RawMessage(b)
-}
-
-func tryMarshalBoundedSeed(seed *wsInitSeed) ([]byte, bool) {
-	raw, err := json.Marshal(seed)
-	if err != nil || len(raw) > maxWSSeedJSONBytes {
-		return nil, false
-	}
-	return raw, true
-}
-
-func trimWSSeedSamples(seed *wsInitSeed, limit int) {
-	for i := range seed.LeadingAnchorItems {
-		seed.LeadingAnchorItems[i].Text = utf8Prefix(seed.LeadingAnchorItems[i].Text, limit)
-	}
-	for i := range seed.UserTurnTexts {
-		seed.UserTurnTexts[i] = utf8Prefix(seed.UserTurnTexts[i], limit)
-	}
-	seed.InstructionsSample = utf8Prefix(seed.InstructionsSample, limit)
-	seed.FirstUserSample = utf8Prefix(seed.FirstUserSample, limit)
-}
-
-func capUserTurnTexts(turns []string, maxCount int) []string {
-	n := len(turns)
-	if n <= maxCount || maxCount <= 0 {
-		return turns
-	}
-	if maxCount == 2 {
-		return []string{turns[0], turns[n-1]}
-	}
-	half := maxCount / 2
-	out := make([]string, 0, maxCount)
-	out = append(out, turns[:half]...)
-	out = append(out, turns[n-(maxCount-half):]...)
-	return out
-}
-
-func compactWSClientMetadata(raw json.RawMessage) json.RawMessage {
-	if len(raw) == 0 {
-		return nil
-	}
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil || len(m) == 0 {
-		return nil
-	}
-	out := make(map[string]any, 1)
-	for k, v := range m {
-		if strings.EqualFold(k, "x-codex-turn-metadata") {
-			out[k] = scrubTurnMetadataValue(v, true)
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	b, err := json.Marshal(out)
-	if err != nil || len(b) > 384 {
-		return nil
-	}
-	return json.RawMessage(b)
-}
-
-func shrinkWSSeedScalarsToFloor(seed *wsInitSeed) {
-	seed.LeadingAnchorItems = nil
-	seed.UserTurnTexts = nil
-	seed.ClientMetadata = nil
-	seed.Conversation = nil
-	seed.Reasoning = nil
-	seed.Metadata = nil
-	seed.InstructionsSample = utf8Prefix(seed.InstructionsSample, 64)
-	seed.FirstUserSample = utf8Prefix(seed.FirstUserSample, 64)
-	seed.PromptCacheKey = utf8Prefix(seed.PromptCacheKey, 64)
-	seed.PreviousResponseID = utf8Prefix(seed.PreviousResponseID, 64)
-	seed.ConversationID = utf8Prefix(seed.ConversationID, 64)
-	seed.User = utf8Prefix(seed.User, 64)
-	seed.MetadataUserID = utf8Prefix(seed.MetadataUserID, 64)
 }

@@ -206,8 +206,8 @@ func extractWSTurnInputSamples(in gjson.Result, bodyBytes []byte) (*bool, []wsAn
 	if in.Type == gjson.String {
 		rawTrimmed := strings.TrimSpace(in.Str)
 		has := rawTrimmed != ""
-		cleaned := strings.TrimSpace(stripSystemReminders(rawTrimmed))
-		if cleaned == "" || isSyntheticUserContextBlock(cleaned) {
+		cleaned := cleanWSUserText(rawTrimmed)
+		if cleaned == "" {
 			if has {
 				return &has, nil, nil, "__ws_body__:" + shortSHA256Hex(bodyBytes)
 			}

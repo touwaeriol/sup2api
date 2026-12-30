@@ -64,20 +64,49 @@ func TestBuiltinPlatforms(t *testing.T) {
 					t.Errorf("%s: sticky rule %s matches foreign protocol %s", p.ID, r.Name, pr)
 				}
 			}
-			if r.Name == "openai-prompt-cache-key" {
-				// All built-in keySources for openai-prompt-cache-key MUST be strictly
-				// session-scoped (CONTRACTS §169): static user-scoped fields such as
-				// body:user or arbitrary metadata.user_id must never be included, or
-				// converted requests would collapse all concurrent conversations of one
-				// user onto a single upstream Codex thread-id and turn_state.
+			switch r.Name {
+			case "openai-prompt-cache-key":
+				wantProtocols := []string{"openai.chat", "openai.responses", "openai.responses_ws", "openai.images"}
+				if !slices.Equal(r.Match.Protocols, wantProtocols) {
+					t.Errorf("openai-prompt-cache-key match.protocols = %v, want %v", r.Match.Protocols, wantProtocols)
+				}
+				if r.TTLSeconds != 14400 {
+					t.Errorf("openai-prompt-cache-key ttlSeconds = %d, want 14400", r.TTLSeconds)
+				}
+				// Parent-thread keys MUST precede prompt_cache_key so spawned subagents
+				// and guardian reviews route to the parent thread's account.
 				wantSources := []manifest.StickyKeySource{
+					{Type: "header", Name: "x-codex-parent-thread-id"},
+					{Type: "body", Path: "client_metadata.x-codex-parent-thread-id"},
 					{Type: "body", Path: "prompt_cache_key"},
+					{Type: "header", Name: "session-id"},
+					{Type: "header", Name: "thread-id"},
 					{Type: "header", Name: "session_id"},
 					{Type: "header", Name: "conversation_id"},
 					{Type: "header", Name: "x-session-id"},
+					{Type: "header", Name: "x-codex-image-turn-id"},
+					{Type: "body", Path: "metadata.user_id"},
+					{Type: "body", Path: "user"},
 				}
 				if !slices.Equal(r.KeySources, wantSources) {
 					t.Errorf("openai-prompt-cache-key keySources = %+v, want %+v", r.KeySources, wantSources)
+				}
+			case "claude-code-session":
+				wantProtocols := []string{"anthropic.messages"}
+				if !slices.Equal(r.Match.Protocols, wantProtocols) {
+					t.Errorf("claude-code-session match.protocols = %v, want %v", r.Match.Protocols, wantProtocols)
+				}
+				if r.TTLSeconds != 14400 {
+					t.Errorf("claude-code-session ttlSeconds = %d, want 14400", r.TTLSeconds)
+				}
+				wantSources := []manifest.StickyKeySource{
+					{Type: "body", Path: "metadata.user_id"},
+					{Type: "header", Name: "x-claude-code-session-id"},
+					{Type: "header", Name: "x-session-id"},
+					{Type: "header", Name: "session_id"},
+				}
+				if !slices.Equal(r.KeySources, wantSources) {
+					t.Errorf("claude-code-session keySources = %+v, want %+v", r.KeySources, wantSources)
 				}
 			}
 		}

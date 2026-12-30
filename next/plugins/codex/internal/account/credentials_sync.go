@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tidwall/gjson"
+
 	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/persona"
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
 	subhubclient "github.com/Sub2API-Devs/sup2api/next/subhub-client"
@@ -52,46 +54,6 @@ type validatedSubmission struct {
 	creds           Credentials
 }
 
-func buildSubmittedRemotePatch(sub validatedSubmission) map[string]any {
-	remotePatch := make(map[string]any, 9)
-	if _, hasInst := sub.rawCreds[installationIDField]; hasInst && sub.creds.InstallationID != "" {
-		remotePatch["installation_id"] = sub.creds.InstallationID
-	}
-	if hasAnyMapKey(sub.rawCreds, "user_agent", "originator", pinUAVersionField) {
-		if sub.creds.UserAgent != "" || sub.creds.Originator != "" {
-			remotePatch["user_agent"] = sub.creds.UserAgent
-			remotePatch["originator"] = sub.creds.Originator
-			remotePatch["pin_user_agent_version"] = sub.creds.PinUserAgentVersion
-		} else {
-			remotePatch["clear_client_identity"] = true
-			remotePatch["user_agent"] = ""
-			remotePatch["originator"] = ""
-			remotePatch["pin_user_agent_version"] = false
-		}
-	}
-	if hasAnyMapKey(sub.rawSettings, knownAccountSettingKeys...) || hasAnyMapKey(sub.rawCreds, knownAccountSettingKeys...) {
-		ov := ParseAccountOverride(sub.combinedAutoRaw)
-		remotePatch["auto_reset_mode"] = ov.AutoResetMode
-		remotePatch["auto_reset_threshold_dir"] = ov.OverrideThresholdDir
-		if ov.OverrideDays != nil {
-			remotePatch["auto_reset_days"] = *ov.OverrideDays
-		} else {
-			remotePatch["auto_reset_days"] = nil
-		}
-		remotePatch["auto_credits_mode"] = ov.AutoCreditsMode
-	}
-	return remotePatch
-}
-
-func hasAnyMapKey(m map[string]any, keys ...string) bool {
-	for _, k := range keys {
-		if _, ok := m[k]; ok {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *Service) syncSubmittedCredentialsWithHub(
 	ctx context.Context,
 	parsed validatedSubmission,
@@ -106,16 +68,18 @@ func (s *Service) syncSubmittedCredentialsWithHub(
 	}
 	hubKey := subhubclient.CleanSecret(s.settings().HubAPIKey)
 	acctKey := subhubclient.CleanSecret(parsed.creds.AccountAPIKey)
+	var selfObj gjson.Result
 	if acctKey != "" {
-		selfID, selfBad := s.verifySubmittedAccountKeySelf(ctx, hubBase, hubKey, acctKey, effRemoteID)
+		selfID, remoteAcc, selfBad := s.verifySubmittedAccountKeySelf(ctx, hubBase, hubKey, acctKey, effRemoteID)
 		if selfBad != nil {
 			return 0, selfBad
 		}
 		if selfID > 0 {
 			effRemoteID = selfID
 		}
+		selfObj = remoteAcc
 	}
-	remotePatch := buildSubmittedRemotePatch(parsed)
+	remotePatch := buildSubmittedRemotePatch(parsed, selfObj)
 	if len(remotePatch) == 0 {
 		return effRemoteID, nil
 	}
@@ -134,7 +98,7 @@ func (s *Service) verifySubmittedAccountKeySelf(
 	ctx context.Context,
 	hubBase, hubKey, acctKey string,
 	submittedRemoteID int64,
-) (int64, *pluginv1.ValidateCredentialsResponse) {
+) (int64, gjson.Result, *pluginv1.ValidateCredentialsResponse) {
 	pctx, cancel := context.WithTimeout(ctx, settingsPushTimeout)
 	defer cancel()
 
@@ -147,19 +111,19 @@ func (s *Service) verifySubmittedAccountKeySelf(
 		if r != nil && (r.GetStatus() == http.StatusUnauthorized || r.GetStatus() == http.StatusForbidden) {
 			errCode = "invalid_account_key"
 		}
-		return 0, invalidCredField("account_api_key", errCode, describeHubFailure(r, err, hubKey, acctKey))
+		return 0, gjson.Result{}, invalidCredField("account_api_key", errCode, describeHubFailure(r, err, hubKey, acctKey))
 	}
 	data := hubData(r.GetBody())
 	accObj := unwrapHubAccountObject(r.GetBody())
 	selfID := max(cmp.Or(data.Get("account_id").Int(), data.Get("id").Int(), accObj.Get("account_id").Int(), accObj.Get("id").Int()), 0)
 	if submittedRemoteID > 0 && selfID > 0 && submittedRemoteID != selfID {
-		return 0, invalidCredField(
+		return 0, gjson.Result{}, invalidCredField(
 			remoteAccountIDField,
 			"account_mismatch",
 			"remote_account_id does not match account_api_key / remote_account_id 与 account_api_key 不匹配",
 		)
 	}
-	return cmp.Or(selfID, submittedRemoteID), nil
+	return cmp.Or(selfID, submittedRemoteID), accObj, nil
 }
 
 func (s *Service) pushCredentialsPatchToHub(

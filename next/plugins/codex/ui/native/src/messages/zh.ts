@@ -84,7 +84,7 @@ export const zh = {
     upstreamIdentityHint: '未单独设置身份的账号在授权、转发请求、账号测试、令牌刷新和用量重置时统一使用此身份（User-Agent 与 Originator）。',
     modeHost: '跟随默认',
     modePreset: '指定客户端预设',
-    hostModeHint: '未自定义身份：使用内置默认身份，默认版本升级后自动跟随。当前为 Codex Desktop/{version} (Mac OS 15.7.1; arm64) unknown (Codex Desktop; {desktopVersion})，Originator: {originator}。',
+    hostModeHint: '未自定义身份：使用内置默认身份，默认版本升级后自动跟随。当前为 codex-tui/{version} (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; {version})，Originator: {originator}。',
     sessionPoolSize: '每账号会话数上限',
     sessionPoolSizeHint: '每个账号同时保持的会话数量（默认 4，范围 0-64，0 表示不限制）。同时进行的对话超过上限时，会共用最久未使用的会话，各对话的上下文仍互相独立。',
     sessionTtlMinutes: '会话空闲时间（分钟）',

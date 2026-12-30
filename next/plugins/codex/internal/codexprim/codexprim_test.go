@@ -31,6 +31,9 @@ func TestIdentityAndHeaderHelpers(t *testing.T) {
 	if DefaultOfficialVersion != "0.180.0" {
 		t.Fatalf("DefaultOfficialVersion = %q, want 0.180.0", DefaultOfficialVersion)
 	}
+	if DefaultOriginator != "codex-tui" {
+		t.Fatalf("DefaultOriginator = %q, want codex-tui", DefaultOriginator)
+	}
 	planCases := map[string]string{
 		" HC ":       "enterprise",
 		"Education":  "edu",

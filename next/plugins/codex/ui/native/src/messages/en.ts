@@ -85,7 +85,7 @@ export const en: typeof zh = {
     upstreamIdentityHint: 'Accounts without an identity of their own use this one (User-Agent and Originator) for authorization, forwarded requests, account tests, token refresh and usage resets.',
     modeHost: 'Follow Default',
     modePreset: 'Client preset',
-    hostModeHint: 'No custom identity: uses the built-in default and follows it when the default version is upgraded. Currently Codex Desktop/{version} (Mac OS 15.7.1; arm64) unknown (Codex Desktop; {desktopVersion}), Originator: {originator}.',
+    hostModeHint: 'No custom identity: uses the built-in default and follows it when the default version is upgraded. Currently codex-tui/{version} (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; {version}), Originator: {originator}.',
     sessionPoolSize: 'Sessions per account',
     sessionPoolSizeHint: 'How many sessions an account keeps at the same time (default 4, range 0-64, 0 for no limit). Further conversations share the least recently used session; the context of each conversation stays separate.',
     sessionTtlMinutes: 'Session idle time (minutes)',
