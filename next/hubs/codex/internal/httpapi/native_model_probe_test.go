@@ -15,7 +15,9 @@ import (
 	"github.com/tidwall/gjson"
 
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine"
+	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/identity"
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/store"
+	hubhttp "github.com/Sub2API-Devs/sup2api/next/subhub/httpapi"
 )
 
 func TestNativeModelProbeWSAutoFallbackHTTPImagesErrorsAndTransitions(t *testing.T) {
@@ -317,4 +319,99 @@ func splitSessionHeaderForTest(hdr string) (prefix, bare string) {
 		return hdr[:idx], hdr[idx+1:]
 	}
 	return "", hdr
+}
+
+func TestProbeAndTestAccountNeverEvictUserSessionSlots(t *testing.T) {
+	env := bootHubTestEnv(t)
+	ctx := context.Background()
+	adminTok := loginTestAdmin(t, env)
+	accID, accKey := importTestAccount(t, env, adminTok, nil)
+
+	sseHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := readUpstreamBody(r)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		env.upstream.recordRequest(r, body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_slot_1\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n"))
+	})
+	env.upstream.responsesOverride.Store(&sseHandler)
+	defer env.upstream.responsesOverride.Store(nil)
+
+	// Fill all 4 SessionSlots with distinct real user conversations.
+	userThreadIDs := make([]string, 4)
+	for i := range 4 {
+		pck := fmt.Sprintf("user-session-anchor-%d", i)
+		st, _, raw := env.doJSON(t, http.MethodPost, "/v1/responses", accKey, nil, map[string]any{
+			"model":            "gpt-6.3-astra",
+			"stream":           true,
+			"prompt_cache_key": pck,
+			"input":            fmt.Sprintf("user turn %d", i),
+		})
+		if st != http.StatusOK {
+			t.Fatalf("seed user slot %d failed: %d %s", i, st, raw)
+		}
+		req, ok := env.upstream.lastRequestForPath("/backend-api/codex/responses")
+		if !ok {
+			t.Fatalf("missing recorded request for user slot %d", i)
+		}
+		userThreadIDs[i] = req.Headers.Get("Thread-Id")
+	}
+
+	// 1. Signed gateway probe identified by X-Request-Id: probe-* (claims.IsProbe=false, claims.UserID=0, claims.APIKeyID=0)
+	//    must be detected BEFORE p.APIKeyID overwrites meta.APIKeyID (MF-01), inject Linux <environment_context>,
+	//    not increment TotalRequests, and never evict any of the 4 user SessionSlots!
+	_, admKey, err := env.st.CreateAdminAPIKey(ctx, "probe-gw-sig", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigV2 := hubhttp.ComputeGatewaySigV2(identity.CodexIdentity.GatewaySigV2Tag, admKey, accKey, false, 0, 0)
+	viewBefore, err := env.st.GetAccountViewByID(ctx, accID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, _, probeRaw := env.doJSON(t, http.MethodPost, "/v1/responses", accKey, map[string]string{
+		"X-Request-Id": "probe-modelcheck-99",
+		identity.CodexIdentity.HeaderGatewaySigV2(): sigV2,
+	}, map[string]any{
+		"model":  "gpt-6.3-astra",
+		"stream": true,
+		"input":  "Reply OK",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("probe request failed: %d %s", st, probeRaw)
+	}
+	probeReq, _ := env.upstream.lastRequestForPath("/backend-api/codex/responses")
+	if !strings.Contains(gjson.GetBytes(probeReq.Body, "input.0.content.0.text").Str, "<cwd>/home/user</cwd>") {
+		t.Fatalf("bare probe missing Persona-matched Linux environment_context: %s", probeReq.Body)
+	}
+	viewAfterProbe, err := env.st.GetAccountViewByID(ctx, accID)
+	if err != nil || viewAfterProbe.TotalRequests != viewBefore.TotalRequests {
+		t.Fatalf("probe request wrongly incremented TotalRequests: before=%d after=%d", viewBefore.TotalRequests, viewAfterProbe.TotalRequests)
+	}
+
+	// 2. Admin TestAccount (both HTTP and WS) must also leave all 4 user SessionSlots intact!
+	for _, tr := range []string{"http", "ws"} {
+		st, _, testRaw := env.doJSON(t, http.MethodPost, fmt.Sprintf("/api/v1/accounts/%d/test", accID), adminTok, nil, map[string]any{
+			"transport": tr,
+		})
+		if st != http.StatusOK || !gjson.GetBytes(testRaw, "data.ok").Bool() {
+			t.Fatalf("TestAccount(%s) failed: %d %s", tr, st, testRaw)
+		}
+	}
+
+	poolKey := fmt.Sprintf("cli:pool:%d", accID)
+	poolRaw, found, err := env.eng.Host().KV().Get(ctx, "telemetry", poolKey)
+	if err != nil || !found {
+		t.Fatalf("missing pool state %s: found=%v err=%v", poolKey, found, err)
+	}
+	for i, thr := range userThreadIDs {
+		slotID := gjson.GetBytes(poolRaw, fmt.Sprintf("s_slots.%d.id", i)).Str
+		if slotID != thr {
+			t.Fatalf("user SessionSlot %d was evicted by probe/TestAccount! got=%q want=%q pool=%s", i, slotID, thr, poolRaw)
+		}
+	}
 }

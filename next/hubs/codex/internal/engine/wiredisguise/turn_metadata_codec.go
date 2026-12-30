@@ -130,6 +130,23 @@ func buildStage1MemoryTurnMetadata(ids TurnIdentity, saltedRootTurn string) turn
 	}
 }
 
+func buildThreadTitleTurnMetadata(ids TurnIdentity) turnMetaResolved {
+	const minimalTitleMeta = `{"thread_source":"thread_title"}`
+	effSandbox := ids.effectiveSandbox()
+	finalSandbox := cmp.Or(ids.ExplicitSandbox, effSandbox)
+	sbMode := resolveConvergedTurnSandboxMode(finalSandbox, "", false)
+	approval, netAccess := resolveConvergedApprovalAndNetwork(sbMode, false)
+	return turnMetaResolved{
+		HeaderJSON:     minimalTitleMeta,
+		BodyJSON:       minimalTitleMeta,
+		RequestKind:    "turn",
+		SandboxMode:    sbMode,
+		ApprovalPolicy: approval,
+		SandboxNetwork: netAccess,
+		HistoryInit:    "new",
+	}
+}
+
 func parseNonNegativeInt64(v any) (int64, bool) {
 	switch n := v.(type) {
 	case int64:

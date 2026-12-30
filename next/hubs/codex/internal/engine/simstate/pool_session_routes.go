@@ -26,7 +26,7 @@ func (s *AccountPoolState) hasLiveSessionRoute(logicalID, avoidID string, poolSi
 	if !ok {
 		return false
 	}
-	if r.SlotIdx == -1 {
+	if r.SlotIdx == -1 || r.SlotIdx == evictedSessionRouteSlotIdx {
 		return r.ID != "" && (avoidID == "" || !strings.EqualFold(r.ID, avoidID)) && nowMs < r.ExpiresAtMs
 	}
 	if r.SlotIdx < 0 || r.SlotIdx >= min(poolSize, len(s.SessionSlots)) {
@@ -62,7 +62,7 @@ func (s *AccountPoolState) resolveExistingParentThread(parentLogical string, poo
 		return s.SessionRoutes["sub_thr:"+parentLogical].ID
 	}
 	for _, r := range s.SessionRoutes {
-		if r.SlotIdx == -1 && strings.EqualFold(r.ID, parentLogical) && nowMs < r.ExpiresAtMs {
+		if (r.SlotIdx == -1 || r.SlotIdx == evictedSessionRouteSlotIdx) && strings.EqualFold(r.ID, parentLogical) && nowMs < r.ExpiresAtMs {
 			return r.ID
 		}
 	}

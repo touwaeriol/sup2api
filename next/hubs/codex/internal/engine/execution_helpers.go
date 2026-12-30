@@ -65,6 +65,7 @@ func (e *Engine) shapeResponsesRequest(
 		EmulateClient:       true,
 		WebSocket:           opts.ws,
 		WSFrameOnly:         opts.wsFrameOnly,
+		IsolateProbeSlot:    meta.IsolateProbeSlot || isProbeExecution(meta),
 		RestoredLineage:     opts.restored,
 		ReplaceActiveTurn:   opts.replaceTurn,
 		OutHandshakeLineage: opts.outHandshake,
@@ -202,6 +203,10 @@ func buildExecuteRequest(
 	rawBody []byte,
 ) *pluginv1.ExecuteRequest {
 	ep := strings.TrimSpace(meta.Endpoint)
+	sessFP := meta.SessionFingerprint
+	if isProbeExecution(meta) && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(sessFP)), "probe-") {
+		sessFP = "probe-" + cmp.Or(strings.TrimSpace(sessFP), "hub")
+	}
 	return &pluginv1.ExecuteRequest{
 		Account:        protoAcc,
 		InboundHeaders: inboundHeaders,
@@ -215,7 +220,7 @@ func buildExecuteRequest(
 			ClientProtocol:     cmp.Or(strings.TrimSpace(meta.ClientProtocol), protocol),
 			Endpoint:           ep,
 			UpstreamEndpoint:   ep,
-			SessionFingerprint: meta.SessionFingerprint,
+			SessionFingerprint: sessFP,
 			Stream:             meta.Stream,
 		},
 	}
@@ -294,7 +299,10 @@ func isProbeExecution(meta RelayMeta) bool {
 		return true
 	}
 	fp := strings.ToLower(strings.TrimSpace(meta.SessionFingerprint))
-	return strings.HasPrefix(fp, "probe-")
+	if strings.HasPrefix(fp, "probe-") {
+		return true
+	}
+	return meta.UserID == 0 && meta.APIKeyID == 0 && strings.HasPrefix(strings.ToLower(strings.TrimSpace(meta.RequestID)), "probe-")
 }
 
 func isImagesEditPath(endpointPath, metaEndpoint string) bool {

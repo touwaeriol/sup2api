@@ -47,6 +47,7 @@ type wsInitSeedPayload struct {
 	FirstUserSample    string            `json:"first_user_sample,omitempty"`
 	FirstUserText      string            `json:"first_user_text,omitempty"`
 	UserTurnTexts      []string          `json:"user_turn_texts,omitempty"`
+	HasHistory         bool              `json:"has_history,omitempty"`
 	HasTools           bool              `json:"has_tools,omitempty"`
 	ClaudeTaskSubagent bool              `json:"claude_task_subagent,omitempty"`
 	ClientMetadata     json.RawMessage   `json:"client_metadata,omitempty"`
@@ -163,7 +164,7 @@ func hasMeaningfulWSInitSeed(seed wsInitSeedPayload, root gjson.Result) bool {
 		len(seed.LeadingAnchorItems) > 0 {
 		return true
 	}
-	if seed.Generate != nil || seed.HasTurnInput != nil || seed.ClaudeTaskSubagent || seed.HasTools {
+	if seed.Generate != nil || seed.HasTurnInput != nil || seed.HasHistory || seed.ClaudeTaskSubagent || seed.HasTools {
 		return true
 	}
 	if strings.TrimSpace(seed.PromptCacheKey) != "" ||
@@ -207,9 +208,13 @@ func applyWSInitInstructionsAndTools(doc map[string]any, seed wsInitSeedPayload,
 				instr = claudeSubagentPromptMarker + "\n" + instr
 			}
 		}
-		// Use a non-main worker tool ("Read") rather than "Task" because "Task" is classified
-		// as a main-session-only tool in wiredisguise.classifyClaudeToolObject.
-		doc["tools"] = []map[string]string{{"type": "function", "name": "Read"}}
+		// Preserve explicit tools if present, otherwise emit a worker placeholder so
+		// handshake slot correlation derives an isolated cc_sub:* root user session key.
+		if rawTools := root.Get("tools"); rawTools.IsArray() {
+			doc["tools"] = json.RawMessage(rawTools.Raw)
+		} else {
+			doc["tools"] = []map[string]string{{"type": "function", "name": "Read"}}
+		}
 	} else if rawTools := root.Get("tools"); rawTools.IsArray() {
 		doc["tools"] = json.RawMessage(rawTools.Raw)
 	} else if seed.HasTools {
@@ -270,6 +275,17 @@ func buildWSInitInput(seed wsInitSeedPayload, root gjson.Result) any {
 	}
 	if len(items) == 0 && ((seed.HasTurnInput != nil && *seed.HasTurnInput) || (seed.Generate != nil && *seed.Generate)) {
 		items = append(items, buildWSInitMessageItem("user", "__ws_turn__"))
+		addedUser++
+	}
+	if seed.HasHistory && addedUser <= 1 {
+		if len(items) == 0 {
+			items = append(items, buildWSInitMessageItem("user", "__ws_hist_turn__"))
+		}
+		items = append(items, map[string]any{
+			"type":    "message",
+			"role":    "assistant",
+			"content": []map[string]string{{"type": "output_text", "text": "ok"}},
+		})
 	}
 	return items
 }

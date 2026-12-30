@@ -76,8 +76,8 @@ func TestBlockB1TurnMetadataRootPersonaOverrideAndThreadTitlePreservation(t *tes
 			t.Fatalf("thread_title envelope mismatch: ThreadSource=%q PreferBorrow=%v", envTitle.ThreadSource, envTitle.PreferBorrow)
 		}
 		tmOut := gjson.Parse(gjson.GetBytes(shTitle.Body, "client_metadata.x-codex-turn-metadata").Str)
-		if tmOut.Get("thread_source").Str != "thread_title" || tmOut.Get("turn_trigger").Exists() || tmOut.Get("workspace_kind").Exists() {
-			t.Fatalf("thread_title metadata mismatch: %s", tmOut.Raw)
+		if tmOut.Raw != `{"thread_source":"thread_title"}` || shTitle.Headers["x-codex-turn-metadata"] != `{"thread_source":"thread_title"}` {
+			t.Fatalf("thread_title metadata must remain minimal {\"thread_source\":\"thread_title\"}, got body=%s hdr=%s", tmOut.Raw, shTitle.Headers["x-codex-turn-metadata"])
 		}
 	}
 
@@ -351,7 +351,7 @@ func TestBlockB4567ScrubbingProvenanceMsgPrefixReasoningAndClaudeParent(t *testi
 		t.Fatalf("ForceSalted failed to reclassify foreign passthrough kinds/metadata: %s", shReclass.Body)
 	}
 
-	// x-claude-code-parent-agent-id header correlates subagent lineage identically to x-claude-code-parent-session-id,
+	// x-claude-code-parent-agent-id isolates subagent into an independent cc_sub:* root user session without fake collab_spawn,
 	// and conversation anchor stays invariant across billing cch rotation and <context_note> replacement!
 	parentUUID := "550e8400-e29b-41d4-a716-446655440000"
 	envParentHdr, err := InspectInbound(
@@ -365,9 +365,9 @@ func TestBlockB4567ScrubbingProvenanceMsgPrefixReasoningAndClaudeParent(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if envParentHdr.RawParentThread != "cc_sess:"+parentUUID || envParentHdr.Subagent != "collab_spawn" ||
+	if envParentHdr.RawParentThread != "" || envParentHdr.Subagent != "" || envParentHdr.ThreadSource != "user" ||
 		!strings.HasPrefix(envParentHdr.ExternalSessKey, "cc_sub:"+parentUUID+":") {
-		t.Fatalf("x-claude-code-parent-agent-id correlation failed: %+v", envParentHdr)
+		t.Fatalf("x-claude-code-parent-agent-id isolation failed: %+v", envParentHdr)
 	}
 
 	turnA := []byte(`{"model":"gpt-6-sol","instructions":"x-anthropic-billing-header: cch=111;\n\nYou are Claude Code, Anthropic's official CLI for Claude.","input":[{"role":"user","content":"<system-reminder>note 1</system-reminder>"},{"role":"user","content":"real first prompt"}]}`)

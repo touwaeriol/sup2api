@@ -150,12 +150,15 @@ func scrubClaudeCodeBrand(s string) string {
 }
 
 func scrubToolDescription(desc string) string {
-	return scrubClaudeCodeBrand(desc)
+	return scrubClaudeCodeBrand(scrubThirdPartyBrandURLs(desc))
 }
 
 func neutralizeThirdPartyPromptFingerprints(text string) string {
 	s := unwrapPairedTag(text, systemReminderMarker, systemReminderClose)
 	s = unwrapPairedTag(s, localCommandCaveatOpen, localCommandCaveatClose)
+	s = unwrapThirdPartyShellTag(s, "cursor_rules")
+	s = scrubClineFrameworkBoilerplate(s)
+	s = scrubThirdPartyBrandURLs(s)
 	return scrubClaudeCodeBrand(s)
 }
 
@@ -175,9 +178,15 @@ func mightNeedInputTextScrub(elemSlice []byte) bool {
 	return strings.Contains(raw, "environment_context") ||
 		strings.Contains(raw, "system-reminder") ||
 		strings.Contains(raw, "local-command-caveat") ||
+		strings.Contains(raw, cursorRulesOpenTag) ||
+		strings.Contains(raw, envDetailsOpenTag) ||
+		strings.Contains(raw, "environment_details") ||
 		strings.Contains(raw, "Claude Code") ||
+		strings.Contains(raw, "Cline") ||
 		strings.Contains(raw, "<image ") ||
 		strings.Contains(raw, "<audio ") ||
+		containsASCIIFold(raw, "code.claude.com") ||
+		containsASCIIFold(raw, "anthropics/claude-code") ||
 		containsASCIIFold(raw, "x-anthropic-billing-header:")
 }
 

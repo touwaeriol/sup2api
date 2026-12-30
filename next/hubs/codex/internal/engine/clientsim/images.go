@@ -87,7 +87,7 @@ func (s *Simulator) SimulateImagesUpstream(ctx context.Context, req UpstreamInpu
 		userID = meta.GetUserId()
 		reqModel = pluginsdk.RequestModel(req.Request)
 	}
-	_, rawBody := resolveInboundHeadersAndBody(req)
+	inboundHeaders, rawBody := resolveInboundHeadersAndBody(req)
 	isEdit := IsImagesEditRequest(req.Request)
 	shapedBody, resolvedModel, refSource, err := ShapeCodexImageBody(rawBody, isEdit, cmp.Or(strings.TrimSpace(req.UpstreamModel), reqModel))
 	if err != nil {
@@ -105,6 +105,11 @@ func (s *Simulator) SimulateImagesUpstream(ctx context.Context, req UpstreamInpu
 		cookieHeader, _ = svc.CookieHeaderForAccount(ctx, accountID, proxyURL, targetURL)
 		routingOverride = svc.AccountRoutingOverride(accountID)
 		chatModel = svc.LatestSessionChatModel(accountID, agent.UserAgent, agent.Originator, req.Credentials.PinUserAgentVersion)
+		var matchedModel string
+		ids, matchedModel = reuseMainConversationImageLineage(ctx, svc.State(), accountID, userID, apiKeyID, inboundHeaders, rawBody, ids, nowMs)
+		if matchedModel != "" {
+			chatModel = matchedModel
+		}
 		obsHeader = (simstate.ObsContext{
 			AccountID:       accountID,
 			ProxyFP:         codexprim.ProxyFingerprint(proxyURL),

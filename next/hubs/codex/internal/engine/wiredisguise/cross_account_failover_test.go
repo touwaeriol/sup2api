@@ -309,23 +309,28 @@ func TestClaudeCodeSessionAndSubagentWithGatewayInjectedPromptCacheKey(t *testin
 			if !strings.HasPrefix(envSubA.ExternalSessKey, "cc_sub:"+sessUUID+":") ||
 				!strings.HasPrefix(envSubB.ExternalSessKey, "cc_sub:"+sessUUID+":") ||
 				envSubA.ExternalSessKey == envSubB.ExternalSessKey ||
-				envSubA.RawParentThread != "cc_sess:"+sessUUID ||
-				envSubB.RawParentThread != "cc_sess:"+sessUUID ||
-				envSubA.Subagent != "collab_spawn" ||
-				envSubB.Subagent != "collab_spawn" {
-				t.Fatalf("subagent envelope correlation failed: subA=%+v subB=%+v", envSubA, envSubB)
+				envSubA.RawParentThread != "" ||
+				envSubB.RawParentThread != "" ||
+				envSubA.Subagent != "" ||
+				envSubB.Subagent != "" ||
+				envSubA.ThreadSource != "user" ||
+				envSubB.ThreadSource != "user" {
+				t.Fatalf("subagent envelope isolation failed: subA=%+v subB=%+v", envSubA, envSubB)
 			}
 			parentThr := shMain.Headers["thread-id"]
-			if shSubA.Headers["x-codex-parent-thread-id"] != parentThr ||
-				shSubB.Headers["x-codex-parent-thread-id"] != parentThr ||
-				shSubA.Headers["session-id"] != parentThr ||
-				shSubB.Headers["session-id"] != parentThr ||
-				gjson.GetBytes(shSubA.Body, "prompt_cache_key").Str != parentThr ||
-				shSubA.Headers["x-openai-subagent"] != "collab_spawn" ||
-				shSubA.Headers["thread-id"] == parentThr ||
-				shSubB.Headers["thread-id"] == parentThr ||
-				shSubA.Headers["thread-id"] == shSubB.Headers["thread-id"] {
-				t.Fatalf("subagent thread/session lineage collided under injected PCK:\nmain=%v\nsubA=%v\nsubB=%v",
+			subAThr := shSubA.Headers["thread-id"]
+			subBThr := shSubB.Headers["thread-id"]
+			if shSubA.Headers["x-codex-parent-thread-id"] != "" ||
+				shSubB.Headers["x-codex-parent-thread-id"] != "" ||
+				shSubA.Headers["x-openai-subagent"] != "" ||
+				shSubB.Headers["x-openai-subagent"] != "" ||
+				shSubA.Headers["session-id"] != subAThr ||
+				shSubB.Headers["session-id"] != subBThr ||
+				gjson.GetBytes(shSubA.Body, "prompt_cache_key").Str != subAThr ||
+				subAThr == parentThr ||
+				subBThr == parentThr ||
+				subAThr == subBThr {
+				t.Fatalf("subagent thread/session lineage collided or leaked fake collab_spawn under injected PCK:\nmain=%v\nsubA=%v\nsubB=%v",
 					shMain.Headers, shSubA.Headers, shSubB.Headers)
 			}
 			if !envAux.PreferBorrow {
