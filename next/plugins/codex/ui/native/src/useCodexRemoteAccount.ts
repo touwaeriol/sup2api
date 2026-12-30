@@ -45,6 +45,7 @@ export function useCodexRemoteAccount(draft: Ref<Model>, editing: () => boolean,
   const automationTouched = ref(false)
   /** The operator picked another User-Agent or Originator since the last login; an installation id alone is no choice of these. */
   const agentTouched = ref(false)
+  const syncedIdentity = shallowRef<Model | null>(null)
   const latest = useLatest()
 
   async function load(id: number | undefined) {
@@ -82,15 +83,32 @@ export function useCodexRemoteAccount(draft: Ref<Model>, editing: () => boolean,
     identityTouched.value = false
     automationTouched.value = false
     agentTouched.value = false
+    syncedIdentity.value = null
+  }
+
+  function clearSyncedIdentity() {
+    syncedIdentity.value = null
+  }
+
+  /** Marks client identity fields as already synchronized by a completed Hub OAuth / Device flow. */
+  function markAuthSynced() {
+    identityTouched.value = false
+    agentTouched.value = false
+    syncedIdentity.value = null
   }
 
   function overlay(model: Model, identity: boolean, automation: boolean): Model {
     const rem = remote.value
-    if (!editing() || !rem) return { ...model }
-    let out = model
-    if (identity) out = { ...without(out, CLIENT_FIELDS), ...identityOf(rem) }
-    if (automation) out = { ...without(out, AUTOMATION_FIELDS), ...automationOf(rem) }
-    return { ...out }
+    if (editing() && rem) {
+      let out = model
+      if (identity) out = { ...without(out, CLIENT_FIELDS), ...identityOf(rem) }
+      if (automation) out = { ...without(out, AUTOMATION_FIELDS), ...automationOf(rem) }
+      return { ...out }
+    }
+    if (identity && syncedIdentity.value) {
+      return { ...without(model, CLIENT_FIELDS), ...syncedIdentity.value }
+    }
+    return { ...model }
   }
 
   /** The draft with the Hub's values in the groups nobody edited. */
@@ -114,10 +132,27 @@ export function useCodexRemoteAccount(draft: Ref<Model>, editing: () => boolean,
     return { next, changed }
   }
 
+  /**
+   * Final save-time pruning: in addition to `prune()` for untouched edit tabs, drops untouched
+   * client identity fields on a newly created or freshly authorized account so first-time save
+   * never overwrites or clears the deterministic Linux · CLI persona Codex Hub assigned on OAuth.
+   */
+  function pruneForSave(src: Model): { next: Model; changed: boolean } {
+    if (editing() && !authorized()) return prune(src)
+    if (identityTouched.value) return { next: src, changed: false }
+    const saved = Object.fromEntries(
+      Object.entries(src).filter(([k]) => (CLIENT_FIELDS as readonly string[]).includes(k))
+    )
+    if (Object.keys(saved).length > 0) syncedIdentity.value = saved
+    const next = without(src, CLIENT_FIELDS)
+    return { next, changed: Object.keys(next).length !== Object.keys(src).length }
+  }
+
   /** The draft after an edit of the identity: the first one starts from the Hub's values. */
   function patchIdentity(patch: ModelPatch): Model {
     const base = overlay(draft.value, !identityTouched.value, false)
     identityTouched.value = true
+    syncedIdentity.value = null
     const patched = patch(base)
     if (AGENT_FIELDS.some((k) => (patched[k] || '') !== (base[k] || ''))) agentTouched.value = true
     if (editing()) {
@@ -140,7 +175,10 @@ export function useCodexRemoteAccount(draft: Ref<Model>, editing: () => boolean,
     agentTouched,
     load,
     forgetEdits,
+    clearSyncedIdentity,
+    markAuthSynced,
     prune,
+    pruneForSave,
     patchIdentity,
     patchAutomation
   }

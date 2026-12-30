@@ -20,7 +20,10 @@ const props = defineProps<{
   /** Checks the client identity of the form before a login begins. */
   beforeStart: () => boolean
 }>()
-const emit = defineEmits<{ (e: 'authorized', creds: CodexCredentials): void; (e: 'busy', busy: boolean): void }>()
+const emit = defineEmits<{
+  (e: 'authorized', creds: CodexCredentials, source: 'hub' | 'key'): void
+  (e: 'busy', busy: boolean): void
+}>()
 const { t } = useCodexHost()
 
 const method = ref<'hub' | 'key'>('hub')
@@ -55,7 +58,7 @@ const verify = async (key: string) =>
       :rules="CODEX_HUB"
       :verify="verify"
       :account-id="accountId"
-      @authorized="emit('authorized', $event)"
+      @authorized="emit('authorized', $event, 'key')"
       @busy="emit('busy', $event)"
     />
     <HubDeviceFlow
@@ -65,7 +68,7 @@ const verify = async (key: string) =>
       :poll="poll"
       :proxy-ticket="proxyTicket"
       :before-start="beforeStart"
-      @authorized="emit('authorized', $event)"
+      @authorized="emit('authorized', $event, 'hub')"
       @busy="emit('busy', $event)"
     >
       <template #guide>
@@ -82,7 +85,7 @@ const verify = async (key: string) =>
       :exchange="exchange"
       :proxy-ticket="proxyTicket"
       :before-start="beforeStart"
-      @authorized="emit('authorized', $event)"
+      @authorized="emit('authorized', $event, 'hub')"
       @busy="emit('busy', $event)"
     />
   </div>

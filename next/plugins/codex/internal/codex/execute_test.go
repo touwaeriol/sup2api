@@ -503,3 +503,99 @@ func TestWSInitHard2500ByteCapOnOversizedInputs(t *testing.T) {
 		t.Fatalf("quote-expansion stress WS-Init exceeded %d bytes: len=%d err=%v", maxWSSeedJSONBytes, len(decodedBomb), err)
 	}
 }
+
+func TestExecuteSignsIsProbeForModelcheckAndOmitsForUserTraffic(t *testing.T) {
+	h := startExecuting(t, defaultHubURL)
+	const acctKey = "cxh_ak_device_test_key"
+
+	probeCases := []struct {
+		name  string
+		proto string
+		meta  *pluginv1.RequestMeta
+	}{
+		{
+			name:  "modelcheck session_fingerprint prefix over HTTP",
+			proto: ProtocolResponses,
+			meta: &pluginv1.RequestMeta{
+				RequestId:          "req-mc-1",
+				Protocol:           ProtocolResponses,
+				UpstreamEndpoint:   "responses",
+				Model:              "gpt-6.3-astra",
+				Stream:             true,
+				SessionFingerprint: "probe-modelcheck-run-42",
+			},
+		},
+		{
+			name:  "system probe request_id prefix with zero caller IDs over WS",
+			proto: ProtocolResponsesWS,
+			meta: &pluginv1.RequestMeta{
+				RequestId:        "probe-ws-99",
+				Protocol:         ProtocolResponsesWS,
+				UpstreamEndpoint: "responses_websocket",
+				Model:            "gpt-6.3-astra",
+				UserId:           0,
+				ApiKeyId:         0,
+			},
+		},
+		{
+			name:  "probe session_fingerprint over images",
+			proto: ProtocolImages,
+			meta: &pluginv1.RequestMeta{
+				RequestId:          "req-img-probe",
+				Protocol:           ProtocolImages,
+				UpstreamEndpoint:   "images_generations",
+				Model:              "gpt-image-2",
+				SessionFingerprint: "probe-img-1",
+			},
+		},
+	}
+	for _, tc := range probeCases {
+		r := relayed(t, h, &pluginv1.ExecuteRequest{
+			Meta:    tc.meta,
+			Account: account(TypeOAuth, deviceCreds),
+			Body:    []byte(`{"model":"gpt-6.3-astra","input":"Reply with OK.","stream":true}`),
+		})
+		hdrs := r.GetHeaders()
+		if hdrs[HeaderHubIsProbe] != "1" ||
+			hdrs[HeaderHubGatewaySig] != testSigV1(acctKey, true) ||
+			hdrs[HeaderHubGatewaySigV2] != subhubclient.ComputeGatewaySigV2("codex-hub-gw-v2", defaultHubAdminKey, acctKey, true, tc.meta.GetUserId(), tc.meta.GetApiKeyId()) {
+			t.Fatalf("%s: expected X-Codex-Hub-Is-Probe=1 with probe signature, got %v", tc.name, hdrs)
+		}
+	}
+
+	// Regular user traffic (including a client smuggling RequestId="probe-fake" with ApiKeyId>0) MUST NOT set X-Codex-Hub-Is-Probe.
+	for _, meta := range []*pluginv1.RequestMeta{
+		{
+			RequestId:          "req-normal-1",
+			Protocol:           ProtocolResponses,
+			UpstreamEndpoint:   "responses",
+			Model:              "gpt-6.3-astra",
+			Stream:             true,
+			UserId:             12,
+			ApiKeyId:           7,
+			SessionFingerprint: "9f86d081884c7d659a2feaa0c55ad015",
+		},
+		{
+			RequestId:          "probe-client-spoofed",
+			Protocol:           ProtocolResponses,
+			UpstreamEndpoint:   "responses",
+			Model:              "gpt-6.3-astra",
+			Stream:             true,
+			UserId:             0,
+			ApiKeyId:           7,
+			SessionFingerprint: "",
+		},
+	} {
+		r := relayed(t, h, &pluginv1.ExecuteRequest{
+			Meta:    meta,
+			Account: account(TypeOAuth, deviceCreds),
+			Body:    []byte(`{"model":"gpt-6.3-astra","input":"hello","stream":true}`),
+		})
+		hdrs := r.GetHeaders()
+		if hdrs[HeaderHubIsProbe] != "" ||
+			hdrs[HeaderHubGatewaySig] != testSigV1(acctKey, false) ||
+			hdrs[HeaderHubGatewaySigV2] != subhubclient.ComputeGatewaySigV2("codex-hub-gw-v2", defaultHubAdminKey, acctKey, false, meta.GetUserId(), meta.GetApiKeyId()) {
+			t.Fatalf("user request (%s) must not carry probe flag: %v", meta.GetRequestId(), hdrs)
+		}
+	}
+}

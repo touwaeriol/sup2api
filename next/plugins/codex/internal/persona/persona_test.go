@@ -134,6 +134,13 @@ func TestNormalizeBaseURLAndParseSettings(t *testing.T) {
 		t.Fatalf("legacy settings migration mismatch: s=%+v norm=%s", sLegacy, legacyNorm)
 	}
 	defAg := DefaultSettings().ResolveDefaultAgent()
+	wantLinuxUA := "codex-tui/0.180.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.180.0)"
+	if DefaultOriginator != "codex-tui" || DefaultUserAgent != wantLinuxUA {
+		t.Fatalf("built-in default identity = (%q, %q), want (%q, %q)", DefaultUserAgent, DefaultOriginator, wantLinuxUA, "codex-tui")
+	}
+	if IsLegacyDefaultUserAgent(DefaultUserAgent) {
+		t.Fatalf("IsLegacyDefaultUserAgent(%q) = true, want false", DefaultUserAgent)
+	}
 	if defAg.UserAgent != DefaultUserAgent || defAg.Originator != DefaultOriginator {
 		t.Fatalf("ResolveDefaultAgent() = %+v, want (%q, %q)", defAg, DefaultUserAgent, DefaultOriginator)
 	}

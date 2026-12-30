@@ -202,23 +202,34 @@ function onBusy(busy: boolean) {
   if (busy) localError.value = ''
 }
 
-function onAuthorized(creds: CodexCredentials) {
+function onAuthorized(creds: CodexCredentials, source: 'hub' | 'key' = 'hub') {
+  const prevAgent = agentOf(draft.value)
+  const wasGlobal = !prevAgent.user_agent.trim() && !prevAgent.originator.trim()
   fresh.value = creds
   flowBusy.value = false
   localError.value = ''
-  remote.agentTouched.value = false
+  if (source === 'hub') remote.markAuthSynced()
+  else remote.agentTouched.value = false
   if (!props.account?.id) {
     const id = Number(creds.remote_account_id)
     created.value = { remoteAccountId: id > 0 ? id : undefined, accountApiKey: accountKeyOf({ ...creds }) || undefined }
   }
-  publish(mergeCredentials(draft.value, creds, { keepExistingAgent: editing.value }))
+  const merged = mergeCredentials(draft.value, creds, { keepExistingAgent: editing.value || wasGlobal })
+  if (!editing.value && wasGlobal) {
+    delete merged.user_agent
+    delete merged.originator
+    delete merged.pin_user_agent_version
+  }
+  publish(merged)
 }
 
 function again() {
   const discarded = fresh.value
+  const currentDraft = editing.value ? draft.value : remote.shown.value
   fresh.value = null
   localError.value = ''
-  publish(revertAuthorizedCredentials(original.value, draft.value, discarded))
+  remote.clearSyncedIdentity()
+  publish(revertAuthorizedCredentials(original.value, currentDraft, discarded))
   reauthOpen.value = hasCurrent.value
 }
 
@@ -238,7 +249,7 @@ async function validate(): Promise<boolean> {
   localError.value = ''
   const identityOk = checkIdentity()
   if (!(await form.validate()) || !identityOk) return false
-  const pruned = remote.prune(draft.value)
+  const pruned = remote.pruneForSave(draft.value)
   if (pruned.changed) {
     publish(pruned.next)
     await nextTick()

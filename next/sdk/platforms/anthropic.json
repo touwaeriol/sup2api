@@ -237,9 +237,21 @@
         {
           "type": "body",
           "path": "metadata.user_id"
+        },
+        {
+          "type": "header",
+          "name": "x-claude-code-session-id"
+        },
+        {
+          "type": "header",
+          "name": "x-session-id"
+        },
+        {
+          "type": "header",
+          "name": "session_id"
         }
       ],
-      "ttlSeconds": 3600,
+      "ttlSeconds": 14400,
       "keyIncludes": [
         "group",
         "rule"
