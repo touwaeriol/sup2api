@@ -1803,8 +1803,8 @@ Rust 二进制动态链接构建机的 glibc。要在 Debian Bookworm（glibc 2.
 - **`openai-prompt-cache-key`**（`next/sdk/platforms/openai.json`）：
   - `match.protocols` 扩展为 `["openai.chat", "openai.responses", "openai.responses_ws", "openai.images"]`；
   - `ttlSeconds` 由 `3600`（1 小时）提升至 `14400`（4 小时），与 `codex-hub` 会话存活窗口对齐；
-  - `keySources` 置顶父线程键 `header:x-codex-parent-thread-id`、`body:client_metadata.x-codex-parent-thread-id`（保证原生 `collab_spawn` 子代理与 `Guardian` 审查请求命中父线程所在账号），其后依次为 `body:prompt_cache_key`、连字符 `header:session-id` / `header:thread-id`（覆盖裸 `generate: false` prewarm WebSocket 重连）、`header:session_id` / `header:conversation_id` / `header:x-session-id` 以及 `body:metadata.user_id` / `body:user`；对未携带任何显式会话键的多轮请求支持基于 `(api_key_id, 首条非系统用户消息规范化摘要)` 派生确定性粘性种子。
-- **`claude-code-session`**（`next/sdk/platforms/anthropic.json`）：`ttlSeconds` 同步提升至 `14400`，并增补 `header:x-claude-code-session-id` 键源。未手工定制的内置规则由核心启动时 `SyncBuiltinDefaults` 自动同步生效。
+  - `keySources` 置顶父线程键 `header:x-codex-parent-thread-id`、`body:client_metadata.x-codex-parent-thread-id`（保证原生 `collab_spawn` 子代理与 `Guardian` 审查请求命中父线程所在账号），其后依次为 `body:prompt_cache_key`、连字符 `header:session-id` / `header:thread-id`（覆盖裸 `generate: false` prewarm WebSocket 重连）、`header:session_id` / `header:conversation_id` / `header:x-session-id` / `header:x-codex-image-turn-id` 以及 `body:metadata.user_id` / `body:user`；对未携带任何显式会话键的多轮请求支持基于 `(api_key_id, 首条非系统用户消息规范化摘要)` 派生确定性粘性种子。
+- **`claude-code-session`**（`next/sdk/platforms/anthropic.json`）：`ttlSeconds` 同步提升至 `14400`，键源依次为 `body:metadata.user_id`、`header:x-claude-code-session-id`、`header:x-session-id`、`header:session_id`。未手工定制的内置规则由核心启动时 `SyncBuiltinDefaults` 自动同步生效。
 
 ### 79.3 `IsProbe` 跨薄插件传递、只读探针槽位与 `TestProxy` 免鉴权探测
 
@@ -1817,17 +1817,17 @@ Rust 二进制动态链接构建机的 glibc。要在 Debian Bookworm（glibc 2.
 - **4 槽 LRU 驱逐保留 4h `SessionRoutes`**：空闲 `SessionSlot` 被 LRU 驱逐时不再连带删除 `SessionRoutes` 路由映射，会话在 4 小时有效期内回归续聊时沿用同一个出站 `thread-id`，根治连续对话中途 `thread_id` 二次重铸。
 - **单轮散射防洗槽与并发边界**：无外部会话标识且无历史的单轮请求复用带短冷却保护的共享瞬态槽，防止高频洗槽；`resolveUserRootTurn` 尊重 5 槽根轮次池复用；单号超过 4 个并发会话时不强制触发网关换号。
 - **废除跨号幽灵父线程与伪造 `collab_spawn`**：子代理或 Guardian 因故障转移落到不存在父线程的目标账号时，`assignSubagentSession` 不再凭空铸造早 1ms 的假父线程，而是剥离孤儿父引用降级为普通独立会话；扩充 Claude Code 并发子代理识别并分流为独立普通用户窗口会话（`thread_source: "user"`），不再伪造 `x-openai-subagent: collab_spawn` 与 `x-codex-parent-thread-id`，避免冲撞父槽挂起的 `PendingTurn`。
-- **生图端点主会话谱系复用**：`/v1/images/{generations,edits}` 读取入站 `x-codex-image-turn-id` 与 `x-codex-turn-metadata`，在相同 `CallerScope` 下还原复用主会话出站 `thread-id` 与 `turn-id`，并闭合生图/改图遥测。
+- **生图端点主会话谱系复用**：清单 `passHeaders` 透传 `x-codex-image-turn-id`，`/v1/images/{generations,edits}` 读取入站 `x-codex-image-turn-id` 与 `x-codex-turn-metadata`，在相同 `CallerScope` 下还原复用主会话出站 `thread-id` 与 `turn-id`，并闭合生图/改图遥测。
 
 ### 79.5 `wiredisguise` 保守清洗、头体自洽与历史恢复状态机
 
-- **保守清洗边界**：保持入站/出站原传输映射（不做入站 HTTP 到上游 WebSocket 的跨协议升维），不向普通 API 或第三方 Agent 请求注入伪造的官方 `model.base_instructions` 系统提示词，不篡改下游用户本机 `<cwd>` / `<shell>`；深度清洗第三方框架标签、品牌链接与历史回放中的框架自报噪音，并统一薄插件与 Hub 的合成上下文块识别表及跨版本标签规整。
-- **头体工作区与沙箱策略自洽**：`turn_metadata` 根据 `input[]` 是否携带项目工作区线索动态输出 `workspace_kind`（`"project"` / `"projectless"`），并在下游 `<permissions>` / `<filesystem>` 明确声明 `danger-full-access` 或 `read-only` 时同步对齐 `x-codex-turn-metadata.sandbox_mode` 与遥测策略字段。
+- **保守清洗边界**：保持入站/出站原传输映射（不做入站 HTTP 到上游 WebSocket 的跨协议升维），不向普通 API 或第三方 Agent 请求注入伪造的官方 `model.base_instructions` 系统提示词，不篡改下游用户本机 `<cwd>` / `<shell>`；深度清洗第三方框架标签、品牌链接与历史回放中的框架自报噪音，并统一薄插件与 Hub 的合成上下文块识别表、Claude 子代理识别规则及跨版本标签规整。
+- **头体工作区与沙箱策略自洽**：`turn_metadata` 根据 `input[]` 是否携带项目工作区线索动态输出 `workspace_kind`（`"project"` / `"projectless"`）并跨模块同步至后台 `codex_turn_event`，同时在下游 `<permissions>` / `<filesystem>` 明确声明 `danger-full-access` 或 `read-only` 时同步对齐 `x-codex-turn-metadata.sandbox_mode` 与遥测策略字段。
 - **历史恢复模式与单调 UUIDv7 时间戳**：携带历史消息（`HasHistory`）进入新槽位时自动升格为 `cold_resume` / `supplied_history`（Analytics 统一映射为 `"resumed"`，且允许存活槽接受原生 `cold_resume` 演进并补发初始化事件）；恢复态下历史消息按 `create_time` 或相对单调序列生成历史 UUIDv7，不再把多轮历史时间戳拍扁到同一毫秒。
 
 ### 79.6 `bgtelemetry` 与 `sub2api-codex-cli` 遥测闭环加固
 
 - **辅助请求、动态工具与压缩轮次修正**：`ingest_complete` 将 `(isAux && failed)` 修正为 `isAux`（根除 `thread_title` 与借用辅助请求发出无 `thread_initialized` 的孤儿 `codex_turn_event`，`thread_title` 保持单键 `{"thread_source":"thread_title"}`）；外源动态工具多步循环按单步折叠闭合或同步过滤非官方工具暴露，消解 `sampling_request_count > 1`、`tool_blocking_ms > 0` 与 `total_tool_call_count == 0` 的计数悖论；修正独立 `/compact` 的 `isStandaloneCompact` 反转条件与压缩后活跃上下文 token 口径；补齐首帧前断流、单会话挂起超时 `interrupted` 回收与停机排空的终态事件，以及当轮模型切换时的 `MultiAgentVersion` 跟随。
 - **进程驻留休眠与到期轮换对称**：15 分钟空闲休眠仅休眠后台协程，不再重置 `ProcessStartRecorded`（避免每 15 分钟重报 `codex.process.start`）；满 `6h..10h` 进程驻留期轮换时先 flush 残余 OTLP 分片，再将存活会话转为 `cold_resume`。
-- **WebSocket 握手失败 `wire_tap` 观测与真实降级门控**：`sub2api-codex-cli` 在携带合法观测头（`x-sub2api-codex-obs-ctx` / `x-sub2api-codex-obs`）的上游 WebSocket 握手失败（非 `101` HTTP 状态码如 `426 Upgrade Required`、`403`、`502` 等，或 TCP/TLS 建连失败）时，立即发射唯一 1 条携带真实状态码（纯连接失败为 `0`）、`duration_ms`、`connect_ms` 与错误摘要 `error_code` 的 `transport: "ws"` `turn_done` 失败观测（与 `101` 正常会话严格互斥），使 `codex-hub` 准确记录 `codex.websocket.connect{success="false"}`；`codex.websocket.continuation` 移至 WS 实际建连/帧发送确认后记录；`codex.transport.fallback_to_http` 仅在真实传输降级（`426`、消息超限或流传输错误重试耗尽）时上报，WS 中途意外断连支持短窗口同 `turn_id` 重连合并防双终态。
+- **WebSocket 握手失败 `wire_tap` 观测与真实降级门控**：`sub2api-codex-cli` 在携带合法观测头（`x-sub2api-codex-obs-ctx` / `x-sub2api-codex-obs`）的上游 WebSocket 非 `101` HTTP 握手拒绝（如 `426 Upgrade Required`、`403`、`502` 等）时发射 `headers("ws", status)` + 唯一 1 条携带真实状态码、`duration_ms`、`connect_ms` 与错误摘要 `error_code` 的 `transport: "ws"` `turn_done` 失败观测（纯 TCP/TLS 建连失败发射单条 `turn_done("ws", 0)`，与 `101` 正常会话严格互斥），使 `codex-hub` 按 `ws_pending_key` / `turn_id` 关联去重准确记录单次 `codex.websocket.connect{success="false"}` 与 `connect.duration_ms`（并跳过未完成 `101` 握手的 `websocket.request` / `websocket.event`）；`codex.websocket.continuation` 移至 WS 实际建连/帧发送确认后记录；`codex.transport.fallback_to_http` 仅在真实传输降级（`426`、消息超限或流传输错误重试耗尽）时上报，WS 中途意外断连支持短窗口同 `turn_id` 重连合并防双终态。
 - **冷启动有界预热与配对请求/指标补齐**：冷账号首次唤醒时首笔 `/codex/responses` 有界微等 `accounts/check` 预热 Cookie（超时平滑放行）；补齐 `codex.startup.phase.duration_ms`、`codex.mcp.startup_readiness`、`codex.startup_prewarm.*`、剥离失效推理项时的 `codex.responses.reasoning_items_removed` 与 Linux 沙箱门控评估计数；刷新 `/wham/usage` 时并发配对请求 `/wham/rate-limit-reset-credits`，`codex-tui` 冷启动补发 `/wham/workspace-messages`，`guardian_review` 子线程完成时在父线程补发 `codex_guardian_review` 事件并放行 `memory_consolidation` 子线程初始化遥测。
