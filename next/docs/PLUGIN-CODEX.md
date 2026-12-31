@@ -1796,32 +1796,32 @@ Rust 二进制动态链接构建机的 glibc。要在 Debian Bookworm（glibc 2.
 ### 79.1 客户端身份全平台可选与默认 30 组 `Linux · CLI` 确定性派生
 
 - **保留全平台自由可选**：`sup2api` `codex` 插件原生界面与 `codex-hub` 管理台完整保留 `Linux · CLI`、`MacOS · CLI`、`Windows · CLI`、`MacOS · Desktop`、`Windows · Desktop` 及自定义 `User-Agent` 选项；管理员在全局或单账号显式配置的任何身份原样生效，并由 `sub2api-codex-cli` 按 OS 家族双栈联动（Linux 走静态 OpenSSL HTTP/1.1，macOS/Windows 走 `rustls 0.23.46` HTTP/2）。
-- **未显式指定时默认走 `Linux · CLI`**：全局与单账号均未手动指定客户端身份时，`Credentials.ResolveAgent` 按账号 `installation_id` 从 30 组官方真实 `Linux · CLI`（`codex-tui/0.180.0`，6 发行版 × 5 终端）确定性派生稳定的专属身份，消除 OAuth 登录后保存跳变与多账号共用同一 `MacOS · Desktop` UA；同时修复保存未改动身份的账号表单时误发身份清场覆盖。
+- **未显式指定时默认走 `Linux · CLI`**：全局与单账号均未手动指定客户端身份时，`Credentials.ResolveAgent` 按账号 `installation_id` 从 30 组官方真实 `Linux · CLI`（`codex-tui/0.180.0`，6 发行版 × 5 终端）确定性派生稳定的专属身份，分散多账号默认 UA（30 组确定性派生）并消除授权后保存跳变；存量空 UA 账号在请求准备前检测到 `PersonaHash` 变更时自动前置清场旧 Cookie、会话槽位与线程状态（保留同号 `cli:enc` 密文环）；同时修复保存未改动身份的账号表单时误发身份清场覆盖，并在薄插件 `persona.ResolveAgent` 仅显式指定 `originator` 时保证 `Originator` 与 `User-Agent` 成套自洽。
 
-### 79.2 网关内置粘性规则 `openai-prompt-cache-key` 与 `claude-code-session` 4 小时收敛
+### 79.2 网关内置粘性规则 `openai-prompt-cache-key` 与 `claude-code-session` 4 小时会话粒度收敛
 
-- **`openai-prompt-cache-key`**（`next/sdk/platforms/openai.json`）：
+- **`openai-prompt-cache-key`**（核心 `0.3.36`，`next/sdk/platforms/openai.json`）：
   - `match.protocols` 扩展为 `["openai.chat", "openai.responses", "openai.responses_ws", "openai.images"]`；
   - `ttlSeconds` 由 `3600`（1 小时）提升至 `14400`（4 小时），与 `codex-hub` 会话存活窗口对齐；
-  - `keySources` 置顶父线程键 `header:x-codex-parent-thread-id`、`body:client_metadata.x-codex-parent-thread-id`（保证原生 `collab_spawn` 子代理与 `Guardian` 审查请求命中父线程所在账号），其后依次为 `body:prompt_cache_key`、连字符 `header:session-id` / `header:thread-id`（覆盖裸 `generate: false` prewarm WebSocket 重连）、`header:session_id` / `header:conversation_id` / `header:x-session-id` / `header:x-codex-image-turn-id` 以及 `body:metadata.user_id` / `body:user`；对未携带任何显式会话键的多轮请求支持基于 `(api_key_id, 首条非系统用户消息规范化摘要)` 派生确定性粘性种子。
+  - 严守 CONTRACTS §169 会话粒度契约，`keySources` 严格保留 9 项会话/父线程级键源：置顶父线程键 `header:x-codex-parent-thread-id`、`body:client_metadata.x-codex-parent-thread-id`（保证原生 `collab_spawn` 子代理与 `Guardian` 审查请求命中父线程所在账号），其后依次为 `body:prompt_cache_key`、连字符 `header:session-id` / `header:thread-id`（覆盖裸 `generate: false` prewarm WebSocket 重连）、`header:session_id`、`header:conversation_id`、`header:x-session-id` 与 `header:x-codex-image-turn-id`（不含低基数用户级 `body:metadata.user_id` 与 `body:user`，避免同一用户不同对话串线到同一会话槽与 `prompt_cache_key`）。
 - **`claude-code-session`**（`next/sdk/platforms/anthropic.json`）：`ttlSeconds` 同步提升至 `14400`，键源依次为 `body:metadata.user_id`、`header:x-claude-code-session-id`、`header:x-session-id`、`header:session_id`。未手工定制的内置规则由核心启动时 `SyncBuiltinDefaults` 自动同步生效。
 
 ### 79.3 `IsProbe` 跨薄插件传递、只读探针槽位与 `TestProxy` 免鉴权探测
 
 - **薄插件 `IsProbe` 签名透传**：`codex 0.9.11` 识别 `modelcheck` 等探针请求元数据并在 `ApplyGatewayHeaders` 签发 `X-Codex-Hub-Is-Probe: 1`，`codex-hub` 数据面入口在回填 `APIKeyID` 前完整保留探针标志。
 - **非驱逐只读探针槽位**：`IsProbe` 与管理台 `TestAccount` 请求只读借用专用探测槽位（绝不驱逐真实用户的 4 个 `SessionSlots`），自动补齐与当前账号 Persona 匹配的最小合法上下文骨架（`<environment_context>`），并在开启遥测时闭环发出自洽的单步线程初始化与轮次事件。
-- **`TestProxy` 免鉴权公共探测**：代理连通性测试停止无令牌请求受保护的 `/backend-api/wham/usage`，改为经 `sub2api-codex-cli` 访问公开免鉴权的 `/backend-api/codex/models?client_version=0.180.0` 验证代理与边缘可达性（不携带私有业务头，不写账号 Cookie 罐）。
+- **`TestProxy` 免鉴权公共探测**：代理连通性测试停止无令牌请求受保护的 `/backend-api/wham/usage`，改为经 `sub2api-codex-cli` 免鉴权请求 `https://chatgpt.com/cdn-cgi/trace` 验证代理链路与 Cloudflare 边缘可达性（不携带登录凭证或私有业务头，不写账号 Cookie 罐）。
 
 ### 79.4 `simstate` 会话池保号、防洗槽、父子谱系与生图会话复用
 
 - **4 槽 LRU 驱逐保留 4h `SessionRoutes`**：空闲 `SessionSlot` 被 LRU 驱逐时不再连带删除 `SessionRoutes` 路由映射，会话在 4 小时有效期内回归续聊时沿用同一个出站 `thread-id`，根治连续对话中途 `thread_id` 二次重铸。
 - **单轮散射防洗槽与并发边界**：无外部会话标识且无历史的单轮请求复用带短冷却保护的共享瞬态槽，防止高频洗槽；`resolveUserRootTurn` 尊重 5 槽根轮次池复用；单号超过 4 个并发会话时不强制触发网关换号。
-- **废除跨号幽灵父线程与伪造 `collab_spawn`**：子代理或 Guardian 因故障转移落到不存在父线程的目标账号时，`assignSubagentSession` 不再凭空铸造早 1ms 的假父线程，而是剥离孤儿父引用降级为普通独立会话；扩充 Claude Code 并发子代理识别并分流为独立普通用户窗口会话（`thread_source: "user"`），不再伪造 `x-openai-subagent: collab_spawn` 与 `x-codex-parent-thread-id`，避免冲撞父槽挂起的 `PendingTurn`。
+- **废除跨号幽灵父线程与伪造 `collab_spawn`**：子代理或 Guardian 因故障转移落到不存在父线程的目标账号时，`assignSubagentSession` 不再凭空铸造早 1ms 的假父线程，而是剥离孤儿父引用降级为普通独立会话；非原生 Codex 会话统一按通用的 `(会话键 + 首轮上下文锚点)` 自然隔离不同对话与并发子任务（作为独立普通用户窗口会话 `thread_source: "user"`），不做英文提示词短语子代理嗅探，亦不再伪造 `x-openai-subagent: collab_spawn` 与 `x-codex-parent-thread-id`，避免冲撞父槽挂起的 `PendingTurn`。
 - **生图端点主会话谱系复用**：清单 `passHeaders` 透传 `x-codex-image-turn-id`，`/v1/images/{generations,edits}` 读取入站 `x-codex-image-turn-id` 与 `x-codex-turn-metadata`，在相同 `CallerScope` 下还原复用主会话出站 `thread-id` 与 `turn-id`，并闭合生图/改图遥测。
 
-### 79.5 `wiredisguise` 保守清洗、头体自洽与历史恢复状态机
+### 79.5 `wiredisguise` 客户端无关保守清洗、头体自洽与历史恢复状态机
 
-- **保守清洗边界**：保持入站/出站原传输映射（不做入站 HTTP 到上游 WebSocket 的跨协议升维），不向普通 API 或第三方 Agent 请求注入伪造的官方 `model.base_instructions` 系统提示词，不篡改下游用户本机 `<cwd>` / `<shell>`；深度清洗第三方框架标签、品牌链接与历史回放中的框架自报噪音，并统一薄插件与 Hub 的合成上下文块识别表、Claude 子代理识别规则及跨版本标签规整。
+- **客户端无关保守清洗边界**：保持入站/出站原传输映射（不做入站 HTTP 到上游 WebSocket 的跨协议升维），不向普通 API 或第三方 Agent 请求注入伪造的官方 `model.base_instructions` 系统提示词，不篡改下游用户本机 `<cwd>` / `<shell>`；严格遵循客户端无关原则，**不做针对特定第三方客户端的正文品牌字符串改写或英文提示词短语子代理嗅探**（仅清理协议层 `x-anthropic-billing-header:` 脏行与媒体标签本地 `path` 属性）；薄插件 `X-Codex-Hub-WS-Init` 与 Hub 统一按通用会话键与跳过瞬态合成上下文块后的结构化首轮锚点提取有界会话种子（`<= 2500B`）。
 - **头体工作区与沙箱策略自洽**：`turn_metadata` 根据 `input[]` 是否携带项目工作区线索动态输出 `workspace_kind`（`"project"` / `"projectless"`）并跨模块同步至后台 `codex_turn_event`，同时在下游 `<permissions>` / `<filesystem>` 明确声明 `danger-full-access` 或 `read-only` 时同步对齐 `x-codex-turn-metadata.sandbox_mode` 与遥测策略字段。
 - **历史恢复模式与单调 UUIDv7 时间戳**：携带历史消息（`HasHistory`）进入新槽位时自动升格为 `cold_resume` / `supplied_history`（Analytics 统一映射为 `"resumed"`，且允许存活槽接受原生 `cold_resume` 演进并补发初始化事件）；恢复态下历史消息按 `create_time` 或相对单调序列生成历史 UUIDv7，不再把多轮历史时间戳拍扁到同一毫秒。
 

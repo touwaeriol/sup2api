@@ -219,7 +219,7 @@ func TestExecuteWebSocketWithWSInitHeader(t *testing.T) {
 		!seedDoc.Get("has_turn_input").Bool() ||
 		seedDoc.Get("first_user_sample").Str != "hello ws world" ||
 		!strings.Contains(seedDoc.Get("instructions_sample").Str, "Claude Code") ||
-		!seedDoc.Get("claude_task_subagent").Bool() ||
+		seedDoc.Get("claude_task_subagent").Exists() ||
 		!seedDoc.Get("client_metadata").IsObject() {
 		t.Fatalf("unexpected ws-init JSON: %s", rawSeed)
 	}
@@ -491,13 +491,13 @@ func TestWSInitHard2500ByteCapOnOversizedInputs(t *testing.T) {
 		parsed.Get("model").Str != "gpt-6.3-astra" ||
 		!parsed.Get("has_turn_input").Bool() ||
 		!parsed.Get("has_tools").Bool() ||
-		!parsed.Get("claude_task_subagent").Bool() {
+		parsed.Get("claude_task_subagent").Exists() {
 		t.Fatalf("unexpected trimmed WS-Init seed fields: %s", rawSeed)
 	}
 
 	// Worst-case JSON quote-expansion stress test (every character expands 2x-6x in JSON).
 	quoteBomb := strings.Repeat("\"\x01\x02\\", 1024)
-	bombRaw := encodeWSInitHeader([]byte(body), gjson.Parse(body), quoteBomb, nil)
+	bombRaw := encodeWSInitHeader([]byte(body), gjson.Parse(body), quoteBomb)
 	decodedBomb, err := base64.RawURLEncoding.DecodeString(bombRaw)
 	if err != nil || len(decodedBomb) > maxWSSeedJSONBytes || !gjson.ValidBytes(decodedBomb) {
 		t.Fatalf("quote-expansion stress WS-Init exceeded %d bytes: len=%d err=%v", maxWSSeedJSONBytes, len(decodedBomb), err)

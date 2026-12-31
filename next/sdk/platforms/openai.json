@@ -409,14 +409,6 @@
         {
           "type": "header",
           "name": "x-codex-image-turn-id"
-        },
-        {
-          "type": "body",
-          "path": "metadata.user_id"
-        },
-        {
-          "type": "body",
-          "path": "user"
         }
       ],
       "ttlSeconds": 14400,

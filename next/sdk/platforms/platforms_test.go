@@ -74,7 +74,10 @@ func TestBuiltinPlatforms(t *testing.T) {
 					t.Errorf("openai-prompt-cache-key ttlSeconds = %d, want 14400", r.TTLSeconds)
 				}
 				// Parent-thread keys MUST precede prompt_cache_key so spawned subagents
-				// and guardian reviews route to the parent thread's account.
+				// and guardian reviews route to the parent thread's account. Every source
+				// MUST remain session-scoped (CONTRACTS §169): low-cardinality user-level
+				// fields such as body:metadata.user_id and body:user would collapse all
+				// conversations of a user onto one session and prompt_cache_key.
 				wantSources := []manifest.StickyKeySource{
 					{Type: "header", Name: "x-codex-parent-thread-id"},
 					{Type: "body", Path: "client_metadata.x-codex-parent-thread-id"},
@@ -85,8 +88,6 @@ func TestBuiltinPlatforms(t *testing.T) {
 					{Type: "header", Name: "conversation_id"},
 					{Type: "header", Name: "x-session-id"},
 					{Type: "header", Name: "x-codex-image-turn-id"},
-					{Type: "body", Path: "metadata.user_id"},
-					{Type: "body", Path: "user"},
 				}
 				if !slices.Equal(r.KeySources, wantSources) {
 					t.Errorf("openai-prompt-cache-key keySources = %+v, want %+v", r.KeySources, wantSources)

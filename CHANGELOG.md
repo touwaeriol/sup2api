@@ -8,21 +8,21 @@
 
 开发完成、尚未上线的改动。发布时改成发布日期的一节，补上提交、实际版本号和发布过程。
 
-### codex 0.9.11、codex-hub、sub2api-codex-cli 与内置粘性规则更新（尚未上线；无核心、插件与 Hub 数据库迁移，可走 `rolling-v1` 滚动升级；插件协议 4、Host API 11 与 `hostCompat >=0.3.34 <0.4.0` 不变）：单客户端全场景特征收敛、4 小时父子粘性路由与遥测对账加固
+### 核心 0.3.36、codex 0.9.11、codex-hub 与 sub2api-codex-cli（尚未上线；无核心、插件与 Hub 数据库迁移，可走 `rolling-v1` 滚动升级；界面包 4.6.0、网关仍 0.1.141、插件协议 4、Host API 11 与 `codex` `hostCompat >=0.3.34 <0.4.0` 不变）：单客户端全场景特征收敛、4 小时会话粒度父子粘性路由与遥测对账加固
 
 - **客户端身份保留全平台可选，默认按 `installation_id` 派生 30 组 `Linux · CLI`**（`codex` 0.9.11、`codex-hub`，CONTRACTS §177.3、`PLUGIN-CODEX.md` 第 79 节）：
   - 插件原生界面与 `codex-hub` 管理台完整保留 `Linux · CLI`、`MacOS · CLI`、`Windows · CLI`、`MacOS · Desktop`、`Windows · Desktop` 及自定义 User-Agent 选项，显式选择的身份原样生效并由 `sub2api-codex-cli` 按 OS 双栈联动。
-  - 全局与单账号均未显式指定客户端身份时，默认不再回退单一 `MacOS · Desktop`，改为按账号 `installation_id` 从 30 组官方真实 `Linux · CLI`（`codex-tui/0.180.0`）确定性派生专属身份（走静态 OpenSSL HTTP/1.1），消除 OAuth 登录后保存跳变与多账号同 UA；保存未改动身份的表单不再误发清场覆盖。
-- **内置 OpenAI 与 Anthropic 粘性规则对齐 4 小时窗口与父子同号路由**（CONTRACTS §15.5、§169）：
-  - `openai-prompt-cache-key` 新增匹配 `openai.images`，默认 `ttlSeconds` 由 `3600` 提升至 `14400`（4 小时），键源置顶父线程键 `header:x-codex-parent-thread-id`、`body:client_metadata.x-codex-parent-thread-id`（确保原生子代理与 Guardian 审查请求命中父会话所在账号），并补齐连字符 `header:session-id` / `header:thread-id`（覆盖裸 prewarm WebSocket 重连）、生图关联头 `header:x-codex-image-turn-id` 及 `body:metadata.user_id` / `body:user` 回退；无显式会话键的多轮请求支持按首条非系统用户消息派生确定性粘性种子。
+  - 全局与单账号均未显式指定客户端身份时，默认不再回退单一 `MacOS · Desktop`，改为按账号 `installation_id` 从 30 组官方真实 `Linux · CLI`（`codex-tui/0.180.0`）确定性派生专属身份（走静态 OpenSSL HTTP/1.1），分散多账号默认 UA（30 组确定性派生）并消除授权后保存跳变；存量空 UA 账号在请求准备前检测到 `PersonaHash` 变更时自动前置清场旧 Cookie、会话槽位与线程状态（保留同号 `cli:enc` 密文环）；保存未改动身份的表单不再误发清场覆盖。
+- **内置 OpenAI 与 Anthropic 粘性规则对齐 4 小时窗口与会话粒度父子同号路由**（核心 `0.3.36`，CONTRACTS §15.5、§169）：
+  - `openai-prompt-cache-key` 新增匹配 `openai.images`，默认 `ttlSeconds` 由 `3600` 提升至 `14400`（4 小时），严守 CONTRACTS §169 会话粒度契约，严格保留 9 项会话/父线程级键源：置顶父线程键 `header:x-codex-parent-thread-id`、`body:client_metadata.x-codex-parent-thread-id`（确保原生子代理与 Guardian 审查请求命中父会话所在账号），其后依次为 `body:prompt_cache_key`、连字符 `header:session-id` / `header:thread-id`（覆盖裸 prewarm WebSocket 重连）、`header:session_id`、`header:conversation_id`、`header:x-session-id` 与生图关联头 `header:x-codex-image-turn-id`（不含低基数用户级 `body:metadata.user_id` 与 `body:user`）。
   - `claude-code-session` 默认 `ttlSeconds` 同步提升至 `14400`，键源依次为 `body:metadata.user_id`、`header:x-claude-code-session-id`、`header:x-session-id`、`header:session_id`。未改过的内置规则在核心启动时自动同步生效。
 - **探针 `IsProbe` 跨薄插件透传、只读探针槽位与免鉴权代理测试**（`codex` 0.9.11、`codex-hub`）：
   - `codex` 0.9.11 对 `modelcheck` 等探针请求签发 `X-Codex-Hub-Is-Probe: 1`；探针与管理台账号测试只读借用专用探测槽位（不再挤出真实用户的 4 个会话槽位），自动补齐 Persona `<environment_context>` 骨架并使线级 `analytics_enabled` 与后台单步事件自洽。
-  - “测试代理”改为经 `sub2api-codex-cli` 访问公开免鉴权的 `/backend-api/codex/models?client_version=0.180.0`，不再无令牌请求 `/backend-api/wham/usage`。
-- **会话槽位 4 小时保号、谱系收敛与请求体保守清洗**（`codex-hub`）：
+  - “测试代理”改为经 `sub2api-codex-cli` 免鉴权请求 `https://chatgpt.com/cdn-cgi/trace` 验证代理链路与 Cloudflare 边缘可达性（不携带登录凭证或私有业务头，不写账号 Cookie 罐），不再无令牌请求 `/backend-api/wham/usage`。
+- **会话槽位 4 小时保号、谱系收敛与客户端无关请求体保守清洗**（`codex` 0.9.11、`codex-hub`）：
   - 4 槽会话池 LRU 驱逐空闲槽位时保留 4 小时 `SessionRoutes` 路由映射，同一会话在 4 小时内续聊不再中途更换出站 `thread-id`；无状态单轮请求复用瞬态借用槽防洗槽（单号超过 4 个并发会话时不强制触发网关换号）。
-  - 跨账号故障转移的子代理不再在目标账号铸造早 1ms 的假父线程；`/v1/images/*` 还原复用主对话 `thread-id` / `turn-id`；Claude Code 并发子代理分流为独立普通用户窗口会话，不再伪造 `collab_spawn` 或冲撞父线程挂起轮次。
-  - 保持保守清洗（不向普通 API 或第三方 Agent 请求注入伪造官方 `model.base_instructions`，不改写用户本机 `<cwd>` / `<shell>`），深度清洗第三方框架标签与品牌链接，动态对齐头体 `workspace_kind` 与 `sandbox_mode`；带历史进入新槽位自动标记 `cold_resume` / `supplied_history` 并保持历史消息单调 UUIDv7 时间戳。
+  - 跨账号故障转移的子代理不再在目标账号铸造早 1ms 的假父线程；`/v1/images/*` 还原复用主对话 `thread-id` / `turn-id`；非原生 Codex 会话统一按通用的 `(会话键 + 首轮上下文锚点)` 自然隔离不同对话与并发子任务，不再伪造 `collab_spawn` 或冲撞父线程挂起轮次。
+  - 遵循客户端无关原则保持保守清洗（不向普通 API 或第三方 Agent 请求注入伪造官方 `model.base_instructions`，不改写用户本机 `<cwd>` / `<shell>`，不做针对特定第三方客户端的正文品牌字符串改写或英文提示词短语子代理嗅探，仅清理协议层 `x-anthropic-billing-header:` 脏行与媒体标签本地 `path` 属性），动态对齐头体 `workspace_kind` 与 `sandbox_mode`；带历史进入新槽位自动标记 `cold_resume` / `supplied_history` 并保持历史消息单调 UUIDv7 时间戳。
 - **遥测对账闭环与 `sub2api-codex-cli` WebSocket 握手失败观测**（`codex-hub`、`sub2api-codex-cli`）：
   - `sub2api-codex-cli` 在携带观测上下文的上游 WebSocket 非 `101` HTTP 握手拒绝（如 `426 Upgrade Required`、`403`、`502` 等）时发射 `headers("ws", status)` + 唯一 1 条 `transport: "ws"` 的失败 `turn_done("ws", status)`（纯网络/TLS 建连失败发射单条 `turn_done("ws", 0)`，含 `duration_ms`、`connect_ms` 与错误摘要，与正常 `101` 会话严格互斥），由 `codex-hub` 关联去重记录单次 `codex.websocket.connect{success="false"}` 与 `connect.duration_ms`（跳过未完成 `101` 握手的 `websocket.request` / `websocket.event`）；`codex.websocket.continuation` 移至建连确认后记录，`codex.transport.fallback_to_http` 仅在真实传输降级时触发，并支持短窗口 WebSocket 断线重连防双终态。
   - 修复辅助请求孤儿 `codex_turn_event`、外源动态工具多步计数悖论与独立 `/compact` 条件反转；15 分钟空闲休眠不再重置 `ProcessStartRecorded`，满 `6h..10h` 驻留期轮换前先导出残余 OTLP 分片；冷启动首包有界预热 `accounts/check` Cookie，补齐启动期/剥离推理项 OTLP 指标及 `/wham/rate-limit-reset-credits`、`/wham/workspace-messages`、父线程 `codex_guardian_review` 配对。

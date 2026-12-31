@@ -30,7 +30,7 @@
 
 - `codex-hub`（单实例部署，托管 `sub2api-codex-cli 0.180.0`）的核心使命是将外层多节点、多租户 `sup2api` 的异构下游 API 流量，收敛伪装成**每个上游 ChatGPT 订阅账号唯一的单机官方 Codex 客户端实例**。
 - 每个上游账号严格锚定一套单机客户端运行时特征：
-  - 固定账号级 UUIDv4 `installation_id` 与一致的客户端 `Originator` / `User-Agent`（客户端身份保留全平台用户自由可选（`Linux · CLI`、`MacOS · CLI`、`Windows · CLI`、`MacOS · Desktop`、`Windows · Desktop` 及自定义），未显式指定时默认采用按账号 `installation_id` 确定性派生的 30 组官方 `Linux · CLI`（`codex-tui/0.180.0`）；锁旧版账号按版本自动门控 `0.180.0` 专属线特征与遥测）；
+  - 固定账号级 UUIDv4 `installation_id` 与一致的客户端 `Originator` / `User-Agent`（客户端身份保留全平台用户自由可选（`Linux · CLI`、`MacOS · CLI`、`Windows · CLI`、`MacOS · Desktop`、`Windows · Desktop` 及自定义），未显式指定时默认采用按账号 `installation_id` 确定性派生的 30 组官方 `Linux · CLI`（`codex-tui/0.180.0`）以分散多账号默认 UA 并消除授权后保存跳变；存量空 UA 账号在请求准备前检测到 `PersonaHash` 变更时自动前置清场旧 Cookie、会话槽位与线程状态（保留同号 `cli:enc` 密文环）；锁旧版账号按版本自动门控 `0.180.0` 专属线特征与遥测）；
   - 与 `User-Agent` OS 家族严格匹配的 TLS ClientHello（JA3/JA4）、ALPN、HTTP/2 帧或 HTTP/1.1 请求头顺序/大小写；
   - 有界会话槽位池（`SessionPoolSize`）、根用户轮次配额池（`TurnPoolSize`）、按 `(account_id, proxy_fp)` 隔离的连接池与 RFC 6265 Cookie 罐；
   - 基准 8 小时（`6h..10h` 非滑动上限）进程驻留窗口与 15 分钟空闲停机归零。
@@ -44,13 +44,13 @@
 - 当 `telemetry_enabled = false` 时：
   - **必须保留官方元数据骨架**（仅写 `"analytics_enabled": false`，**严禁整块删除 `x-codex-turn-metadata` 头或 `client_metadata` 对象**，以免暴露无元数据的裸脚本特征）；
   - 后台**立即停发** Analytics / Statsig OTLP 导出、阻断并排空待发队列、**不暂存 `PendingTurn`**，并将遥测截止水位（cutoff）持久化至 Valkey（防止进程重启或重新开启后补发关停前旧事件）。
-- **下游脏特征永久无条件清洗**：无论 `telemetry_enabled` 开闭，下游真实工作区路径 `workspaces`、本地 Git 信息、`traceparent` / `baggage` / `x-b3-*` / `x-forwarded-*` / `cf-*` / `accept-language`、第三方客户端 UA、媒体包装标签本地 `path`、非官方动态工具名与私有 MCP 服务名（永不上报 `codex_mcp_tool_call_event`）**永远无条件剔除或脱敏**。
+- **下游脏特征永久无条件清洗与客户端无关原则**：无论 `telemetry_enabled` 开闭，下游真实工作区路径 `workspaces`、本地 Git 信息、`traceparent` / `baggage` / `x-b3-*` / `x-forwarded-*` / `cf-*` / `accept-language`、第三方客户端 UA、协议层 `x-anthropic-billing-header:` 脏行、媒体包装标签本地 `path` 属性、非官方动态工具名与私有 MCP 服务名（永不上报 `codex_mcp_tool_call_event`）**永远无条件剔除或脱敏**；同时严格遵循客户端无关原则，**不做针对特定第三方客户端的正文品牌字符串改写或英文提示词短语子代理嗅探**。
 
 ### 3. 同上游账号内的多调用方强隔离红线（单客户端多窗口模型）
 
 - 真实单机官方 Codex 客户端天然并发运行多个独立线程（多 IDE 窗口、多终端、父子 Subagent）。同一上游账号可并发服务多个下游调用方，但**严禁不同调用方共享同一上游线程或推理密文上下文**。
 - 经网关签名（`X-Codex-Hub-Gateway-Sig`）核验的下游身份 `(UserID, APIKeyID)` 构成 `CallerScope`：
-  - **所有外部传入的会话与线程标识**——**包括客户端自带的合法 UUIDv7**、`session-id`、`thread-id`、`x-codex-window-id`、`x-codex-parent-thread-id`、`prompt_cache_key`、`ext_user:`、`sfp:`、`cc_sess:` 等——**必须一律做确定性调用方加盐隔离（Caller-Scoped Salting）**；
+  - **所有外部传入的会话与线程标识**——**包括客户端自带的合法 UUIDv7**、`session-id`、`thread-id`、`x-codex-window-id`、`x-codex-parent-thread-id`、`prompt_cache_key`、`ext_user:`、`sfp:`、`cc_sess:` 等——**必须一律做确定性调用方加盐隔离（Caller-Scoped Salting）**；非原生 Codex 会话统一按通用的 `(会话键 + 首轮上下文锚点)` 自然隔离不同对话与并发子任务；
   - `ResponseLineage`（`resp:<acct>:<resp_id>`）必须记录并强校验 `CallerScope`，严防跨用户推理密文回填（`thr:rs`）串线、跨用户 `previous_response_id` 越权续接与单线程历史跳变。
 - **`x-codex-turn-state` 单轮严格边界**：严格遵循官方 `ModelClientSession` 单轮（single-turn tool continuation / retry）契约——**仅限同一用户轮次（同一 `active_user_turn_anchor`）内的工具续步/重试自动回放；一旦进入新用户轮次，必须清空已存状态并屏蔽入站请求或 WebSocket 握手携带的旧 `x-codex-turn-state` 头，严禁跨用户轮次重放**。
 
@@ -60,7 +60,7 @@
   - **严禁在 `codex-hub` 服务端持久化全量明文聊天记录来为无状态 HTTP 请求重建历史**；
   - HTTP 直调 `/v1/responses` 若携带非空 `previous_response_id`，**必须直接返回 `HTTP 400`（`invalid_request_error`）**；增量 `previous_response_id` 续接仅在原生 WebSocket 连接内（及 `sup2api` 核心 `wsBridge` 会话内）受支持。
 - **`X-Codex-Hub-WS-Init` 职责与 `<= 2500B` 硬上限**：
-  - `X-Codex-Hub-WS-Init`（原始 JSON **严格封顶 `<= 2500B`**，base64url 编码）**仅用于 `sup2api -> codex-hub` 内网 HTTP 101 握手阶段预选会话槽位和推导上游握手头**；
+  - `X-Codex-Hub-WS-Init`（原始 JSON **严格封顶 `<= 2500B`**，base64url 编码）**仅用于 `sup2api -> codex-hub` 内网 HTTP 101 握手阶段预选会话槽位和推导上游握手头**，只提取通用的会话键与跳过瞬态合成块后的结构化首轮上下文锚点（不做任何英文提示词短语子代理嗅探；入站会话头经 `manifest.json` `passHeaders` 原样转发）；
   - `codex-hub` 入口读取后即刻剥离，**绝不发往上游，也绝不替代握手完成后紧接着传输的完整无损首帧 `response.create` JSON**。
 
 ### 5. 上游防 400 参数整形 vs 整流开关（`encrypted_rectify_enabled`）边界

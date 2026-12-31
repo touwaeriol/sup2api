@@ -419,7 +419,9 @@ func TestBuiltinOpenAIAndAnthropicStickyPriorityAndImages(t *testing.T) {
 		return c.stickyValue(ctx, oaiRule)
 	}
 
-	// Strict priority: parent-thread header > body client_metadata.x-codex-parent-thread-id > prompt_cache_key > hyphen/underscore headers > image turn > metadata.user_id > user.
+	// Strict priority across the 9 session/parent-thread keySources (CONTRACTS §169):
+	// parent-thread header > body client_metadata.x-codex-parent-thread-id > prompt_cache_key > hyphen/underscore headers > image turn.
+	// Low-cardinality user-level fields (body:metadata.user_id, body:user) are excluded so distinct conversations never collide.
 	fullHeaders := map[string]string{
 		"X-Codex-Parent-Thread-Id": "019b-hdr-parent",
 		"Session-Id":               "hdr-sess-hyphen",
@@ -452,8 +454,34 @@ func TestBuiltinOpenAIAndAnthropicStickyPriorityAndImages(t *testing.T) {
 		`{"model":"gpt-6.3-astra","metadata":{"user_id":"meta-user-1"}}`))
 	require.Equal(t, "hdr-img-turn", evalOpenAI(map[string]string{"X-Codex-Image-Turn-Id": "hdr-img-turn"},
 		`{"model":"gpt-image-2","prompt":"cat","metadata":{"user_id":"meta-user-1"},"user":"plain-user-1"}`))
-	require.Equal(t, "meta-user-1", evalOpenAI(nil, `{"model":"gpt-6.3-astra","metadata":{"user_id":"meta-user-1"},"user":"plain-user-1"}`))
-	require.Equal(t, "plain-user-1", evalOpenAI(nil, `{"model":"gpt-6.3-astra","user":"plain-user-1"}`))
+
+	// Regression (M1 / CONTRACTS §169): openai.chat and openai.responses requests carrying only
+	// user-level fields {"user":"new-api","metadata":{"user_id":"u-1"}} must extract "" for both
+	// stickyValue and sessionValue on openai-prompt-cache-key.
+	e.gw.rules.override = []*stickyRule{oaiRule}
+	for _, proto := range []string{"openai.chat", "openai.responses"} {
+		for _, userOnlyBody := range []string{
+			`{"user":"new-api","metadata":{"user_id":"u-1"}}`,
+			`{"model":"gpt-6.3-astra","user":"new-api","metadata":{"user_id":"u-1"}}`,
+		} {
+			ginCtx, _ := newTestContext(nil)
+			c := &call{
+				g:         e.gw,
+				gen:       e.gen,
+				ep:        endpointOf(t, builtinPlatform(t, manifest.PlatformOpenAI), proto),
+				model:     "gpt-6.3-astra",
+				principal: e.auth.keys[testKey],
+				c:         ginCtx,
+				body:      []byte(userOnlyBody),
+				stickyCfg: StickySettings{Enabled: true, DefaultTTLSeconds: 14400},
+			}
+			require.Equal(t, "", c.stickyValue(ctx, oaiRule), "%s stickyValue must be empty for user-only body", proto)
+			require.Equal(t, "", c.sessionValue(ctx), "%s sessionValue must be empty for user-only body", proto)
+			matchedR, matchedK := c.stickyMatch(ctx)
+			require.Nil(t, matchedR, "%s must not match sticky rule without a session key", proto)
+			require.Equal(t, "", matchedK)
+		}
+	}
 
 	// Parent and spawned child derive the exact same Redis sticky binding key even though the child carries its own prompt_cache_key.
 	parentKey := stickyKey(oaiRule, testGroup, "gpt-6.3-astra", "019b-parent-thread")
