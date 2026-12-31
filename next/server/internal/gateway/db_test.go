@@ -459,7 +459,7 @@ func TestSyncBuiltinDefaultsUpgradesUneditedLegacyRulesOnly(t *testing.T) {
 	if !oai.Exists() || oai.Get("enabled").Bool() || oai.Get("priority").Int() != 7 || oai.Get("customized").Bool() ||
 		oai.Get("ttl_seconds").Int() != 14400 ||
 		oai.Get("match.protocols.#").Int() != 4 || oai.Get("match.protocols.3").String() != "openai.images" ||
-		oai.Get("key_sources.#").Int() != 11 ||
+		oai.Get("key_sources.#").Int() != 9 ||
 		oai.Get("key_sources.0.name").String() != "x-codex-parent-thread-id" ||
 		oai.Get("key_sources.1.path").String() != "client_metadata.x-codex-parent-thread-id" ||
 		oai.Get("key_sources.2.path").String() != "prompt_cache_key" {
