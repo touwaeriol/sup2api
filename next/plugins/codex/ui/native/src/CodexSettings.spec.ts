@@ -7,6 +7,7 @@ import { cleanup, fakeCore, fakeHost, mountSettings as mount } from '@sub2api/ui
 import CodexSettings from './CodexSettings.vue'
 import { cachedAutomationDefaults, clearAutomation } from './automation'
 import { setHost, useCodexHost, type HubRemoteSettings, type HubSettingsRouteResponse } from './host'
+import messages from './messages'
 import { REMOTE_DEFAULTS } from './settings'
 
 type M = Record<string, any>
@@ -557,6 +558,14 @@ describe('CodexSettings', () => {
     const { w } = await mountSettings({})
     expect(input(w, 'hub-base-url').attributes('placeholder')).toBe('127.0.0.1:18900')
     expect(input(w, 'hub-api-key').attributes('placeholder')).toBe('cxh_adm_...')
+    for (const hint of [messages.zh.settings.hostModeHint, messages.en.settings.hostModeHint]) {
+      expect(hint).toContain('30')
+      expect(hint).toContain('Installation ID')
+      expect(hint).toContain('Linux · CLI')
+      expect(hint).toContain('codex-tui/{version}')
+      expect(hint).toContain('{originator}')
+      expect(hint).not.toContain('Ubuntu 24.4.0')
+    }
   })
 
   it('without edit rights every control is disabled and there is no save bar', async () => {

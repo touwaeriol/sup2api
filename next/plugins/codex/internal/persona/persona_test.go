@@ -168,3 +168,132 @@ func TestNormalizeBaseURLAndParseSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveAgentOriginatorUserAgentCoherenceAndInstallationPresets(t *testing.T) {
+	const winDesktopUA = "Codex Desktop/0.180.0 (Windows 10.0.26100; x86_64) unknown (Codex Desktop; 26.1215.22330)"
+	const instID = "550e8400-e29b-41d4-a716-446655440099"
+	wantInstOrig, wantInstUA := DefaultLinuxClientIdentity(instID)
+
+	cases := []struct {
+		name     string
+		acctUA   string
+		acctOrig string
+		pinned   bool
+		setUA    string
+		setOrig  string
+		instID   string
+		wantUA   string
+		wantOrig string
+	}{
+		{
+			name:     "unset identity without installationID uses Linux CLI preset 0",
+			wantUA:   DefaultUserAgent,
+			wantOrig: TUIOriginator,
+		},
+		{
+			name:     "unset identity with installationID derives deterministic Linux CLI preset",
+			instID:   instID,
+			wantUA:   wantInstUA,
+			wantOrig: wantInstOrig,
+		},
+		{
+			name:     "account explicit Codex Desktop originator without user_agent pairs macOS Desktop UA",
+			acctOrig: DesktopOriginator,
+			instID:   instID,
+			wantUA:   DefaultDesktopUserAgent,
+			wantOrig: DesktopOriginator,
+		},
+		{
+			name:     "settings explicit Codex Desktop originator without user_agent pairs macOS Desktop UA",
+			setOrig:  DesktopOriginator,
+			instID:   instID,
+			wantUA:   DefaultDesktopUserAgent,
+			wantOrig: DesktopOriginator,
+		},
+		{
+			name:     "account explicit codex-tui originator without user_agent overrides global Desktop coherently",
+			acctOrig: TUIOriginator,
+			setUA:    DefaultDesktopUserAgent,
+			setOrig:  DesktopOriginator,
+			instID:   instID,
+			wantUA:   wantInstUA,
+			wantOrig: TUIOriginator,
+		},
+		{
+			name:     "account explicit Codex Desktop originator without user_agent overrides global Linux CLI coherently",
+			acctOrig: DesktopOriginator,
+			setUA:    DefaultUserAgent,
+			setOrig:  TUIOriginator,
+			wantUA:   DefaultDesktopUserAgent,
+			wantOrig: DesktopOriginator,
+		},
+		{
+			name:     "account explicit Codex Desktop originator reuses matching global Windows Desktop UA",
+			acctOrig: DesktopOriginator,
+			setUA:    winDesktopUA,
+			setOrig:  DesktopOriginator,
+			wantUA:   winDesktopUA,
+			wantOrig: DesktopOriginator,
+		},
+		{
+			name:     "explicit codex_exec originator without user_agent pairs official codex_exec UA",
+			acctOrig: "codex_exec",
+			wantUA:   "codex_exec/0.180.0 (Ubuntu 24.4.0; x86_64) dumb",
+			wantOrig: "codex_exec",
+		},
+		{
+			name:     "explicit Codex CLI originator without user_agent pairs coherent Codex CLI UA",
+			acctOrig: "Codex CLI",
+			wantUA:   "Codex CLI/0.180.0 (Ubuntu 24.4.0; x86_64) xterm-256color (Codex CLI; 0.180.0)",
+			wantOrig: "Codex CLI",
+		},
+		{
+			name:     "explicit codex_atlas originator without user_agent pairs macOS client UA",
+			acctOrig: "codex_atlas",
+			wantUA:   "codex_atlas/0.180.0 (Mac OS 15.7.1; arm64) unknown (codex_atlas; 0.180.0)",
+			wantOrig: "codex_atlas",
+		},
+		{
+			name:     "legacy codex_cli_rs originator without UA falls back to default Linux CLI",
+			acctOrig: LegacyOriginator,
+			instID:   instID,
+			wantUA:   wantInstUA,
+			wantOrig: TUIOriginator,
+		},
+		{
+			name:     "legacy host-generated 0.173.0 codex_cli_rs UA migrates to default Linux CLI",
+			acctUA:   "codex_cli_rs/0.173.0 (Ubuntu 24.4.0; x86_64) xterm-256color",
+			acctOrig: LegacyOriginator,
+			wantUA:   DefaultUserAgent,
+			wantOrig: TUIOriginator,
+		},
+		{
+			name:     "pinned first-party UA preserves older version verbatim",
+			acctUA:   "codex-tui/0.177.3 (Debian 13.0.0; x86_64) tmux-256color (codex-tui; 0.177.3)",
+			pinned:   true,
+			wantUA:   "codex-tui/0.177.3 (Debian 13.0.0; x86_64) tmux-256color (codex-tui; 0.177.3)",
+			wantOrig: TUIOriginator,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got Agent
+			if tc.instID == "" {
+				got = ResolveAgent(tc.acctUA, tc.acctOrig, tc.pinned, tc.setUA, tc.setOrig)
+			} else {
+				got = ResolveAgentForInstallation(tc.acctUA, tc.acctOrig, tc.pinned, tc.setUA, tc.setOrig, tc.instID)
+			}
+			if got.UserAgent != tc.wantUA || got.Originator != tc.wantOrig {
+				t.Fatalf("got (%q, %q), want (%q, %q)", got.UserAgent, got.Originator, tc.wantUA, tc.wantOrig)
+			}
+			if !strings.HasPrefix(got.UserAgent, got.Originator+"/") {
+				t.Fatalf("UserAgent %q does not match Originator %q", got.UserAgent, got.Originator)
+			}
+		})
+	}
+
+	desktopDefault := (&Settings{Originator: DesktopOriginator}).ResolveDefaultAgent()
+	if desktopDefault.Originator != DesktopOriginator || desktopDefault.UserAgent != DefaultDesktopUserAgent {
+		t.Fatalf("Settings{Originator: Codex Desktop}.ResolveDefaultAgent() = %+v", desktopDefault)
+	}
+}

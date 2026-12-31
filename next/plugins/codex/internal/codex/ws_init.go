@@ -9,8 +9,6 @@ import (
 	"strings"
 
 	"github.com/tidwall/gjson"
-
-	"github.com/Sub2API-Devs/sup2api/next/plugins/codex/internal/codexprim"
 )
 
 const (
@@ -48,7 +46,6 @@ type wsInitSeed struct {
 	FirstUserSample    string            `json:"first_user_sample,omitempty"`
 	UserTurnTexts      []string          `json:"user_turn_texts,omitempty"`
 	HasTools           bool              `json:"has_tools,omitempty"`
-	ClaudeTaskSubagent bool              `json:"claude_task_subagent,omitempty"`
 	ClientMetadata     json.RawMessage   `json:"client_metadata,omitempty"`
 }
 
@@ -59,26 +56,13 @@ var preservedMetadataKeys = [...]string{
 	"thread_id",
 }
 
-var wsClaudeSubagentSignatures = [...]string{
-	"you are an agent for claude code",
-	"you are an agent for the coding agent",
-	"you are a subagent",
-	"running as a subagent",
-	"command execution specialist",
-	"file search specialist",
-	"software architect and planning specialist",
-	"codebase exploration specialist",
-	"general-purpose agent",
-	"spawned subagent",
-}
-
-func encodeWSInitHeader(bodyBytes []byte, root gjson.Result, effModel string, inboundHeaders map[string]string) string {
+func encodeWSInitHeader(bodyBytes []byte, root gjson.Result, effModel string) string {
 	seed := wsInitSeed{
 		Type:  "response.create",
 		Model: utf8Prefix(strings.TrimSpace(effModel), maxWSScalarIDBytes),
 	}
 	if root.IsObject() {
-		populateWSInitSeed(&seed, bodyBytes, root, inboundHeaders)
+		populateWSInitSeed(&seed, bodyBytes, root)
 	}
 	raw := marshalBoundedWSInitSeed(&seed, effModel)
 	return base64.RawURLEncoding.EncodeToString(raw)
@@ -126,17 +110,16 @@ func marshalBoundedWSInitSeed(seed *wsInitSeed, effModel string) []byte {
 		return raw
 	}
 	raw, _ := json.Marshal(wsInitSeed{
-		Type:               "response.create",
-		Model:              utf8Prefix(strings.TrimSpace(effModel), maxWSScalarIDBytes),
-		ServiceTier:        seed.ServiceTier,
-		HasTurnInput:       seed.HasTurnInput,
-		HasTools:           seed.HasTools,
-		ClaudeTaskSubagent: seed.ClaudeTaskSubagent,
+		Type:         "response.create",
+		Model:        utf8Prefix(strings.TrimSpace(effModel), maxWSScalarIDBytes),
+		ServiceTier:  seed.ServiceTier,
+		HasTurnInput: seed.HasTurnInput,
+		HasTools:     seed.HasTools,
 	})
 	return raw
 }
 
-func populateWSInitSeed(seed *wsInitSeed, bodyBytes []byte, root gjson.Result, inboundHeaders map[string]string) {
+func populateWSInitSeed(seed *wsInitSeed, bodyBytes []byte, root gjson.Result) {
 	seed.Type = utf8Prefix(cmp.Or(strings.TrimSpace(root.Get("type").Str), "response.create"), maxWSShortTokenBytes)
 	seed.ServiceTier = wsServiceTierSeed(root.Get("service_tier"))
 	seed.PromptCacheKey = utf8Prefix(strings.TrimSpace(root.Get("prompt_cache_key").Str), maxWSScalarIDBytes)
@@ -163,7 +146,6 @@ func populateWSInitSeed(seed *wsInitSeed, bodyBytes []byte, root gjson.Result, i
 	seed.InstructionsSample = utf8Prefix(strings.TrimSpace(instr), maxWSSampleBytes)
 	seed.HasTurnInput, seed.LeadingAnchorItems, seed.UserTurnTexts, seed.FirstUserSample =
 		extractWSTurnInputSamples(root.Get("input"), bodyBytes)
-	seed.ClaudeTaskSubagent = detectWSClaudeTaskSubagent(root, inboundHeaders)
 	seed.ClientMetadata = scrubWSClientMetadata(root.Get("client_metadata"))
 }
 
@@ -289,54 +271,6 @@ func appendWSUserTurnIfNonEmpty(turns []string, content gjson.Result) []string {
 		return turns
 	}
 	return append(turns, sample)
-}
-
-func extractWSClaudeParentHeader(inboundHeaders map[string]string) string {
-	return cmp.Or(
-		codexprim.LookupHeaderCI(inboundHeaders, "x-claude-code-parent-agent-id"),
-		codexprim.LookupHeaderCI(inboundHeaders, "x-claude-code-parent-session-id"),
-	)
-}
-
-func detectWSClaudeTaskSubagent(root gjson.Result, inboundHeaders map[string]string) bool {
-	if parentHdr := extractWSClaudeParentHeader(inboundHeaders); parentHdr != "" && !strings.HasPrefix(strings.ToLower(parentHdr), "conformance-client-") {
-		return true
-	}
-	switch strings.ToLower(codexprim.LookupHeaderCI(inboundHeaders, "x-claude-code-request-class")) {
-	case "subagent":
-		return true
-	case "main", "interactive", "background", "helper", "title":
-		return false
-	}
-	sys := collectWSLeadingSystemLower(root)
-	if sys == "" {
-		return false
-	}
-	for _, sig := range wsClaudeSubagentSignatures {
-		if strings.Contains(sys, sig) {
-			return true
-		}
-	}
-	return false
-}
-
-func collectWSLeadingSystemLower(root gjson.Result) string {
-	var sb strings.Builder
-	if inst := strings.TrimSpace(root.Get("instructions").Str); inst != "" {
-		sb.WriteString(strings.ToLower(inst))
-		sb.WriteByte('\n')
-	}
-	if in := root.Get("input"); in.IsArray() {
-		for _, item := range in.Array() {
-			role := item.Get("role").Str
-			if role != "developer" && role != "system" {
-				break
-			}
-			sb.WriteString(strings.ToLower(extractWSAnchorContentSample(item.Get("content"))))
-			sb.WriteByte('\n')
-		}
-	}
-	return sb.String()
 }
 
 func shortSHA256Hex(b []byte) string {
