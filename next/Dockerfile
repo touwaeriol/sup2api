@@ -44,7 +44,7 @@ RUN --mount=type=cache,id=sub2api-next-npm,target=/root/.npm \
 FROM ${GO_IMAGE} AS build
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.3.35
+ARG VERSION=0.3.36
 ARG GOPROXY=
 ARG REQUIRE_EXISTING_DEV_KEY=0
 ARG BUILD_MAX_PROCS=
@@ -60,7 +60,7 @@ RUN --mount=type=cache,id=sub2api-next-gomod,target=/go/pkg/mod \
 
 # -----------------------------------------------------------------------------
 FROM ${RUNTIME_IMAGE}
-ARG VERSION=0.3.35
+ARG VERSION=0.3.36
 LABEL org.opencontainers.image.title="sub2api-next" \
       org.opencontainers.image.version="${VERSION}"
 

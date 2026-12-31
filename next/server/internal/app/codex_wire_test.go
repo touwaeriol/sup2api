@@ -1269,7 +1269,7 @@ func tryStartCodexWireCoreOnce(t *testing.T, db *store.DB, mr *miniredis.Minired
 	}
 	go func() {
 		defer close(exited)
-		runErr = runCodexWireCore(ctx, cfg, "0.3.35", slog.New(slog.NewTextHandler(coreLog, nil)), func(b *boot) {
+		runErr = runCodexWireCore(ctx, cfg, "0.3.36", slog.New(slog.NewTextHandler(coreLog, nil)), func(b *boot) {
 			n.accMu.Lock()
 			n.acc = b.acc
 			n.accMu.Unlock()
