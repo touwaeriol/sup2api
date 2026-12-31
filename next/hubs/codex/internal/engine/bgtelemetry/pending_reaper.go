@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/codexprim"
@@ -68,6 +69,21 @@ func (o *OwnerSupervisor) reapStalePendingTurnsByCutoff(
 	}
 }
 
+func (o *OwnerSupervisor) hasActiveInFlightPendingTurn(accountID int64, kMeta string, pt *simstate.PendingTurnAggregate) bool {
+	if o == nil || pt == nil || strings.TrimSpace(pt.TurnID) == "" {
+		return false
+	}
+	turns := o.turns
+	if turns == nil && o.auth != nil {
+		turns = o.auth.turns
+	}
+	if turns == nil {
+		return false
+	}
+	logicalThr := strings.TrimPrefix(kMeta, simstate.KeyThreadMetaAccountPrefix(accountID))
+	return turns.HasOtherActiveAttempt(accountID, logicalThr, pt.ThreadID, pt.TurnID)
+}
+
 func (o *OwnerSupervisor) reapOnePendingTurnKey(
 	ctx context.Context,
 	accountID int64,
@@ -84,6 +100,9 @@ func (o *OwnerSupervisor) reapOnePendingTurnKey(
 	}, func(cur *simstate.ThreadMeta, exists bool) (bool, error) {
 		drained = nil
 		if !exists || cur.PendingTurn == nil {
+			return false, nil
+		}
+		if !checkMetaUpdated && o.hasActiveInFlightPendingTurn(accountID, kMeta, cur.PendingTurn) {
 			return false, nil
 		}
 		lastTurnMs := max(cur.PendingTurn.LastStepCompletedMs, cur.PendingTurn.StartedAtMs)

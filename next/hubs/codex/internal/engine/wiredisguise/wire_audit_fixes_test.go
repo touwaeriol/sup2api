@@ -401,19 +401,29 @@ func TestSinglePassInspectInboundFacts(t *testing.T) {
 		t.Fatalf("unexpected ToolOutputs: %+v", env.ToolOutputs)
 	}
 
-	// 2. Claude Code background title helper sharing x-claude-code-session-id -> PreferBorrow = true.
+	// 2. PreferBorrow honors explicit structured x-claude-code-request-class header and never sniffs English prompt text.
 	auxBody := []byte(`{
 		"model": "gpt-6-luna",
 		"instructions": "Generate a concise title (at most 5 words) for this conversation.",
 		"input": [{"role": "user", "content": "Help me debug Postgres locks"}]
 	}`)
-	envAux, err := InspectInbound(auxBody, map[string]string{
+	envNoHdr, err := InspectInbound(auxBody, map[string]string{
 		"x-claude-code-session-id": "550e8400-e29b-41d4-a716-446655440000",
 	}, InspectOptions{EmulateClient: true, NowMs: nowMs})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if envNoHdr.PreferBorrow {
+		t.Fatalf("PreferBorrow must not sniff English prompt phrases without explicit metadata, got %+v", envNoHdr)
+	}
+	envAux, err := InspectInbound(auxBody, map[string]string{
+		"x-claude-code-session-id":    "550e8400-e29b-41d4-a716-446655440000",
+		"x-claude-code-request-class": "title",
+	}, InspectOptions{EmulateClient: true, NowMs: nowMs})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !envAux.PreferBorrow {
-		t.Fatalf("expected PreferBorrow=true for Claude Code background title helper, got %+v", envAux)
+		t.Fatalf("expected PreferBorrow=true for explicit x-claude-code-request-class=title, got %+v", envAux)
 	}
 }

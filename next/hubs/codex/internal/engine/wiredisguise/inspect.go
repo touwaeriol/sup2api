@@ -192,7 +192,7 @@ func InspectInbound(rawBody []byte, inboundHeaders map[string]string, opts Inspe
 			IsProbe:            isProbe,
 			IsToolContinuation: scan.isToolContinuation,
 			HasHistory:         hasBodyHistory || clientSpec.PreviousResponseID != "" || isResumedOrForkedHistoryInit(historyInit),
-			PreferBorrow:       isAuxiliaryHelperCall(opts.ClientProtocol, clientSpec.ExternalSessKey, root, inboundHeaders, rawReqKind, threadSrc),
+			PreferBorrow:       isAuxiliaryHelperCall(inboundHeaders, rawReqKind, threadSrc),
 			EmulateClient:      opts.EmulateClient,
 			PopulateDefaults:   populateDefaults,
 		},
@@ -274,21 +274,16 @@ func inspectClientCorrelation(
 	clientTurn := firstNonEmpty(cmTurn, tm.Get("turn_id").Str)
 	turnFromHdrTM := cmTurn == "" && tmFromHeader && clientTurn != ""
 
+	rawParentThread := firstNonEmpty(cm.Get("x-codex-parent-thread-id").Str, tm.Get("parent_thread_id").Str, codexprim.LookupHeaderCI(inboundHeaders, "x-codex-parent-thread-id"))
 	var externalSessKey, anchorSeed string
 	if clientThr == "" && clientSess == "" {
-		if clientPCK == "" {
-			externalSessKey = extractExternalClientSessionKey(root, inboundHeaders, opts.SessionFingerprint, scan.anchorSeed)
-		} else {
-			externalSessKey = extractClaudeExplicitSessionKey(root, inboundHeaders)
-		}
+		externalSessKey, rawParentThread = resolveExternalSessionCorrelation(
+			root, inboundHeaders, clientPCK, opts.SessionFingerprint, scan.anchorSeed, bodyDigest, rawParentThread,
+		)
 		if externalSessKey == "" {
 			anchorSeed = scan.anchorSeed
 		}
 	}
-	rawParentThread := firstNonEmpty(cm.Get("x-codex-parent-thread-id").Str, tm.Get("parent_thread_id").Str, codexprim.LookupHeaderCI(inboundHeaders, "x-codex-parent-thread-id"))
-	externalSessKey, rawParentThread, subagent = applyClaudeSubagentCorrelation(
-		root, inboundHeaders, scan.anchorSeed, bodyDigest, externalSessKey, rawParentThread, subagent,
-	)
 	rawClientThrUUID, rawParentUUID, rawForkedUUID, clientOwnerKey := resolveClientOwnerAndLineageUUIDs(
 		tm, externalSessKey, clientThr, clientSess, clientPCK, rawParentThread, opts.UserID, opts.ApiKeyID, opts.NowMs,
 	)

@@ -230,11 +230,6 @@ func TestBlockB4567ScrubbingProvenanceMsgPrefixReasoningAndClaudeParent(t *testi
 	for _, forbidden := range []string{
 		"x-anthropic-billing-header",
 		"X-Anthropic-Billing-Header",
-		"You are Claude Code, Anthropic's official CLI for Claude.",
-		"<system-reminder>",
-		"</system-reminder>",
-		"<local-command-caveat>",
-		"</local-command-caveat>",
 		"<shell_version",
 		"Asia/Shanghai",
 		"2026-12-25",
@@ -248,17 +243,28 @@ func TestBlockB4567ScrubbingProvenanceMsgPrefixReasoningAndClaudeParent(t *testi
 			t.Fatalf("shaped wire body leaked forbidden fingerprint %q:\n%s", forbidden, outStr)
 		}
 	}
-	// Real filenames CLAUDE.md and .claude MUST stay 100% intact!
-	if !strings.Contains(outStr, "CLAUDE.md") || !strings.Contains(outStr, ".claude/settings.json") || !strings.Contains(outStr, ".claude/commands") {
-		t.Fatalf("real CLAUDE.md or .claude filenames were altered: %s", outStr)
+	// Downstream prompts, brand strings, tags, and real filenames MUST stay 100% verbatim!
+	for _, preserved := range []string{
+		"You are Claude Code, Anthropic's official CLI for Claude.",
+		"<system-reminder>",
+		"</system-reminder>",
+		"<local-command-caveat>",
+		"</local-command-caveat>",
+		"CLAUDE.md",
+		".claude/settings.json",
+		".claude/commands",
+	} {
+		if !strings.Contains(outStr, preserved) {
+			t.Fatalf("expected downstream prompt content %q preserved verbatim: %s", preserved, outStr)
+		}
 	}
 
 	g := gjson.ParseBytes(sh.Body)
 	if strings.Contains(outStr, "<context_note>") || strings.Contains(outStr, "</context_note>") {
 		t.Fatalf("fake <context_note> XML tags must never be injected: %s", outStr)
 	}
-	// input[0]: promoted custom instructions -> billing stripped, brand neutralized, unwrapped cleanly, msg_<uuidv7> + turn_id + create_time + generic.developer_instructions.
-	wantInstr := "You are an interactive CLI coding agent.\nRead CLAUDE.md and .claude/settings.json carefully."
+	// input[0]: promoted custom instructions -> billing stripped, prompt text preserved 100% verbatim, msg_<uuidv7> + turn_id + create_time + generic.developer_instructions.
+	wantInstr := "You are Claude Code, Anthropic's official CLI for Claude.\n<system-reminder>Read CLAUDE.md and .claude/settings.json carefully.</system-reminder>"
 	if g.Get("input.0.content.0.text").Str != wantInstr ||
 		!g.Get("input.0.internal_chat_message_metadata_passthrough.turn_id").Exists() ||
 		!g.Get("input.0.internal_chat_message_metadata_passthrough.create_time").Exists() ||
@@ -266,9 +272,9 @@ func TestBlockB4567ScrubbingProvenanceMsgPrefixReasoningAndClaudeParent(t *testi
 		g.Get("input.0.internal_chat_message_metadata_passthrough.content_item_metadata.0.provenance.type").Str != "developer_instructions" {
 		t.Fatalf("promoted custom instructions mismatch: %s", g.Get("input.0").Raw)
 	}
-	// Billing-only system item was dropped; input[1] is developer item with billing part stripped and caveat unwrapped cleanly.
+	// Billing-only system item was dropped; input[1] is developer item with billing part stripped and caveat preserved verbatim.
 	if g.Get("input.1.role").Str != "developer" || len(g.Get("input.1.content").Array()) != 1 ||
-		g.Get("input.1.content.0.text").Str != "Caveat for .claude/commands" {
+		g.Get("input.1.content.0.text").Str != "<local-command-caveat>Caveat for .claude/commands</local-command-caveat>" {
 		t.Fatalf("developer message billing part strip mismatch: %s", g.Get("input.1").Raw)
 	}
 	// input[2]: <environment_context> scrubbed cleanly, msg_ UUIDv7 prefix, classified as environments.environment_context.
@@ -277,9 +283,9 @@ func TestBlockB4567ScrubbingProvenanceMsgPrefixReasoningAndClaudeParent(t *testi
 		g.Get("input.2.internal_chat_message_metadata_passthrough.content_item_kinds.0").Str != "environments.environment_context" {
 		t.Fatalf("environment_context user item mismatch: %s", g.Get("input.2").Raw)
 	}
-	// input[3]: user prompt with unwrapped <system-reminder> gets msg_ UUIDv7 prefix and user.text provenance.
+	// input[3]: user prompt with <system-reminder> preserved verbatim gets msg_ UUIDv7 prefix and user.text provenance.
 	if !strings.HasPrefix(g.Get("input.3.id").Str, "msg_") || strings.HasPrefix(g.Get("input.3.id").Str, "msg_input_") ||
-		g.Get("input.3.content.0.text").Str != "# CLAUDE.md\nPlan: keep Todo intact\nFix bug in main.go" ||
+		g.Get("input.3.content.0.text").Str != "<system-reminder>\n# CLAUDE.md\nPlan: keep Todo intact\n</system-reminder>\nFix bug in main.go" ||
 		g.Get("input.3.internal_chat_message_metadata_passthrough.content_item_kinds.0").Str != "user.text" {
 		t.Fatalf("user prompt item mismatch: %s", g.Get("input.3").Raw)
 	}
@@ -371,7 +377,7 @@ func TestBlockB4567ScrubbingProvenanceMsgPrefixReasoningAndClaudeParent(t *testi
 	}
 
 	turnA := []byte(`{"model":"gpt-6-sol","instructions":"x-anthropic-billing-header: cch=111;\n\nYou are Claude Code, Anthropic's official CLI for Claude.","input":[{"role":"user","content":"<system-reminder>note 1</system-reminder>"},{"role":"user","content":"real first prompt"}]}`)
-	turnB := []byte(`{"model":"gpt-6-sol","instructions":"x-anthropic-billing-header: cch=999;\n\nYou are an interactive CLI coding agent.","input":[{"role":"user","content":"<context_note>note 1</context_note>"},{"role":"user","content":"real first prompt"},{"role":"assistant","content":"ok"},{"role":"user","content":"second prompt"}]}`)
+	turnB := []byte(`{"model":"gpt-6-sol","instructions":"x-anthropic-billing-header: cch=999;\n\nYou are Claude Code, Anthropic's official CLI for Claude.","input":[{"role":"user","content":"<context_note>note 1</context_note>"},{"role":"user","content":"real first prompt"},{"role":"assistant","content":"ok"},{"role":"user","content":"second prompt"}]}`)
 	envA, _ := InspectInbound(turnA, nil, InspectOptions{EmulateClient: true, NowMs: nowMs})
 	envB, _ := InspectInbound(turnB, nil, InspectOptions{EmulateClient: true, NowMs: nowMs})
 	if envA.AnchorSeed == "" || envA.AnchorSeed != envB.AnchorSeed || len(envA.UserTurnDigests) != 1 || len(envB.UserTurnDigests) != 2 ||

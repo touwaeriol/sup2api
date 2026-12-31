@@ -101,18 +101,32 @@ func TestWorkspaceKindEndToEndParityAcrossWireDisguiseAndTurnAnalytics(t *testin
 			wantWire:  "projectless",
 		},
 		{
-			name:       "codex_desktop_with_agents_md_cue_emits_project_on_wire_and_analytics",
+			name:       "codex_desktop_with_cwd_cue_emits_project_on_wire_and_analytics",
 			accountID:  104,
 			originator: "Codex Desktop",
 			userAgent:  "Codex Desktop/0.180.0 (Mac OS 15.3.1; arm64) Electron (Codex Desktop; 26.1215.22330)",
 			rawBody: `{
 				"model": "gpt-6.3-astra",
 				"input": [
-					{"role": "developer", "content": "# AGENTS.md instructions for /Users/dev/app"},
+					{"role": "user", "content": "<environment_context>\n  <cwd>/Users/dev/app</cwd>\n</environment_context>"},
 					{"role": "user", "content": "fix build"}
 				]
 			}`,
 			wantWire: "project",
+		},
+		{
+			name:       "codex_desktop_plain_agents_md_without_cwd_emits_projectless_on_wire_and_analytics",
+			accountID:  108,
+			originator: "Codex Desktop",
+			userAgent:  "Codex Desktop/0.180.0 (Mac OS 15.3.1; arm64) Electron (Codex Desktop; 26.1215.22330)",
+			rawBody: `{
+				"model": "gpt-6.3-astra",
+				"input": [
+					{"role": "developer", "content": "# AGENTS.md instructions for /Users/dev/app"},
+					{"role": "user", "content": "what should AGENTS.md contain?"}
+				]
+			}`,
+			wantWire: "projectless",
 		},
 		{
 			name:       "codex_desktop_without_workspace_cue_emits_projectless_on_wire_and_analytics",

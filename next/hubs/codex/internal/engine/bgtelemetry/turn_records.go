@@ -9,7 +9,7 @@ import (
 
 const (
 	MaxActiveTurnRecords  = 4096
-	ActiveTurnRecordTTLMs = 10 * 60 * 1000
+	ActiveTurnRecordTTLMs = 60 * 60 * 1000
 )
 
 type activeTurnRecord struct {

@@ -21,6 +21,10 @@ func (s *AccountPoolState) allocateUserRootTurnAt(
 	if collisionForked {
 		s.TurnRoutes[scopePoolTurnKey(p.CallerScope, "turn:"+strings.ToLower(rootID))] = route
 		s.storeLineageKeys(p.CallerScope, slotIdx, rootID, contExp, nowMs, rootID, ownerSession)
+	} else if p.isStatelessScatter() && p.SynthesizedTurnUUID && strings.TrimSpace(p.RawClientTurnID) == "" {
+		if turnKey := p.effectiveTurnRouteKey(); turnKey != "" {
+			s.TurnRoutes[turnKey] = route
+		}
 	} else {
 		s.storeTurnRouteKeys(p, logicalRoot, rootID, route)
 		s.storeLineageKeys(p.CallerScope, slotIdx, rootID, contExp, nowMs, logicalRoot, p.TurnID, p.RawClientTurnID, rootID, thr, ownerSession)

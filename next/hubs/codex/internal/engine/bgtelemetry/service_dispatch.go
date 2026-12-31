@@ -16,8 +16,9 @@ func (s *Service) PrepareRequest(ctx context.Context, in PrepareInput) (PrepareO
 	if !s.IsTelemetryEnabled() {
 		in.TelemetryEnabled = false
 	}
+	preRotated := s.maybePreRotatePersonaBeforePrepare(ctx, in)
 	stateOut, err := s.stateMgr.PrepareTurnState(ctx, in.PrepareInput)
-	out := PrepareOutput{PrepareOutput: stateOut}
+	out := PrepareOutput{PrepareOutput: stateOut, personaPreRotated: preRotated}
 	if err != nil {
 		return out, err
 	}

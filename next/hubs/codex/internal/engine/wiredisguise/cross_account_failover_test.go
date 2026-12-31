@@ -294,20 +294,32 @@ func TestClaudeCodeSessionAndSubagentWithGatewayInjectedPromptCacheKey(t *testin
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ccMain := []byte(fmt.Sprintf(`{"model":"gpt-6-sol","prompt_cache_key":%q,"tools":[{"type":"function","name":"Bash"},{"type":"function","name":"Task"}],"input":[{"role":"user","content":"coordinate"}]}`, tc.pck))
-			ccSubA := []byte(fmt.Sprintf(`{"model":"gpt-6-sol","prompt_cache_key":%q,"instructions":"You are a file search specialist for Claude Code.","tools":[{"type":"function","name":"Bash"},{"type":"function","name":"Grep"}],"input":[{"role":"user","content":"subagent A"}]}`, tc.pck))
-			ccSubB := []byte(fmt.Sprintf(`{"model":"gpt-6-sol","prompt_cache_key":%q,"instructions":"You are a command execution specialist for Claude Code.","tools":[{"type":"function","name":"Bash"},{"type":"function","name":"Read"}],"input":[{"role":"user","content":"subagent B"}]}`, tc.pck))
-			ccAux := []byte(fmt.Sprintf(`{"model":"gpt-6-luna","prompt_cache_key":%q,"instructions":"Generate a concise title (at most 5 words) for this conversation.","input":[{"role":"user","content":"coordinate"}]}`, tc.pck))
+			ccMainTurn2 := []byte(fmt.Sprintf(`{"model":"gpt-6-sol","prompt_cache_key":%q,"tools":[{"type":"function","name":"Bash"},{"type":"function","name":"Task"}],"input":[{"role":"user","content":"coordinate"},{"role":"assistant","content":"ok"},{"role":"user","content":"follow up"}]}`, tc.pck))
+			ccSubA := []byte(fmt.Sprintf(`{"model":"gpt-6-sol","prompt_cache_key":%q,"instructions":"Custom worker prompt A without magic phrase.","tools":[{"type":"function","name":"Bash"},{"type":"function","name":"Grep"}],"input":[{"role":"user","content":"subagent A"}]}`, tc.pck))
+			ccSubB := []byte(fmt.Sprintf(`{"model":"gpt-6-sol","prompt_cache_key":%q,"instructions":"Custom worker prompt B without magic phrase.","tools":[{"type":"function","name":"Bash"},{"type":"function","name":"Read"}],"input":[{"role":"user","content":"subagent B"}]}`, tc.pck))
+			ccAux := []byte(fmt.Sprintf(`{"model":"gpt-6-luna","prompt_cache_key":%q,"input":[{"role":"user","content":"coordinate"}]}`, tc.pck))
+			auxHdrs := map[string]string{"x-claude-code-request-class": "title"}
+			for k, v := range tc.hdrs {
+				auxHdrs[k] = v
+			}
 
 			envMain, _, shMain := shapeTestWithOptions(t, 42, 7, "11111111-1111-4111-8111-111111111111", agent, auth, tc.hdrs, ccMain, nowMs, false, false, true)
+			envMain2, _, shMain2 := shapeTestWithOptions(t, 42, 7, "11111111-1111-4111-8111-111111111111", agent, auth, tc.hdrs, ccMainTurn2, nowMs+1000, false, false, true)
 			envSubA, _, shSubA := shapeTestWithOptions(t, 42, 7, "11111111-1111-4111-8111-111111111111", agent, auth, tc.hdrs, ccSubA, nowMs, false, false, true)
 			envSubB, _, shSubB := shapeTestWithOptions(t, 42, 7, "11111111-1111-4111-8111-111111111111", agent, auth, tc.hdrs, ccSubB, nowMs, false, false, true)
-			envAux, _, _ := shapeTestWithOptions(t, 42, 7, "11111111-1111-4111-8111-111111111111", agent, auth, tc.hdrs, ccAux, nowMs, false, false, true)
+			envAux, _, _ := shapeTestWithOptions(t, 42, 7, "11111111-1111-4111-8111-111111111111", agent, auth, auxHdrs, ccAux, nowMs, false, false, true)
 
-			if envMain.ExternalSessKey != "cc_sess:"+sessUUID {
-				t.Fatalf("main ExternalSessKey = %q, want cc_sess:%s", envMain.ExternalSessKey, sessUUID)
+			if !strings.HasPrefix(envMain.ExternalSessKey, "cc_sess:"+sessUUID+":anchor:") {
+				t.Fatalf("main ExternalSessKey = %q, want cc_sess:%s:anchor:...", envMain.ExternalSessKey, sessUUID)
 			}
-			if !strings.HasPrefix(envSubA.ExternalSessKey, "cc_sub:"+sessUUID+":") ||
-				!strings.HasPrefix(envSubB.ExternalSessKey, "cc_sub:"+sessUUID+":") ||
+			if envMain2.ExternalSessKey != envMain.ExternalSessKey || shMain2.Headers["thread-id"] != shMain.Headers["thread-id"] {
+				t.Fatalf("multi-turn ExternalSessKey/thread-id drifted: t1=(%q,%s) t2=(%q,%s)",
+					envMain.ExternalSessKey, shMain.Headers["thread-id"], envMain2.ExternalSessKey, shMain2.Headers["thread-id"])
+			}
+			if !strings.HasPrefix(envSubA.ExternalSessKey, "cc_sess:"+sessUUID+":anchor:") ||
+				!strings.HasPrefix(envSubB.ExternalSessKey, "cc_sess:"+sessUUID+":anchor:") ||
+				envSubA.ExternalSessKey == envMain.ExternalSessKey ||
+				envSubB.ExternalSessKey == envMain.ExternalSessKey ||
 				envSubA.ExternalSessKey == envSubB.ExternalSessKey ||
 				envSubA.RawParentThread != "" ||
 				envSubB.RawParentThread != "" ||

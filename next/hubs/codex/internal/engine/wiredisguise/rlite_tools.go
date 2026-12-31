@@ -36,7 +36,7 @@ func normalizeRLiteMemberTool(t gjson.Result) (json.RawMessage, bool) {
 		return marshalJSONNoEscape(rliteFunctionTool{
 			Type:         "function",
 			Name:         name,
-			Description:  scrubToolDescription(fn.Get("description").Str),
+			Description:  fn.Get("description").Str,
 			Strict:       false,
 			DeferLoading: deferLoading,
 			Parameters:   sanitizeToolParameters(fn.Get("parameters")),
@@ -49,7 +49,7 @@ func normalizeRLiteMemberTool(t gjson.Result) (json.RawMessage, bool) {
 		return marshalJSONNoEscape(rliteCustomTool{
 			Type:         "custom",
 			Name:         name,
-			Description:  scrubToolDescription(t.Get("description").Str),
+			Description:  t.Get("description").Str,
 			DeferLoading: deferLoading,
 			Format:       normalizeCustomToolFormat(t.Get("format")),
 		}), true
@@ -133,23 +133,17 @@ func normalizeNamespaceTool(t gjson.Result) (json.RawMessage, bool) {
 	return marshalJSONNoEscape(rliteNamespace{
 		Type:        "namespace",
 		Name:        nsName,
-		Description: scrubToolDescription(t.Get("description").Str),
+		Description: t.Get("description").Str,
 		Tools:       subOut,
 	}), true
 }
 
 func sanitizeGenericToolSchemas(src []byte, t gjson.Result) json.RawMessage {
 	rawTool := sliceOfResult(src, t)
-	hasDescBrand := strings.Contains(t.Get("description").Str, "Claude Code")
-	if !hasDescBrand && !t.Get("parameters").IsObject() && !t.Get("input_schema").IsObject() {
+	if !t.Get("parameters").IsObject() && !t.Get("input_schema").IsObject() {
 		return rawTool
 	}
 	edited, err := jsonedit.Edit(rawTool, func(sub *jsonedit.Doc) {
-		if desc := sub.Root().Get("description"); desc.Type == gjson.String {
-			if next := scrubToolDescription(desc.Str); next != desc.Str {
-				sub.Replace(desc, marshalJSONNoEscape(next))
-			}
-		}
 		if p := sub.Root().Get("parameters"); p.IsObject() {
 			sub.Replace(p, sanitizeJSONSchemaBytes([]byte(p.Raw)))
 		}
@@ -221,7 +215,7 @@ func (p *rliteNamespacePacker) finalize() []json.RawMessage {
 		nsBytes := marshalJSONNoEscape(rliteNamespace{
 			Type:        "namespace",
 			Name:        "functions",
-			Description: scrubToolDescription(p.fnDescription),
+			Description: p.fnDescription,
 			Tools:       p.members,
 		})
 		p.outSpecs = append(p.outSpecs, nil)

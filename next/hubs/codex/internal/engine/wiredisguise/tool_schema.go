@@ -174,11 +174,6 @@ func sanitizeSchemaNode(d *jsonedit.Doc, v gjson.Result, forceObjectIfEmpty bool
 	if isArray && !v.Get("items").Exists() {
 		obj.Set("items", defaultArrayItems)
 	}
-	if desc := v.Get("description"); desc.Type == gjson.String {
-		if nextDesc := scrubToolDescription(desc.Str); nextDesc != desc.Str {
-			d.Replace(desc, marshalJSONNoEscape(nextDesc))
-		}
-	}
 	sanitizeSchemaChildrenAndFilterKeys(d, obj, v)
 }
 
@@ -337,7 +332,7 @@ func normalizeToolSearchSpec(t gjson.Result) (json.RawMessage, bool) {
 	return marshalJSONNoEscape(rliteToolSearchSpec{
 		Type:        "tool_search",
 		Execution:   strings.TrimSpace(t.Get("execution").Str),
-		Description: scrubToolDescription(t.Get("description").Str),
+		Description: t.Get("description").Str,
 		Parameters:  sanitizeToolParameters(t.Get("parameters")),
 	}), true
 }

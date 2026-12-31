@@ -80,13 +80,10 @@ func stripDelimitedSpan(s, openTag, closeTag string) string {
 
 func stripInlineSystemReminders(raw string) string {
 	s := stripAnthropicBillingHeader(raw)
-	s = stripDelimitedSpan(s, systemReminderMarker, systemReminderClose)
-	s = stripDelimitedSpan(s, localCommandCaveatOpen, localCommandCaveatClose)
-	s = stripDelimitedSpan(s, contextNoteOpen, contextNoteClose)
-	s = unwrapThirdPartyShellTag(s, "cursor_rules")
-	s = scrubClineFrameworkBoilerplate(s)
-	s = scrubThirdPartyBrandURLs(s)
-	return scrubClaudeCodeBrand(s)
+	for _, pair := range syntheticDelimitedPairs {
+		s = stripDelimitedSpan(s, pair[0], pair[1])
+	}
+	return s
 }
 
 func stripAllSyntheticContextSpans(raw string) string {
@@ -252,32 +249,4 @@ func isMemgenTurnRequest(root gjson.Result, inboundHeaders map[string]string, tm
 		return true
 	}
 	return tm.Exists() && strings.EqualFold(strings.TrimSpace(tm.Get("request_kind").Str), "memory")
-}
-
-func sampleMessageText(content gjson.Result) string {
-	if content.Type == gjson.String {
-		if len(content.Str) > maxPromptScanItemSample {
-			return content.Str[:maxPromptScanItemSample]
-		}
-		return content.Str
-	}
-	if !content.IsArray() {
-		return ""
-	}
-	var sb strings.Builder
-	content.ForEach(func(_, part gjson.Result) bool {
-		if t := part.Get("text"); t.Type == gjson.String {
-			rem := maxPromptScanItemSample - sb.Len()
-			if rem <= 0 {
-				return false
-			}
-			if len(t.Str) > rem {
-				sb.WriteString(t.Str[:rem])
-				return false
-			}
-			sb.WriteString(t.Str)
-		}
-		return true
-	})
-	return sb.String()
 }

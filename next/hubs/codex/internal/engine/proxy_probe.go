@@ -61,8 +61,8 @@ func (r *ProxyProbeResult) set(verdict, code, message string) *ProxyProbeResult 
 	return r
 }
 
-// TestProxy asks OpenAI's usage endpoint, without a login, through the proxy and the transport helper every other call
-// uses. Any JSON answer proves the proxy works. Without a proxy it sends nothing: the request would leave directly.
+// TestProxy probes OpenAI's unauthenticated /cdn-cgi/trace edge endpoint through the proxy and the transport helper
+// every other call uses. Without a proxy it sends nothing: the request would leave directly.
 func (e *Engine) TestProxy(ctx context.Context, in ProxyProbeInput) (*ProxyProbeResult, error) {
 	if e == nil || e.bridge == nil || e.cfg.ProxyPolicy == nil {
 		return nil, &OAuthFlowError{StatusCode: http.StatusServiceUnavailable, Code: "bridge_not_ready", Message: "the proxy test is not available / 代理测试尚不可用"}

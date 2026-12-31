@@ -170,7 +170,11 @@ func resolveClientOwnerAndLineageUUIDs(
 	externalSessKey, clientThr, clientSess, clientPCK, rawParentThread string,
 	userID, apiKeyID, nowMs int64,
 ) (rawThrUUID, rawParentUUID, rawForkedUUID, ownerKey string) {
-	rawThrUUID = resolveRawClientThreadUUID(clientThr, clientSess, clientPCK, nowMs)
+	pckForUUID := clientPCK
+	if isClaudeExplicitExternalKey(externalSessKey) {
+		pckForUUID = ""
+	}
+	rawThrUUID = resolveRawClientThreadUUID(clientThr, clientSess, pckForUUID, nowMs)
 	if u, ok := CanonicalUUIDv7At(rawParentThread, nowMs); ok {
 		rawParentUUID = u
 	}

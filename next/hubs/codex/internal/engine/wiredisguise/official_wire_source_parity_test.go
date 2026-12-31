@@ -431,8 +431,8 @@ func TestWireDisguiseEndToEndAndClaudeSubagentIsolation(t *testing.T) {
 	if g1.Get("tool_choice").Str != "auto" || g1.Get("stream_options.reasoning_summary_delivery").Str != "sequential_cutoff" {
 		t.Fatalf("expected tool_choice=auto and stream_options sequential_cutoff: %s", out1)
 	}
-	if g1.Get("input.1.content.0.text").Str != "You are an interactive CLI coding agent." {
-		t.Fatalf("Claude Code brand sentence not neutralized: %q", g1.Get("input.1.content.0.text").Str)
+	if g1.Get("input.1.content.0.text").Str != "You are Claude Code, Anthropic's official CLI for Claude." {
+		t.Fatalf("promoted instructions text unexpectedly altered: %q", g1.Get("input.1.content.0.text").Str)
 	}
 	if _, ver, ok := codexprim.ParseUUIDBytes(strings.TrimPrefix(g1.Get("input.1.id").Str, "msg_")); !ok || ver != 7 {
 		t.Fatalf("promoted custom instructions id = %q, want msg_<uuidv7>", g1.Get("input.1.id").Str)

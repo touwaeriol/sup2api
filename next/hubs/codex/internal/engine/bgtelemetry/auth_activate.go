@@ -256,8 +256,8 @@ func (a *AuthSync) activateFreshRequestAuth(
 		return effAuth
 	}
 	effAuth.RebindGeneration = cliState.RebindGeneration
-	if a.shouldSaveClientAuth(in.AccountID, effAuth, stateDirty, nowMs) {
-		effAuth = a.SaveClientAuth(ctx, in.AccountID, effAuth, cliState, nowMs)
+	if a.shouldSaveClientAuth(in.AccountID, effAuth, stateDirty || (out != nil && out.personaPreRotated), nowMs) {
+		effAuth = a.saveClientAuthWithMode(ctx, in.AccountID, effAuth, cliState, nowMs, out != nil && out.personaPreRotated)
 	}
 	a.turns.UpdateAuth(rec, effAuth)
 	a.owners.WakeOrUpdate(in.AccountID, effAuth, *cliState, false)

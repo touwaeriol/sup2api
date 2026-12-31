@@ -11,6 +11,7 @@ import (
 
 const (
 	maxPoolRoutesPerMap        = 256
+	maxEvictedSessionRoutes    = 64
 	maxTurnIDMapEntries        = 256
 	maxPoolStateBytes          = 48 * 1024
 	evictedSessionRouteSlotIdx = -2
@@ -247,7 +248,8 @@ func (s *AccountPoolState) MarshalBounded() []byte {
 }
 
 func (s *AccountPoolState) dropOneOldestRoute() bool {
-	return evictOldestBySeenAt(s.TurnRoutes, func(v RootTurnRoute) int64 { return v.SeenAtMs }) ||
+	return evictOneOldestRetainedSessionRoute(s.SessionRoutes) ||
+		evictOldestBySeenAt(s.TurnRoutes, func(v RootTurnRoute) int64 { return v.SeenAtMs }) ||
 		evictOldestBySeenAt(s.RootLineage, func(v RootLineageEntry) int64 { return v.SeenAtMs }) ||
 		evictOldestBySeenAt(s.TurnIDMap, func(v MappedTurnEntry) int64 { return v.SeenAtMs }) ||
 		evictOldestBySeenAt(s.SessionRoutes, func(v SessionRoute) int64 { return v.SeenAtMs })

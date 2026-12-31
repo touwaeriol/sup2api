@@ -91,6 +91,7 @@ type OwnerSupervisor struct {
 	store          *kvstore.Store
 	stateMgr       *simstate.Manager
 	shards         *ShardBuffer
+	turns          *TurnRecordStore
 	sender         *AsyncSender
 	auth           *AuthSync
 	officialVer    string
@@ -118,6 +119,7 @@ type ownerSupervisorConfig struct {
 	store          *kvstore.Store
 	stateMgr       *simstate.Manager
 	shards         *ShardBuffer
+	turns          *TurnRecordStore
 	sender         *AsyncSender
 	auth           *AuthSync
 	officialVer    string
@@ -137,7 +139,7 @@ type ownerSupervisorConfig struct {
 
 func newOwnerSupervisor(cfg ownerSupervisorConfig) *OwnerSupervisor {
 	return &OwnerSupervisor{
-		store: cfg.store, stateMgr: cfg.stateMgr, shards: cfg.shards,
+		store: cfg.store, stateMgr: cfg.stateMgr, shards: cfg.shards, turns: cfg.turns,
 		sender: cfg.sender, auth: cfg.auth, officialVer: cfg.officialVer,
 		otlpInterval: cfg.otlpInterval, modelsInterval: cfg.modelsInterval,
 		bundleInterval: cfg.bundleInterval, idleTimeout: cfg.idleTimeout,
