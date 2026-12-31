@@ -257,7 +257,8 @@ func (s *AccountPoolState) pruneSessionRoutesAt(nowMs int64) {
 		}
 	}
 	for len(s.SessionRoutes) >= maxPoolRoutesPerMap {
-		if !evictOldestBySeenAt(s.SessionRoutes, func(r SessionRoute) int64 { return r.SeenAtMs }) {
+		if !evictOneOldestRetainedSessionRoute(s.SessionRoutes) &&
+			!evictOldestBySeenAt(s.SessionRoutes, func(r SessionRoute) int64 { return r.SeenAtMs }) {
 			break
 		}
 	}

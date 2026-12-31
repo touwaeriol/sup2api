@@ -82,6 +82,13 @@ func TestAccountsWithoutIdentityDeriveDeterministicLinuxCLIAndRespectExplicitOve
 	if got := ResolveAgentForInstallation("CustomClient/1.0", TUIOriginator, false, macDeskUA, DesktopOriginator, instID); got.Originator != TUIOriginator || got.UserAgent != "CustomClient/1.0" {
 		t.Fatalf("explicit codex-tui originator swallowed: %+v", got)
 	}
+	// Originator-only configurations with non-empty installationID never produce cross-client mismatch.
+	if got := ResolveAgentForInstallation("", TUIOriginator, false, macDeskUA, DesktopOriginator, instID); got.Originator != TUIOriginator || got.UserAgent != wantUA {
+		t.Fatalf("codex-tui originator-only with installationID = %+v, want %q %q", got, TUIOriginator, wantUA)
+	}
+	if got := ResolveAgentForInstallation("", DesktopOriginator, false, winCLIUA, TUIOriginator, instID); got.Originator != DesktopOriginator || got.UserAgent != macDeskUA {
+		t.Fatalf("Codex Desktop originator-only with installationID = %+v, want %q %q", got, DesktopOriginator, macDeskUA)
+	}
 }
 
 func TestRequireProxySetting(t *testing.T) {

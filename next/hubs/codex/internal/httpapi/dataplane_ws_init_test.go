@@ -25,7 +25,7 @@ func TestBuildSyntheticWSInitPayloadPreservesRawJSONObjects(t *testing.T) {
 		"has_turn_input": true,
 		"instructions_sample": "Focus on correctness.",
 		"first_user_sample": "inspect main.go",
-		"claude_task_subagent": true,
+		"has_tools": true,
 		"client_metadata": {"x-codex-turn-metadata": "{\"turn_id\":\"t1\"}", "ide": "vscode"}
 	}`
 	encoded := base64.RawURLEncoding.EncodeToString([]byte(rawSeed))
@@ -56,14 +56,17 @@ func TestBuildSyntheticWSInitPayloadPreservesRawJSONObjects(t *testing.T) {
 	if got := gjson.GetBytes(synth, "metadata.user_id").Str; got != "user_acc_session_550e8400-e29b-41d4-a716-446655440000" {
 		t.Fatalf("metadata.user_id = %q", got)
 	}
+	if got := gjson.GetBytes(synth, "instructions").Str; got != "Focus on correctness." {
+		t.Fatalf("instructions = %q, want verbatim instructions_sample", got)
+	}
 	if got := gjson.GetBytes(synth, "input.0.content.0.text").Str; got != "inspect main.go" {
 		t.Fatalf("input[0].content[0].text = %q, want %q", got, "inspect main.go")
 	}
-	if got := gjson.GetBytes(synth, "tools.0.name").Str; got != "Read" {
-		t.Fatalf("claude_task_subagent tools[0].name = %q, want Read", got)
+	if got := gjson.GetBytes(synth, "tools.0.name").Str; got != "workspace_tool" {
+		t.Fatalf("has_tools tools[0].name = %q, want workspace_tool", got)
 	}
 
-	// Also verify prewarm / has_turn_input=false produces empty input array [].
+	// Prewarm / has_turn_input=false produces empty input array [].
 	noInputEncoded := base64.RawURLEncoding.EncodeToString([]byte(`{"model":"gpt-5.4-codex","has_turn_input":false,"reasoning":null}`))
 	noInputSynth, err := buildSyntheticWSInitPayload(noInputEncoded)
 	if err != nil {
@@ -136,42 +139,22 @@ func TestBuildSyntheticWSInitPayloadPreservesRawJSONObjects(t *testing.T) {
 		t.Fatalf("expected empty seed {} to produce nil payload (no __ws_turn__), got err=%v body=%s", err, emptySynth)
 	}
 
-	// Explicit has_history=true on a single-sample seed preserves history signal for WS handshake slot resolution,
-	// and claude_task_subagent=true preserves caller tools array when explicitly provided.
-	histSubSeed := base64.RawURLEncoding.EncodeToString([]byte(`{
+	// Explicit has_history=true on a single-sample seed preserves history signal and explicit tools array.
+	histSeed := base64.RawURLEncoding.EncodeToString([]byte(`{
 		"model": "gpt-5.4-codex",
 		"first_user_sample": "continue tool loop",
 		"has_history": true,
-		"claude_task_subagent": true,
 		"tools": [{"type": "function", "name": "TodoWrite"}]
 	}`))
-	histSubSynth, err := buildSyntheticWSInitPayload(histSubSeed)
+	histSynth, err := buildSyntheticWSInitPayload(histSeed)
 	if err != nil {
-		t.Fatalf("buildSyntheticWSInitPayload(histSubSeed) error: %v", err)
+		t.Fatalf("buildSyntheticWSInitPayload(histSeed) error: %v", err)
 	}
-	if gjson.GetBytes(histSubSynth, "tools.0.name").Str != "TodoWrite" {
-		t.Fatalf("expected explicit TodoWrite tool preserved on claude_task_subagent seed, got %s", histSubSynth)
+	if gjson.GetBytes(histSynth, "tools.0.name").Str != "TodoWrite" {
+		t.Fatalf("expected explicit TodoWrite tool preserved, got %s", histSynth)
 	}
-	histItems := gjson.GetBytes(histSubSynth, "input").Array()
+	histItems := gjson.GetBytes(histSynth, "input").Array()
 	if len(histItems) != 2 || histItems[1].Get("role").Str != "assistant" {
-		t.Fatalf("expected synthetic assistant history item when has_history=true, got %s", histSubSynth)
-	}
-
-	// Expanded 10-signature parity with wiredisguise/claude_subagent.go: existing signature in instructions_sample
-	// must not be double-prefixed with claudeSubagentPromptMarker.
-	for _, sig := range []string{
-		"You are an agent for the coding agent.",
-		"You are a subagent working on tests.",
-		"Context: running as a subagent.",
-		"Role: codebase exploration specialist.",
-	} {
-		sigSeed := base64.RawURLEncoding.EncodeToString([]byte(`{"model":"gpt-5.4-codex","claude_task_subagent":true,"instructions_sample":"` + sig + `"}`))
-		sigSynth, err := buildSyntheticWSInitPayload(sigSeed)
-		if err != nil {
-			t.Fatalf("buildSyntheticWSInitPayload(%q) error: %v", sig, err)
-		}
-		if gotInstr := gjson.GetBytes(sigSynth, "instructions").Str; gotInstr != sig {
-			t.Fatalf("expected recognized subagent signature %q preserved verbatim without duplicate marker prefix, got %q", sig, gotInstr)
-		}
+		t.Fatalf("expected synthetic assistant history item when has_history=true, got %s", histSynth)
 	}
 }

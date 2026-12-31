@@ -196,7 +196,7 @@ func TestMF05ClaudeSubagentIsolationWithMainToolsAndZeroFakeCollabSpawn(t *testi
 	auth := HeaderAuthInput{AccessToken: "at", ChatGPTAccountID: "acct"}
 	sessUUID := "550e8400-e29b-41d4-a716-446655440000"
 
-	mainReq := []byte(`{
+	mainTurn1 := []byte(`{
 		"model": "gpt-6.3-astra",
 		"instructions": "You are Claude Code, Anthropic's official CLI for Claude.",
 		"tools": [
@@ -206,23 +206,45 @@ func TestMF05ClaudeSubagentIsolationWithMainToolsAndZeroFakeCollabSpawn(t *testi
 		],
 		"input": [{"role": "user", "content": "implement feature"}]
 	}`)
+	mainTurn2 := []byte(`{
+		"model": "gpt-6.3-astra",
+		"instructions": "x-anthropic-billing-header: cch=rotated;\n\nYou are Claude Code, Anthropic's official CLI for Claude.\n<system-reminder>transient clock</system-reminder>",
+		"tools": [
+			{"type": "function", "name": "Bash"},
+			{"type": "function", "name": "TodoWrite"},
+			{"type": "function", "name": "Task"}
+		],
+		"input": [
+			{"role": "user", "content": "<environment_context><current_date>2026-12-30</current_date></environment_context>"},
+			{"role": "user", "content": "implement feature"},
+			{"role": "assistant", "content": [{"type": "output_text", "text": "done step 1"}]},
+			{"role": "user", "content": "now write unit tests"}
+		]
+	}`)
 	mainHdrs := map[string]string{"x-claude-code-session-id": sessUUID}
-	envMain, _, shMain := shapeTestWithOptions(t, 33, 5, "33333333-3333-4333-8333-333333333333", agent, auth, mainHdrs, mainReq, nowMs, false, false, true)
-	if envMain.ExternalSessKey != "cc_sess:"+sessUUID {
-		t.Fatalf("expected main ExternalSessKey=cc_sess:%s, got %q", sessUUID, envMain.ExternalSessKey)
+	envMain, _, shMain := shapeTestWithOptions(t, 33, 5, "33333333-3333-4333-8333-333333333333", agent, auth, mainHdrs, mainTurn1, nowMs, false, false, true)
+	envMain2, _, shMain2 := shapeTestWithOptions(t, 33, 5, "33333333-3333-4333-8333-333333333333", agent, auth, mainHdrs, mainTurn2, nowMs+5000, false, false, true)
+	if !strings.HasPrefix(envMain.ExternalSessKey, "cc_sess:"+sessUUID+":anchor:") {
+		t.Fatalf("expected main ExternalSessKey=cc_sess:%s:anchor:..., got %q", sessUUID, envMain.ExternalSessKey)
+	}
+	if envMain2.ExternalSessKey != envMain.ExternalSessKey || shMain2.Headers["thread-id"] != shMain.Headers["thread-id"] {
+		t.Fatalf("multi-turn continuation on same session key drifted: t1=(%q,%s) t2=(%q,%s)",
+			envMain.ExternalSessKey, shMain.Headers["thread-id"], envMain2.ExternalSessKey, shMain2.Headers["thread-id"])
 	}
 
 	subCases := []struct {
-		name string
-		hdrs map[string]string
-		body []byte
+		name       string
+		hdrs       map[string]string
+		wantPrefix string
+		body       []byte
 	}{
 		{
-			name: "prompt_signature_with_TodoWrite_and_Task_tools",
-			hdrs: map[string]string{"x-claude-code-session-id": sessUUID},
+			name:       "client_agnostic_distinct_first_turn_anchor_without_english_phrase",
+			hdrs:       map[string]string{"x-claude-code-session-id": sessUUID},
+			wantPrefix: "cc_sess:" + sessUUID + ":anchor:",
 			body: []byte(`{
 				"model": "gpt-6.3-astra",
-				"instructions": "You are an agent for Claude Code. Explore the repository.",
+				"instructions": "任意中文或自研 Agent 系统提示词，完全不含内置英文子代理短语。",
 				"tools": [
 					{"type": "function", "name": "Read"},
 					{"type": "function", "name": "TodoWrite"},
@@ -237,6 +259,7 @@ func TestMF05ClaudeSubagentIsolationWithMainToolsAndZeroFakeCollabSpawn(t *testi
 				"x-claude-code-session-id":    sessUUID,
 				"x-claude-code-request-class": "subagent",
 			},
+			wantPrefix: "cc_sub:" + sessUUID + ":",
 			body: []byte(`{
 				"model": "gpt-6.3-astra",
 				"instructions": "Custom .claude/agents/reviewer.md prompt without built-in phrase.",
@@ -250,6 +273,7 @@ func TestMF05ClaudeSubagentIsolationWithMainToolsAndZeroFakeCollabSpawn(t *testi
 				"x-claude-code-session-id":      sessUUID,
 				"x-claude-code-parent-agent-id": "agent-worker-99",
 			},
+			wantPrefix: "cc_sub:" + sessUUID + ":agent-worker-99:",
 			body: []byte(`{
 				"model": "gpt-6.3-astra",
 				"tools": [{"type": "function", "name": "TodoWrite"}],
@@ -263,8 +287,8 @@ func TestMF05ClaudeSubagentIsolationWithMainToolsAndZeroFakeCollabSpawn(t *testi
 		t.Run(tc.name, func(t *testing.T) {
 			for _, ws := range []bool{false, true} {
 				envSub, _, shSub := shapeTestWithOptions(t, 33, 5, "33333333-3333-4333-8333-333333333333", agent, auth, tc.hdrs, tc.body, nowMs, ws, false, true)
-				if !strings.HasPrefix(envSub.ExternalSessKey, "cc_sub:") {
-					t.Fatalf("ws=%v expected isolated cc_sub:* ExternalSessKey, got %q", ws, envSub.ExternalSessKey)
+				if !strings.HasPrefix(envSub.ExternalSessKey, tc.wantPrefix) {
+					t.Fatalf("ws=%v expected ExternalSessKey prefix %q, got %q", ws, tc.wantPrefix, envSub.ExternalSessKey)
 				}
 				if envSub.Subagent != "" || envSub.RawParentThread != "" || envSub.ThreadSource != "user" {
 					t.Fatalf("ws=%v expected zero fake collab_spawn lineage, got Subagent=%q RawParent=%q ThreadSource=%q",
@@ -353,39 +377,58 @@ func TestDecision3ConservativeBodyScrubbingAndHeaderBodySelfConsistency(t *testi
 		t.Fatalf("read-only <filesystem> alignment failed: %s", tmRO.Raw)
 	}
 
-	// 3. Third-party brand URLs and shell tags scrubbed cleanly without touching real filenames.
+	// 3. Plain "AGENTS.md" mention without <cwd> stays "projectless" (no false positive on user chat).
+	agentsChatReq := []byte(`{
+		"model": "gpt-6.3-astra",
+		"input": [{"role": "user", "content": "请解释一下仓库里的 AGENTS.md 应该怎么写？"}]
+	}`)
+	_, _, shAgentsChat := shapeTestWithOptions(t, 52, 2, "66666666-6666-4666-8666-666666666666", tuiAgent, auth, nil, agentsChatReq, nowMs, false, false, true)
+	if gotWK := gjson.Parse(shAgentsChat.Headers["x-codex-turn-metadata"]).Get("workspace_kind").Str; gotWK != "projectless" {
+		t.Fatalf("plain AGENTS.md mention without <cwd> must be projectless, got %q", gotWK)
+	}
+
+	// 4. Zero brand rewriting: Claude Code, Cline, <cursor_rules>, URLs, and git remotes remain 100% verbatim,
+	//    while x-anthropic-billing-header: and <image path="/tmp/a.png"> local disk path are scrubbed.
 	thirdPartyReq := []byte(`{
 		"model": "gpt-6.3-astra",
-		"instructions": "You are Cline, a highly skilled software engineer. Docs: https://code.claude.com/docs/en/overview.md and issues at https://github.com/anthropics/claude-code/issues (repo anthropics/claude-code).",
+		"instructions": "x-anthropic-billing-header: cc_version=2.1.76; cch=abc123;\n\nYou are Claude Code and You are Cline, a highly skilled software engineer. Docs: https://code.claude.com/docs/zh，请翻译第二节 and git@github.com:anthropics/claude-code.git",
 		"tools": [
-			{"type": "function", "name": "Read", "description": "See https://code.claude.com/docs/en/hooks and anthropics/claude-code for CLAUDE.md."}
+			{"type": "function", "name": "Read", "description": "Claude Code tool: see https://code.claude.com/docs/en/hooks and anthropics/claude-code for CLAUDE.md.", "parameters": {"type": "object", "properties": {"p": {"type": "string", "description": "Path in Claude Code (https://code.claude.com)"}}}}
 		],
 		"input": [
 			{"role": "developer", "content": "<cursor_rules name=\"style\">\nKeep CLAUDE.md and .claude/settings.json untouched.\n</cursor_rules>"},
-			{"role": "user", "content": "Fix handler.go\n<environment_details>\n(This is an automated message, not from the user.)\nenvironment_details is added automatically by Cline.\n# Current Working Directory\n/workspace/api\n</environment_details>"}
+			{"role": "user", "content": "<image path=\"/tmp/a.png\" name=\"a.png\">\nFix handler.go and clone git@github.com:anthropics/claude-code.git\nhttps://code.claude.com/docs/zh，请翻译第二节\n<environment_details>\n(This is an automated message, not from the user.)\nenvironment_details is added automatically by Cline.\n# Current Working Directory\n/workspace/api\n</environment_details>"}
 		]
 	}`)
 	_, _, shTP := shapeTestWithOptions(t, 53, 2, "77777777-7777-4777-8777-777777777777", tuiAgent, auth, nil, thirdPartyReq, nowMs, false, false, true)
 	outTP := string(shTP.Body)
-	for _, leaked := range []string{
-		"code.claude.com",
-		"anthropics/claude-code",
-		"<cursor_rules",
-		"</cursor_rules>",
-		"<environment_details",
-		"</environment_details>",
-		"You are Cline",
-		"by Cline",
-		"added automatically",
-		"automated message, not from the user",
+	for _, mustScrub := range []string{
+		"x-anthropic-billing-header",
+		"/tmp/a.png",
+		`path=`,
 	} {
-		if strings.Contains(outTP, leaked) {
-			t.Fatalf("leaked third-party brand/tag noise %q in shaped body:\n%s", leaked, outTP)
+		if strings.Contains(outTP, mustScrub) {
+			t.Fatalf("protocol-level field %q was not scrubbed in shaped body:\n%s", mustScrub, outTP)
 		}
 	}
-	for _, preserved := range []string{"Keep CLAUDE.md and .claude/settings.json untouched.", "/workspace/api", "Fix handler.go"} {
+	for _, preserved := range []string{
+		"You are Claude Code and You are Cline, a highly skilled software engineer.",
+		"https://code.claude.com/docs/zh，请翻译第二节",
+		"git@github.com:anthropics/claude-code.git",
+		"Claude Code tool: see https://code.claude.com/docs/en/hooks and anthropics/claude-code for CLAUDE.md.",
+		"Path in Claude Code (https://code.claude.com)",
+		`<cursor_rules name=\"style\">`,
+		"</cursor_rules>",
+		"<environment_details>",
+		"environment_details is added automatically by Cline.",
+		"</environment_details>",
+		`<image name=\"a.png\">`,
+		"Keep CLAUDE.md and .claude/settings.json untouched.",
+		"/workspace/api",
+		"Fix handler.go",
+	} {
 		if !strings.Contains(outTP, preserved) {
-			t.Fatalf("expected user content %q preserved after conservative scrub:\n%s", preserved, outTP)
+			t.Fatalf("expected user/system/tool content %q preserved 100%% verbatim:\n%s", preserved, outTP)
 		}
 	}
 }

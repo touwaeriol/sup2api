@@ -31,31 +31,61 @@ func ResolveAgent(acctUA, acctOrig string, pinVersion bool, settingsUA, settings
 }
 
 // ResolveAgentForInstallation resolves an account's outbound (User-Agent, Originator)
-// pair, respecting any explicit account or global identity 100%, and deterministically
-// spreading unconfigured accounts across the 30 official Linux · CLI presets by installationID.
+// pair as a self-consistent unit at the winning configuration tier (account -> settings -> default),
+// ensuring UserAgent and Originator never mismatch across tiers or partial configurations.
 func ResolveAgentForInstallation(acctUA, acctOrig string, pinVersion bool, settingsUA, settingsOrig, installationID string) Agent {
 	resolvedAcctUA := ExplicitUserAgentWithPin(acctUA, pinVersion)
-	resolvedSettingsUA := ExplicitUserAgentWithPin(settingsUA, false)
-	cleanAcctOrig := stripLegacyOriginatorPair(acctUA, acctOrig)
-	cleanSettingsOrig := stripLegacyOriginatorPair(settingsUA, settingsOrig)
-
-	defaultOrig, defaultUA := DefaultOriginator, DefaultUserAgent
-	hasExplicit := resolvedAcctUA != "" || resolvedSettingsUA != "" ||
-		ExplicitOriginator(cleanAcctOrig, resolvedAcctUA) != "" ||
-		ExplicitOriginator(cleanSettingsOrig, resolvedSettingsUA) != ""
-	if !hasExplicit && strings.TrimSpace(installationID) != "" {
-		defaultOrig, defaultUA = DefaultLinuxClientIdentity(installationID)
+	expAcctOrig := ExplicitOriginator(stripLegacyOriginatorPair(acctUA, acctOrig), resolvedAcctUA)
+	if resolvedAcctUA != "" || expAcctOrig != "" {
+		return resolveTierAgent(resolvedAcctUA, expAcctOrig, installationID)
 	}
 
-	ua := cmp.Or(resolvedAcctUA, resolvedSettingsUA, defaultUA)
-	orig := cmp.Or(
-		ExplicitOriginator(cleanAcctOrig, ua),
-		FirstPartyOriginatorFromUserAgent(resolvedAcctUA),
-		ExplicitOriginator(cleanSettingsOrig, ua),
-		FirstPartyOriginatorFromUserAgent(ua),
-		defaultOrig,
-	)
-	return Agent{UserAgent: ua, Originator: orig}
+	resolvedSettingsUA := ExplicitUserAgentWithPin(settingsUA, false)
+	expSettingsOrig := ExplicitOriginator(stripLegacyOriginatorPair(settingsUA, settingsOrig), resolvedSettingsUA)
+	if resolvedSettingsUA != "" || expSettingsOrig != "" {
+		return resolveTierAgent(resolvedSettingsUA, expSettingsOrig, installationID)
+	}
+
+	if strings.TrimSpace(installationID) != "" {
+		orig, ua := DefaultLinuxClientIdentity(installationID)
+		return Agent{UserAgent: ua, Originator: orig}
+	}
+	return Agent{UserAgent: DefaultUserAgent, Originator: DefaultOriginator}
+}
+
+func resolveTierAgent(resolvedUA, expOrig, installationID string) Agent {
+	if resolvedUA != "" {
+		if fpOrig := FirstPartyOriginatorFromUserAgent(resolvedUA); fpOrig != "" {
+			return Agent{UserAgent: resolvedUA, Originator: fpOrig}
+		}
+		if parsedOrig, _, _, _, _, ok := codexprim.ParseOfficialUserAgent(resolvedUA); ok && expOrig == "" {
+			return Agent{UserAgent: resolvedUA, Originator: parsedOrig}
+		}
+		return Agent{UserAgent: resolvedUA, Originator: cmp.Or(expOrig, DefaultOriginator)}
+	}
+	return Agent{
+		UserAgent:  defaultUserAgentForOriginator(expOrig, installationID),
+		Originator: expOrig,
+	}
+}
+
+func defaultUserAgentForOriginator(orig, installationID string) string {
+	switch orig {
+	case DesktopOriginator:
+		return FormatDesktopUserAgent("Mac OS 15.7.1", "arm64", "unknown")
+	case TUIOriginator:
+		if strings.TrimSpace(installationID) != "" {
+			_, ua := DefaultLinuxClientIdentity(installationID)
+			return ua
+		}
+		return DefaultUserAgent
+	case "codex_chatgpt_desktop", "codex_atlas":
+		return FormatCodexUserAgent(orig, "Mac OS 15.7.1", "arm64", "unknown")
+	case "codex_exec":
+		return SanitizeUserAgentASCII(orig + "/" + OfficialVersion + " (Ubuntu 24.4.0; x86_64) dumb")
+	default:
+		return FormatCodexUserAgent(orig, "Ubuntu 24.4.0", "x86_64", "xterm-256color")
+	}
 }
 
 func stripLegacyOriginatorPair(rawUA, rawOrig string) string {

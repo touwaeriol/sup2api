@@ -118,10 +118,24 @@ func (m *Manager) claimThreadOwner(ctx context.Context, kOwner string, accountID
 // resp:<acct>:* keys from backend KV, local L1, and in-memory overlays, broadcasting
 // cluster-wide eviction ([P1] F-07 & A1).
 func (m *Manager) PurgeAccountRuntimeState(ctx context.Context, accountID int64) {
+	m.purgeAccountKeys(ctx, accountID, true)
+}
+
+// PurgeAccountPersonaSessionState deletes cli:pool:<acct>, cli:ws:<acct>, all cli:cookies:<acct>:*,
+// and all thr:meta:<acct>:*, thr:rs:<acct>:*, thr:init:<acct>:*, resp:<acct>:* keys across local L1,
+// backend KV, and cluster broadcasts, while preserving cli:enc:<acct> and hotEnc so existing
+// encrypted reasoning blocks remain valid across OS/client persona rotations.
+func (m *Manager) PurgeAccountPersonaSessionState(ctx context.Context, accountID int64) {
+	m.purgeAccountKeys(ctx, accountID, false)
+}
+
+func (m *Manager) purgeAccountKeys(ctx context.Context, accountID int64, includeEnc bool) {
 	if accountID <= 0 {
 		return
 	}
-	m.ClearAccountHotEnc(accountID)
+	if includeEnc {
+		m.ClearAccountHotEnc(accountID)
+	}
 	m.ClearAccountLocalWSState(accountID)
 	kPool := KeyPool(accountID)
 	kEnc := KeyAccountEncRing(accountID)
@@ -132,7 +146,10 @@ func (m *Manager) PurgeAccountRuntimeState(ctx context.Context, accountID int64)
 	initPrefix := KeyThreadInitAccountPrefix(accountID)
 	respPrefix := KeyResponseLineageAccountPrefix(accountID)
 
-	keysToDelete := map[string]bool{kPool: true, kEnc: true, kWS: true}
+	keysToDelete := map[string]bool{kPool: true, kWS: true}
+	if includeEnc {
+		keysToDelete[kEnc] = true
+	}
 	for _, pfx := range []string{cookiePrefix, metaPrefix, rsPrefix, initPrefix, respPrefix} {
 		m.collectPrefixKeysForPurge(ctx, pfx, keysToDelete)
 	}

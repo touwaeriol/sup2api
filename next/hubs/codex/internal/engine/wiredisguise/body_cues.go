@@ -66,7 +66,7 @@ func scanItemForBodyCues(item gjson.Result, cues *inboundBodyCues) {
 }
 
 func scanTextForBodyCues(text string, cues *inboundBodyCues) {
-	if !cues.hasWorkspaceCue && (strings.Contains(text, "AGENTS.md") || hasNonEmptyCwdTag(text)) {
+	if !cues.hasWorkspaceCue && hasNonEmptyCwdTag(text) {
 		cues.hasWorkspaceCue = true
 	}
 	if mode := extractPermissionsSandboxMode(text); mode != "" {

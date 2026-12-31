@@ -15,6 +15,12 @@ import (
 )
 
 func (a *AuthSync) SaveClientAuth(ctx context.Context, accountID int64, auth accountAuthSnapshot, cliState *ClientState, nowMs int64) accountAuthSnapshot {
+	return a.saveClientAuthWithMode(ctx, accountID, auth, cliState, nowMs, false)
+}
+
+func (a *AuthSync) saveClientAuthWithMode(
+	ctx context.Context, accountID int64, auth accountAuthSnapshot, cliState *ClientState, nowMs int64, skipSessionPurge bool,
+) accountAuthSnapshot {
 	if accountID <= 0 || auth.AccessToken == "" {
 		return auth
 	}
@@ -63,7 +69,7 @@ func (a *AuthSync) SaveClientAuth(ctx context.Context, accountID int64, auth acc
 			a.turns.PurgeMismatchedIdentity(accountID, adopted.ChatGPTAccountID)
 		}
 		if personaChanged {
-			a.HandlePersonaRotation(ctx, accountID, prevPersona, adopted.Persona, cliState)
+			a.handlePersonaRotationWithMode(ctx, accountID, prevPersona, adopted.Persona, cliState, skipSessionPurge)
 		}
 		if retiredOldHash != "" && retiredOldHash != curHash {
 			a.recordRetiredTokenOnState(ctx, accountID, adopted, curHash, retiredOldHash, cliState)
@@ -227,29 +233,6 @@ func (a *AuthSync) CheckTokenRejected(ctx context.Context, accountID int64, used
 	payload, _ := json.Marshal(OwnerAbortPayload{RejectedTokenHash: rejectedHash})
 	a.store.PublishState(context.WithoutCancel(ctx), BroadcastEventOwnerAuthAbort, accountID, KeyOwnerAbort(accountID), payload, 5*time.Second, 0)
 	return true
-}
-
-func (a *AuthSync) HandlePersonaRotation(ctx context.Context, accountID int64, oldPersona, newPersona persona.Persona, cliState *ClientState) {
-	nowMs := max(a.store.NowMs(), 1)
-	newHash := personaTelemetryHash(newPersona)
-	merged, ok := a.MutateClientState(ctx, accountID, simstate.BroadcastEventClientStateSync, func(cur *ClientState, _ bool) bool {
-		if cur.PendingFlushPersona == nil && oldPersona.UserAgent != "" {
-			cp := oldPersona.WithSanitizedProxyFP()
-			cur.PendingFlushPersona = &cp
-		}
-		cur.resetProcessResidency()
-		cur.BootedAtMs, cur.PersonaHash = nowMs, newHash
-		return true
-	})
-	if ok && cliState != nil {
-		*cliState = merged
-	}
-	_ = a.store.DeleteNow(ctx, KeyStatsigState(accountID))
-	a.owners.NudgeReboot(accountID)
-	a.sender.EnqueueControl(func(cctx context.Context) {
-		_ = a.shards.FlushLocalShardsAndDirty(cctx)
-		a.owners.Nudge(accountID)
-	})
 }
 
 func (a *AuthSync) OnPluginIdentityConfigured(userAgent, originator string) {

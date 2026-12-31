@@ -11,21 +11,6 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-const claudeSubagentPromptMarker = "You are an agent for Claude Code."
-
-var wsClaudeSubagentSignatures = [...]string{
-	"you are an agent for claude code",
-	"you are an agent for the coding agent",
-	"you are a subagent",
-	"running as a subagent",
-	"command execution specialist",
-	"file search specialist",
-	"software architect and planning specialist",
-	"codebase exploration specialist",
-	"general-purpose agent",
-	"spawned subagent",
-}
-
 type wsAnchorItem struct {
 	Role string `json:"role"`
 	Text string `json:"text"`
@@ -53,7 +38,6 @@ type wsInitSeedPayload struct {
 	UserTurnTexts      []string          `json:"user_turn_texts,omitempty"`
 	HasHistory         bool              `json:"has_history,omitempty"`
 	HasTools           bool              `json:"has_tools,omitempty"`
-	ClaudeTaskSubagent bool              `json:"claude_task_subagent,omitempty"`
 	ClientMetadata     json.RawMessage   `json:"client_metadata,omitempty"`
 }
 
@@ -168,7 +152,7 @@ func hasMeaningfulWSInitSeed(seed wsInitSeedPayload, root gjson.Result) bool {
 		len(seed.LeadingAnchorItems) > 0 {
 		return true
 	}
-	if seed.Generate != nil || seed.HasTurnInput != nil || seed.HasHistory || seed.ClaudeTaskSubagent || seed.HasTools {
+	if seed.Generate != nil || seed.HasTurnInput != nil || seed.HasHistory || seed.HasTools {
 		return true
 	}
 	if strings.TrimSpace(seed.PromptCacheKey) != "" ||
@@ -204,22 +188,7 @@ func applyWSInitInstructionsAndTools(doc map[string]any, seed wsInitSeedPayload,
 	if instr == "" {
 		instr = root.Get("instructions").Str
 	}
-	if seed.ClaudeTaskSubagent {
-		if !containsClaudeSubagentSignature(instr) {
-			if strings.TrimSpace(instr) == "" {
-				instr = claudeSubagentPromptMarker
-			} else {
-				instr = claudeSubagentPromptMarker + "\n" + instr
-			}
-		}
-		// Preserve explicit tools if present, otherwise emit a worker placeholder so
-		// handshake slot correlation derives an isolated cc_sub:* root user session key.
-		if rawTools := root.Get("tools"); rawTools.IsArray() {
-			doc["tools"] = json.RawMessage(rawTools.Raw)
-		} else {
-			doc["tools"] = []map[string]string{{"type": "function", "name": "Read"}}
-		}
-	} else if rawTools := root.Get("tools"); rawTools.IsArray() {
+	if rawTools := root.Get("tools"); rawTools.IsArray() {
 		doc["tools"] = json.RawMessage(rawTools.Raw)
 	} else if seed.HasTools {
 		doc["tools"] = []map[string]any{{
@@ -231,16 +200,6 @@ func applyWSInitInstructionsAndTools(doc map[string]any, seed wsInitSeedPayload,
 	if instr != "" {
 		doc["instructions"] = instr
 	}
-}
-
-func containsClaudeSubagentSignature(instr string) bool {
-	lower := strings.ToLower(instr)
-	for _, sig := range wsClaudeSubagentSignatures {
-		if strings.Contains(lower, sig) {
-			return true
-		}
-	}
-	return false
 }
 
 func buildWSInitInput(seed wsInitSeedPayload, root gjson.Result) any {

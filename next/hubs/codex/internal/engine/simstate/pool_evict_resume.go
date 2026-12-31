@@ -42,6 +42,65 @@ func (s *AccountPoolState) demoteOrphanSubagentParams(p *PoolResolveParams, deci
 	decision.OrphanSubagentDropped = true
 }
 
+func shouldRetainEvictedSlot(sl *SessionSlot) bool {
+	if sl == nil || (!sl.FirstTurnClaimed && sl.TurnCount == 0) {
+		return false
+	}
+	if !sl.HasHistory && sl.TurnCount <= 1 &&
+		(strings.HasPrefix(sl.BoundLogical, "conv_anchor:") || strings.HasPrefix(sl.BoundLogical, "sfp:")) {
+		return false
+	}
+	return true
+}
+
+func evictOneOldestRetainedSessionRoute(m map[string]SessionRoute) bool {
+	if evictOldestSessionRouteMatching(m, func(r SessionRoute) bool {
+		return r.SlotIdx == evictedSessionRouteSlotIdx && !r.HasHistory && r.TurnCount <= 1
+	}) {
+		return true
+	}
+	return evictOldestSessionRouteMatching(m, func(r SessionRoute) bool {
+		return r.SlotIdx == evictedSessionRouteSlotIdx
+	})
+}
+
+func evictOldestSessionRouteMatching(m map[string]SessionRoute, match func(SessionRoute) bool) bool {
+	var bestKey string
+	var bestSeen int64
+	found := false
+	for k, r := range m {
+		if !match(r) {
+			continue
+		}
+		if !found || r.SeenAtMs < bestSeen || (r.SeenAtMs == bestSeen && k < bestKey) {
+			bestKey, bestSeen, found = k, r.SeenAtMs, true
+		}
+	}
+	if !found {
+		return false
+	}
+	delete(m, bestKey)
+	return true
+}
+
+func (s *AccountPoolState) capEvictedSessionRoutes(limit int) {
+	if limit <= 0 || len(s.SessionRoutes) <= limit {
+		return
+	}
+	count := 0
+	for _, r := range s.SessionRoutes {
+		if r.SlotIdx == evictedSessionRouteSlotIdx {
+			count++
+		}
+	}
+	for count > limit {
+		if !evictOneOldestRetainedSessionRoute(s.SessionRoutes) {
+			break
+		}
+		count--
+	}
+}
+
 func (s *AccountPoolState) demoteSlotToRetainedRoute(slotIdx int, sl *SessionSlot, skipKey string, baseExpFromMs, nowMs int64) {
 	if sl == nil || sl.ID == "" {
 		return
@@ -66,7 +125,7 @@ func (s *AccountPoolState) demoteSlotToRetainedRoute(slotIdx int, sl *SessionSlo
 		TurnCount:        sl.TurnCount,
 		HasHistory:       sl.HasHistory,
 	}
-	keep := nowMs <= 0 || nowMs < expMs
+	keep := (nowMs <= 0 || nowMs < expMs) && shouldRetainEvictedSlot(sl)
 	for k, r := range s.SessionRoutes {
 		if k == skipKey {
 			continue
@@ -85,6 +144,9 @@ func (s *AccountPoolState) demoteSlotToRetainedRoute(slotIdx int, sl *SessionSlo
 		if _, exists := s.SessionRoutes[sl.BoundLogical]; !exists {
 			s.SessionRoutes[sl.BoundLogical] = retained
 		}
+	}
+	if keep {
+		s.capEvictedSessionRoutes(maxEvictedSessionRoutes)
 	}
 }
 

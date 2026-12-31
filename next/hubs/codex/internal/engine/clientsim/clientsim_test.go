@@ -328,6 +328,14 @@ func TestP1_3AuxHelperPreferBorrowNeverOverwritesMainThreadMetaOrTurnRecord(t *t
 	ccHeaders := map[string]string{
 		"x-claude-code-session-id": "550e8400-e29b-41d4-a716-446655440000",
 	}
+	auxTitleHeaders := map[string]string{
+		"x-claude-code-session-id":    "550e8400-e29b-41d4-a716-446655440000",
+		"x-claude-code-request-class": "title",
+	}
+	auxHelperHeaders := map[string]string{
+		"x-claude-code-session-id":    "550e8400-e29b-41d4-a716-446655440000",
+		"x-claude-code-request-class": "helper",
+	}
 
 	// 1. Step 1 of main Claude Code conversation on gpt-6.3-astra with tool call pending.
 	mainUp1, err := sim.SimulateUpstream(ctx, UpstreamInput{
@@ -342,7 +350,7 @@ func TestP1_3AuxHelperPreferBorrowNeverOverwritesMainThreadMetaOrTurnRecord(t *t
 			"model": "gpt-6.3-astra",
 			"service_tier": "priority",
 			"reasoning": {"effort": "high", "summary": "detailed"},
-			"instructions": "You are Claude Code, Anthropic's official CLI.",
+			"instructions": "You are Claude Code, Anthropic's official CLI for Claude.",
 			"tools": [{"type": "function", "name": "Bash", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}],
 			"input": [{"role": "user", "content": "Inspect database lock contention"}]
 		}`),
@@ -401,9 +409,10 @@ func TestP1_3AuxHelperPreferBorrowNeverOverwritesMainThreadMetaOrTurnRecord(t *t
 		t.Fatalf("unexpected main thr:meta before AuxHelper: %+v", metaBefore)
 	}
 
-	// 2. Concurrent PreferBorrow Claude Code Haiku/title helper request sharing x-claude-code-session-id!
+	// 2. Concurrent PreferBorrow Claude Code Haiku/title helper request sharing x-claude-code-session-id,
+	//    plus two concurrent sub-tasks sharing x-claude-code-session-id with distinct first-turn anchors!
 	curNowNs.Add(int64(50 * time.Millisecond))
-	auxUp, err := sim.SimulateUpstream(ctx, UpstreamInput{
+	subTask1, err := sim.SimulateUpstream(ctx, UpstreamInput{
 		Account:        acc,
 		Credentials:    creds,
 		AccountID:      acc.GetId(),
@@ -411,6 +420,56 @@ func TestP1_3AuxHelperPreferBorrowNeverOverwritesMainThreadMetaOrTurnRecord(t *t
 		ClientProtocol: "anthropic.messages",
 		EmulateClient:  true,
 		InboundHeaders: ccHeaders,
+		RawBody: []byte(`{
+			"model": "gpt-6.3-astra",
+			"instructions": "任务子代理 A（纯中文提示词，无任何特殊头）",
+			"input": [{"role": "user", "content": "检索 pg_locks 表定义"}]
+		}`),
+	})
+	if err != nil {
+		t.Fatalf("subTask1 SimulateUpstream: %v", err)
+	}
+	subTask2, err := sim.SimulateUpstream(ctx, UpstreamInput{
+		Account:        acc,
+		Credentials:    creds,
+		AccountID:      acc.GetId(),
+		ApiKeyID:       12,
+		ClientProtocol: "anthropic.messages",
+		EmulateClient:  true,
+		InboundHeaders: ccHeaders,
+		RawBody: []byte(`{
+			"model": "gpt-6.3-astra",
+			"instructions": "任务子代理 B（纯中文提示词，无任何特殊头）",
+			"input": [{"role": "user", "content": "检索连接池配置"}]
+		}`),
+	})
+	if err != nil {
+		t.Fatalf("subTask2 SimulateUpstream: %v", err)
+	}
+	builtSub1, _ := subTask1.Build()
+	builtSub2, _ := subTask2.Build()
+	subThr1 := builtSub1.GetHeaders()["thread-id"]
+	subThr2 := builtSub2.GetHeaders()["thread-id"]
+	if subThr1 == "" || subThr2 == "" || subThr1 == subThr2 || subThr1 == obsMain1.ThreadID || subThr2 == obsMain1.ThreadID {
+		t.Fatalf("concurrent sub-tasks collided on thread-id: main=%s sub1=%s sub2=%s", obsMain1.ThreadID, subThr1, subThr2)
+	}
+	for _, hdrs := range []map[string]string{builtSub1.GetHeaders(), builtSub2.GetHeaders()} {
+		if hdrs["x-openai-subagent"] != "" || hdrs["x-codex-parent-thread-id"] != "" {
+			t.Fatalf("sub-task leaked fake collab_spawn/parent headers: %v", hdrs)
+		}
+		if gotTS := gjson.Parse(hdrs["x-codex-turn-metadata"]).Get("thread_source").Str; gotTS != "user" {
+			t.Fatalf("sub-task thread_source = %q, want user", gotTS)
+		}
+	}
+
+	auxUp, err := sim.SimulateUpstream(ctx, UpstreamInput{
+		Account:        acc,
+		Credentials:    creds,
+		AccountID:      acc.GetId(),
+		ApiKeyID:       12,
+		ClientProtocol: "anthropic.messages",
+		EmulateClient:  true,
+		InboundHeaders: auxTitleHeaders,
 		RawBody: []byte(`{
 			"model": "gpt-6-luna",
 			"reasoning": {"effort": "low", "summary": "concise"},
@@ -485,7 +544,7 @@ func TestP1_3AuxHelperPreferBorrowNeverOverwritesMainThreadMetaOrTurnRecord(t *t
 		ApiKeyID:       12,
 		ClientProtocol: "anthropic.messages",
 		EmulateClient:  true,
-		InboundHeaders: ccHeaders,
+		InboundHeaders: auxHelperHeaders,
 		RawBody: []byte(`{
 			"model": "gpt-6-luna",
 			"instructions": "Detect the command prefix and extract any file paths accessed by this bash command.",

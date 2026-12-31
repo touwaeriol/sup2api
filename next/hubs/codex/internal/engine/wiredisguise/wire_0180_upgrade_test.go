@@ -323,9 +323,14 @@ func Test0180ScrubbingReplayPassthroughPooledTimestampsAndControls(t *testing.T)
 		t.Fatal(err)
 	}
 	bodyStr := string(sh.Body)
-	for _, leaked := range []string{"Claude Code", "/Users/dev/Desktop/secret.png", "unevaluatedProperties", "maxItems", "examples", `"const"`, `"defer_loading":false`, `"strict":true`, "web_search"} {
+	for _, leaked := range []string{"/Users/dev/Desktop/secret.png", "unevaluatedProperties", "maxItems", "examples", `"const"`, `"defer_loading":false`, `"strict":true`, "web_search"} {
 		if strings.Contains(bodyStr, leaked) {
 			t.Fatalf("shaped wire body leaked %q:\n%s", leaked, bodyStr)
+		}
+	}
+	for _, preserved := range []string{"Execute shell command in Claude Code.", "Deferred helper for Claude Code", "Inspect this in Claude Code"} {
+		if !strings.Contains(bodyStr, preserved) {
+			t.Fatalf("expected brand text %q preserved verbatim:\n%s", preserved, bodyStr)
 		}
 	}
 	// Note: text.format strict is false for json_object conversion, while tool strict is false.

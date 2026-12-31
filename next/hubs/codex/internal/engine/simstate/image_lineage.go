@@ -179,12 +179,18 @@ func (s *AccountPoolState) findLogicalByFinalThread(threadID string) string {
 			return sl.BoundLogical
 		}
 	}
+	var bestKey string
+	var bestSeen int64
+	found := false
 	for k, r := range s.SessionRoutes {
-		if strings.EqualFold(r.ID, threadID) && !strings.HasPrefix(k, "aux_thr:") {
-			return k
+		if !strings.EqualFold(r.ID, threadID) || strings.HasPrefix(k, "sub_thr:") || strings.HasPrefix(k, "aux_thr:") {
+			continue
+		}
+		if !found || r.SeenAtMs > bestSeen || (r.SeenAtMs == bestSeen && k < bestKey) {
+			bestKey, bestSeen, found = k, r.SeenAtMs, true
 		}
 	}
-	return ""
+	return bestKey
 }
 
 func (s *AccountPoolState) fallbackTurnForOwnerThread(threadID, slotTurnID string, nowMs int64) (turnID, rootTurnID string) {

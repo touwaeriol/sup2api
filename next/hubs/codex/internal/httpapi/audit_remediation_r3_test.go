@@ -148,20 +148,19 @@ func TestR3ActiveWSRevocationWSInitFullSeedReauthAndValkeyPTTL(t *testing.T) {
 		t.Fatalf("PUT settings: %d %s", st, raw)
 	}
 
-	// 1. [R5 Seam] Full wsInitSeedPayload with ClaudeTaskSubagent + FirstUserSample + MetadataUserID
+	// 1. [R5 Seam] Full wsInitSeedPayload with FirstUserSample + MetadataUserID
 	hasInput := true
 	genTrue := true
 	seedBytes, _ := json.Marshal(map[string]any{
-		"type":                 "response.create",
-		"model":                "gpt-6.3-astra",
-		"service_tier":         "priority",
-		"metadata_user_id":     "user_test_account_session_550e8400-e29b-41d4-a716-446655440000",
-		"generate":             genTrue,
-		"reasoning":            map[string]any{"effort": "high"},
-		"has_turn_input":       hasInput,
-		"instructions_sample":  "You are an agent for Claude Code. Search files carefully.",
-		"first_user_sample":    "find all handlers",
-		"claude_task_subagent": true,
+		"type":                "response.create",
+		"model":               "gpt-6.3-astra",
+		"service_tier":        "priority",
+		"metadata_user_id":    "user_test_account_session_550e8400-e29b-41d4-a716-446655440000",
+		"generate":            genTrue,
+		"reasoning":           map[string]any{"effort": "high"},
+		"has_turn_input":      hasInput,
+		"instructions_sample": "Custom sub-task prompt. Search files carefully.",
+		"first_user_sample":   "find all handlers",
 	})
 	wsInitB64 := base64.RawURLEncoding.EncodeToString(seedBytes)
 	wsURL := "ws" + strings.TrimPrefix(env.httpSrv.URL, "http") + "/v1/responses"
@@ -179,17 +178,17 @@ func TestR3ActiveWSRevocationWSInitFullSeedReauthAndValkeyPTTL(t *testing.T) {
 	}
 	defer conn.CloseNow()
 
-	// Verify 101 handshake runs ClaudeTaskSubagent as an isolated root user session without fake collab_spawn / parent-thread headers.
+	// Verify 101 handshake runs external sub-task WS-Init as an isolated root user session without fake collab_spawn / parent-thread headers.
 	_, wsHeaders := env.upstream.recordedWSFrames()
 	if len(wsHeaders) == 0 {
 		t.Fatalf("expected recorded WS handshake headers, got none")
 	}
 	lastWSHdr := wsHeaders[len(wsHeaders)-1]
 	if lastWSHdr.Get("X-Openai-Subagent") != "" || lastWSHdr.Get("X-Codex-Parent-Thread-Id") != "" {
-		t.Fatalf("ClaudeTaskSubagent WS-Init must NOT forge X-Openai-Subagent or X-Codex-Parent-Thread-Id, got %+v", lastWSHdr)
+		t.Fatalf("external sub-task WS-Init must NOT forge X-Openai-Subagent or X-Codex-Parent-Thread-Id, got %+v", lastWSHdr)
 	}
 	if gotTS := gjson.Get(lastWSHdr.Get("X-Codex-Turn-Metadata"), "thread_source").Str; gotTS != "user" {
-		t.Fatalf("expected ClaudeTaskSubagent WS-Init thread_source=user, got %q (tm=%s)", gotTS, lastWSHdr.Get("X-Codex-Turn-Metadata"))
+		t.Fatalf("expected external sub-task WS-Init thread_source=user, got %q (tm=%s)", gotTS, lastWSHdr.Get("X-Codex-Turn-Metadata"))
 	}
 
 	// 2. [BIZ-15] Rotating cxh_ak_... key MUST immediately close the active WebSocket connection!
@@ -456,5 +455,212 @@ func TestR3RateLimitShield429TransientRefresh503AndWSCapacity426(t *testing.T) {
 	body2, _ := io.ReadAll(resp2.Body)
 	if gjson.GetBytes(body2, "error.code").Str != "local_ws_capacity" || !strings.Contains(gjson.GetBytes(body2, "error.message").Str, " / ") {
 		t.Fatalf("expected 426 local_ws_capacity bilingual error, got: %s", body2)
+	}
+}
+
+func TestWSInitSeedAndFirstFrameDeriveIdenticalThreadIDEndToEnd(t *testing.T) {
+	env := bootHubTestEnv(t)
+	adminTok := loginTestAdmin(t, env)
+	_, ak := importTestAccount(t, env, adminTok, nil)
+
+	st, _, raw := env.doJSON(t, http.MethodPut, "/api/v1/settings", adminTok, nil, map[string]any{
+		"native_websocket_enabled": true,
+		"ws_max_connections":       8,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PUT settings: %d %s", st, raw)
+	}
+	wsURL := "ws" + strings.TrimPrefix(env.httpSrv.URL, "http") + "/v1/responses"
+	const sessUUID = "550e8400-e29b-41d4-a716-446655440000"
+
+	cases := []struct {
+		name      string
+		hdrs      map[string]string
+		seedJSON  string
+		frameJSON string
+		httpBody  map[string]any
+	}{
+		{
+			name: "claude_code_main_session_header",
+			hdrs: map[string]string{"x-claude-code-session-id": sessUUID},
+			seedJSON: `{
+				"type": "response.create",
+				"model": "gpt-5.4-codex",
+				"has_turn_input": true,
+				"has_tools": true,
+				"instructions_sample": "You are Claude Code, Anthropic's official CLI for Claude.",
+				"leading_anchor_items": [{"role": "developer", "text": "Follow AGENTS.md strictly."}],
+				"user_turn_texts": ["implement general session anchor"]
+			}`,
+			frameJSON: `{
+				"type": "response.create",
+				"model": "gpt-5.4-codex",
+				"instructions": "x-anthropic-billing-header: cc_version=2.1.76; cch=abc;\n\nYou are Claude Code, Anthropic's official CLI for Claude.",
+				"tools": [{"type": "function", "name": "Bash", "parameters": {"type": "object"}}],
+				"input": [
+					{"role": "developer", "content": "Follow AGENTS.md strictly."},
+					{"role": "user", "content": "<system-reminder>today is 2026-12-30</system-reminder>\nimplement general session anchor"}
+				]
+			}`,
+			httpBody: map[string]any{
+				"model":        "gpt-5.4-codex",
+				"instructions": "x-anthropic-billing-header: cc_version=2.1.76; cch=abc;\n\nYou are Claude Code, Anthropic's official CLI for Claude.",
+				"tools":        []map[string]any{{"type": "function", "name": "Bash", "parameters": map[string]any{"type": "object"}}},
+				"input": []map[string]any{
+					{"role": "developer", "content": "Follow AGENTS.md strictly."},
+					{"role": "user", "content": "<system-reminder>today is 2026-12-31</system-reminder>\nimplement general session anchor"},
+					{"role": "assistant", "content": []map[string]any{{"type": "output_text", "text": "done"}}},
+					{"role": "user", "content": "turn 2 follow-up"},
+				},
+			},
+		},
+		{
+			name: "concurrent_custom_subtask_sharing_session_header",
+			hdrs: map[string]string{"x-claude-code-session-id": sessUUID},
+			seedJSON: `{
+				"type": "response.create",
+				"model": "gpt-5.4-codex",
+				"has_turn_input": true,
+				"instructions_sample": "自研子代理：专注扫描 SQL 索引。",
+				"first_user_sample": "check idx_accounts_status"
+			}`,
+			frameJSON: `{
+				"type": "response.create",
+				"model": "gpt-5.4-codex",
+				"instructions": "自研子代理：专注扫描 SQL 索引。",
+				"input": [{"role": "user", "content": "check idx_accounts_status"}]
+			}`,
+			httpBody: map[string]any{
+				"model":        "gpt-5.4-codex",
+				"instructions": "自研子代理：专注扫描 SQL 索引。",
+				"input": []map[string]any{
+					{"role": "user", "content": "check idx_accounts_status"},
+					{"role": "assistant", "content": []map[string]any{{"type": "output_text", "text": "checked"}}},
+					{"role": "user", "content": "now check idx_users"},
+				},
+			},
+		},
+		{
+			name: "external_conversation_id_multi_turn",
+			seedJSON: `{
+				"type": "response.create",
+				"model": "gpt-5.4-codex",
+				"conversation_id": "cursor-conv-88",
+				"has_turn_input": true,
+				"instructions_sample": "You are Cline.",
+				"user_turn_texts": ["step 1 refactor", "step 2 add tests"]
+			}`,
+			frameJSON: `{
+				"type": "response.create",
+				"model": "gpt-5.4-codex",
+				"conversation_id": "cursor-conv-88",
+				"instructions": "You are Cline.",
+				"input": [
+					{"role": "user", "content": "step 1 refactor"},
+					{"role": "assistant", "content": [{"type": "output_text", "text": "refactored"}]},
+					{"role": "user", "content": "step 2 add tests"}
+				]
+			}`,
+			httpBody: map[string]any{
+				"model":           "gpt-5.4-codex",
+				"conversation_id": "cursor-conv-88",
+				"instructions":    "You are Cline.",
+				"input": []map[string]any{
+					{"role": "user", "content": "step 1 refactor"},
+					{"role": "assistant", "content": []map[string]any{{"type": "output_text", "text": "refactored"}}},
+					{"role": "user", "content": "step 2 add tests"},
+				},
+			},
+		},
+		{
+			name: "non_uuidv7_prompt_cache_key",
+			seedJSON: `{
+				"type": "response.create",
+				"model": "gpt-5.4-codex",
+				"prompt_cache_key": "sticky-pck-alpha",
+				"has_turn_input": true,
+				"instructions_sample": "Review code.",
+				"first_user_sample": "check pending_reaper.go"
+			}`,
+			frameJSON: `{
+				"type": "response.create",
+				"model": "gpt-5.4-codex",
+				"prompt_cache_key": "sticky-pck-alpha",
+				"instructions": "Review code.",
+				"input": "check pending_reaper.go"
+			}`,
+			httpBody: map[string]any{
+				"model":            "gpt-5.4-codex",
+				"prompt_cache_key": "sticky-pck-alpha",
+				"instructions":     "Review code.",
+				"input":            "check pending_reaper.go",
+			},
+		},
+	}
+
+	seenThreads := make(map[string]string, len(cases))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+
+			dialHdr := http.Header{
+				"Authorization":       []string{"Bearer " + ak},
+				"X-Codex-Hub-WS-Init": []string{base64.RawURLEncoding.EncodeToString([]byte(tc.seedJSON))},
+			}
+			for k, v := range tc.hdrs {
+				dialHdr.Set(k, v)
+			}
+			conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: dialHdr})
+			if err != nil {
+				t.Fatalf("WS Dial failed: %v", err)
+			}
+			if err := conn.Write(ctx, websocket.MessageText, []byte(tc.frameJSON)); err != nil {
+				conn.CloseNow()
+				t.Fatalf("WS Write failed: %v", err)
+			}
+			for {
+				_, msg, rErr := conn.Read(ctx)
+				if rErr != nil {
+					conn.CloseNow()
+					t.Fatalf("WS Read failed: %v", rErr)
+				}
+				if gjson.GetBytes(msg, "type").Str == "response.completed" {
+					break
+				}
+			}
+			_ = conn.Close(websocket.StatusNormalClosure, "done")
+
+			wsFrames, wsHdrs := env.upstream.recordedWSFrames()
+			hs := wsHdrs[len(wsHdrs)-1]
+			wsFrame := gjson.ParseBytes(wsFrames[len(wsFrames)-1])
+			wsThr := hs.Get("Thread-Id")
+			if wsThr == "" || wsFrame.Get("client_metadata.thread_id").Str != wsThr || wsFrame.Get("client_metadata.session_id").Str != wsThr {
+				t.Fatalf("WS handshake Thread-Id %q mismatched first frame (meta=%s)",
+					wsThr, wsFrame.Get("client_metadata").Raw)
+			}
+			if hs.Get("X-Openai-Subagent") != "" || hs.Get("X-Codex-Parent-Thread-Id") != "" ||
+				gjson.Get(hs.Get("X-Codex-Turn-Metadata"), "thread_source").Str != "user" {
+				t.Fatalf("expected root user session with zero fake subagent headers, got %+v", hs)
+			}
+			if prev, dup := seenThreads[wsThr]; dup {
+				t.Fatalf("thread-id %s collided with %s", wsThr, prev)
+			}
+			seenThreads[wsThr] = tc.name
+
+			// Independent HTTP POST /v1/responses without X-Codex-Hub-WS-Init must derive the exact same Thread-Id!
+			stHTTP, _, rawHTTP := env.doJSON(t, http.MethodPost, "/v1/responses", ak, tc.hdrs, tc.httpBody)
+			if stHTTP != http.StatusOK {
+				t.Fatalf("HTTP POST /v1/responses = %d %s", stHTTP, rawHTTP)
+			}
+			upReq, ok := env.upstream.lastRequestForPath("/backend-api/codex/responses")
+			if !ok || upReq.Headers.Get("Thread-Id") != wsThr {
+				t.Fatalf("independent HTTP POST Thread-Id = %q, want identical %q derived by X-Codex-Hub-WS-Init",
+					upReq.Headers.Get("Thread-Id"), wsThr)
+			}
+			if strings.Contains(string(upReq.Body), "x-anthropic-billing-header:") {
+				t.Fatalf("expected x-anthropic-billing-header stripped from outbound body: %s", upReq.Body)
+			}
+		})
 	}
 }

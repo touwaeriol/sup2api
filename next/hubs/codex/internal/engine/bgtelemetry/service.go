@@ -65,7 +65,8 @@ type PrepareInput struct {
 // PrepareOutput composes pure simstate.PrepareOutput with resolved telemetry PlanType ([P1-1]).
 type PrepareOutput struct {
 	simstate.PrepareOutput
-	PlanType string
+	PlanType          string
+	personaPreRotated bool
 }
 
 // Service composes distributed runtime state (simstate.Manager) with focused
@@ -147,7 +148,7 @@ func New(cfg Config) *Service {
 	})
 	svc.auth = newAuthSync(store, svc.shards, svc.turns, svc.sender, officialVer, &svc.shuttingDown, ensureStarted)
 	svc.owners = newOwnerSupervisor(ownerSupervisorConfig{
-		store: store, stateMgr: stateMgr, shards: svc.shards, sender: svc.sender, auth: svc.auth,
+		store: store, stateMgr: stateMgr, shards: svc.shards, turns: svc.turns, sender: svc.sender, auth: svc.auth,
 		officialVer:    officialVer,
 		otlpInterval:   cmp.Or(cfg.OTLPInterval, DefaultOTLPInterval),
 		modelsInterval: cmp.Or(cfg.ModelsInterval, DefaultModelsInterval),
