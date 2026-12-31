@@ -64,6 +64,7 @@ type PrepareInput struct {
 	TurnTTLMinutes        int
 	SynthesizedThreadUUID bool
 	SynthesizedTurnUUID   bool
+	ExplicitSessionAnchor bool
 	PreferBorrow          bool
 	LogicalThreadID       string
 	ClientOwnerKey        string

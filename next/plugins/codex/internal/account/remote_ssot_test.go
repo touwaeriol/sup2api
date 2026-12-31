@@ -549,6 +549,54 @@ func TestAccountRemoteRouteFallbackAndValidateAndPushCredentials(t *testing.T) {
 		t.Fatalf("thin submission must send 0 PATCH and need 0 normalization: patches=%d resp=%+v", len(patches), respThin)
 	}
 
+	// 4c-new. First-time save of a freshly authorized OAuth/Device account whose identity stayed untouched ("Follow Global")
+	//         MUST NOT emit a redundant PATCH or clear_client_identity that wipes the Linux · CLI persona codex-hub just assigned!
+	origFetch := h.fetchFn
+	h.fetchFn = func(reqCtx context.Context, in *pluginv1.ExecutionHTTPRequest) (*pluginv1.ExecutionHTTPResponse, error) {
+		if in.GetMethod() == http.MethodGet && strings.HasSuffix(in.GetUrl(), subhubclient.HubAccountSelfPath) {
+			return &pluginv1.ExecutionHTTPResponse{
+				Status: 200,
+				Body: []byte(`{"data":{"account":{
+					"account_id": 777,
+					"installation_id": "550e8400-e29b-41d4-a716-446655440000",
+					"user_agent": "codex-tui/0.180.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.180.0)",
+					"originator": "codex-tui",
+					"pin_user_agent_version": false
+				}}}`),
+			}, nil
+		}
+		return origFetch(reqCtx, in)
+	}
+	patches = nil
+	for _, untouchedCreds := range []string{
+		`{"account_api_key":"cxh_ak_push_1","remote_account_id":777,"email":"new@example.com","installation_id":"550E8400-E29B-41D4-A716-446655440000"}`,
+		`{"account_api_key":"cxh_ak_push_1","remote_account_id":777,"installation_id":"550e8400-e29b-41d4-a716-446655440000","pin_user_agent_version":false}`,
+		`{"account_api_key":"cxh_ak_push_1","remote_account_id":777,"installation_id":"550e8400-e29b-41d4-a716-446655440000","user_agent":"codex-tui/0.180.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.180.0)","originator":"codex-tui","pin_user_agent_version":false}`,
+	} {
+		respNew := h.svc.ValidateAndPushCredentials(ctx, &pluginv1.ValidateCredentialsRequest{
+			AccountType:     TypeOAuth,
+			CredentialsJson: untouchedCreds,
+			SettingsJson:    `{}`,
+		})
+		if len(respNew.GetErrors()) != 0 || len(patches) != 0 ||
+			respNew.GetNormalizedCredentialsJson() != `{"account_api_key":"cxh_ak_push_1","remote_account_id":777}` {
+			t.Fatalf("first-time untouched save (%s) must send 0 PATCH and preserve remote Linux CLI identity: patches=%v resp=%+v",
+				untouchedCreds, patches, respNew)
+		}
+	}
+	// Editing that same account and explicitly clearing user_agent/originator to "" still sends clear_client_identity=true!
+	respExplicitClear := h.svc.ValidateAndPushCredentials(ctx, &pluginv1.ValidateCredentialsRequest{
+		AccountType:     TypeOAuth,
+		CredentialsJson: `{"account_api_key":"cxh_ak_push_1","remote_account_id":777,"user_agent":"","originator":"","pin_user_agent_version":false}`,
+		SettingsJson:    `{}`,
+	})
+	if len(respExplicitClear.GetErrors()) != 0 || len(patches) != 1 || !patches[0].Get("clear_client_identity").Bool() {
+		t.Fatalf("explicit empty user_agent/originator on existing Linux CLI account must send clear_client_identity=true: patches=%v resp=%+v",
+			patches, respExplicitClear)
+	}
+	h.fetchFn = origFetch
+	patches = nil
+
 	// 4d. Hub failure on explicit remote edit returns field error hub_sync_failed with secrets redacted!
 	failPatch = true
 	respFail := h.svc.ValidateAndPushCredentials(ctx, &pluginv1.ValidateCredentialsRequest{

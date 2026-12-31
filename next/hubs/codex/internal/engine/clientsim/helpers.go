@@ -1,13 +1,9 @@
 package clientsim
 
 import (
-	"bytes"
 	"cmp"
-	"encoding/json"
 	"slices"
 	"strings"
-
-	"github.com/tidwall/gjson"
 
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/account"
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/bgtelemetry"
@@ -17,159 +13,15 @@ import (
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/wiredisguise"
 	pluginv1 "github.com/Sub2API-Devs/sup2api/next/sdk/gen/pluginv1"
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk"
-	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk/jsonedit"
 )
 
-const (
-	// DefaultNativeTestModel is the default model probed by native client account tests.
-	DefaultNativeTestModel       = "gpt-6.3-astra"
-	DefaultNativeTestPrompt      = "Reply with OK only."
-	DefaultNativeImageTestPrompt = "a simple geometric pixel dot"
-
-	defaultEnvContextMarker          = "<environment_context>"
-	defaultLinuxEnvContextItemJSON   = `{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/home/user</cwd>\n  <shell>bash</shell>\n</environment_context>"}]}`
-	defaultMacOSEnvContextItemJSON   = `{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/Users/user</cwd>\n  <shell>zsh</shell>\n</environment_context>"}]}`
-	defaultWindowsEnvContextItemJSON = `{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>C:\\Users\\user</cwd>\n  <shell>powershell</shell>\n</environment_context>"}]}`
-)
-
-// BuildNativeClientTurnBody constructs an official Codex 0.180.0 user turn JSON payload
-// with an OS-matched <environment_context> message item for WebSocket or HTTP SSE execution.
-func BuildNativeClientTurnBody(model, prompt, userAgent string, isWebSocket bool) ([]byte, error) {
-	effModel := cmp.Or(strings.TrimSpace(model), DefaultNativeTestModel)
-	effPrompt := cmp.Or(strings.TrimSpace(prompt), DefaultNativeTestPrompt)
-	input := testInputWithDefaultEnvContext(effPrompt, userAgent)
-	if isWebSocket {
-		return json.Marshal(struct {
-			Type  string          `json:"type"`
-			Model string          `json:"model"`
-			Input json.RawMessage `json:"input"`
-		}{Type: "response.create", Model: effModel, Input: input})
+func hasExplicitClientSessionAnchor(env wiredisguise.InboundEnvelope) bool {
+	if env.ClientThr != "" || env.ClientSess != "" || env.ClientPCK != "" {
+		return true
 	}
-	return json.Marshal(struct {
-		Model  string          `json:"model"`
-		Stream bool            `json:"stream"`
-		Input  json.RawMessage `json:"input"`
-	}{Model: effModel, Stream: true, Input: input})
-}
-
-// BuildNativeClientImageBody constructs a native Codex image generation JSON payload.
-func BuildNativeClientImageBody(model, prompt string) ([]byte, error) {
-	return json.Marshal(struct {
-		Model   string `json:"model"`
-		Prompt  string `json:"prompt"`
-		N       int    `json:"n"`
-		Size    string `json:"size"`
-		Quality string `json:"quality"`
-	}{
-		Model:   cmp.Or(strings.TrimSpace(model), DefaultImageModel),
-		Prompt:  cmp.Or(strings.TrimSpace(prompt), DefaultNativeImageTestPrompt),
-		N:       1,
-		Size:    "1024x1024",
-		Quality: "low",
-	})
-}
-
-func defaultEnvContextItemForUserAgent(userAgent string) string {
-	switch codexprim.ClassifyOSFamily(userAgent) {
-	case "windows":
-		return defaultWindowsEnvContextItemJSON
-	case "linux":
-		return defaultLinuxEnvContextItemJSON
-	default:
-		return defaultMacOSEnvContextItemJSON
-	}
-}
-
-func testInputWithDefaultEnvContext(prompt, userAgent string) json.RawMessage {
-	envItem := defaultEnvContextItemForUserAgent(userAgent)
-	userArr := wiredisguise.UserMessageJSON(prompt)
-	if len(userArr) < 2 || userArr[0] != '[' {
-		return json.RawMessage(userArr)
-	}
-	out := make([]byte, 0, len(envItem)+len(userArr)+1)
-	out = append(out, '[')
-	out = append(out, envItem...)
-	out = append(out, ',')
-	out = append(out, userArr[1:]...)
-	return json.RawMessage(out)
-}
-
-func injectDefaultEnvContextIfBareProbe(rawBody []byte, userAgent string) []byte {
-	if len(rawBody) == 0 || bytes.Contains(rawBody, []byte(defaultEnvContextMarker)) {
-		return rawBody
-	}
-	d, err := jsonedit.Parse(rawBody)
-	if err != nil || !d.Root().IsObject() {
-		return rawBody
-	}
-	root := d.Root()
-	if strings.Contains(root.Get("instructions").Str, defaultEnvContextMarker) {
-		return rawBody
-	}
-	inField := root.Get("input")
-	if !inField.Exists() {
-		return rawBody
-	}
-	switch {
-	case inField.Type == gjson.String:
-		if strings.TrimSpace(inField.Str) == "" || strings.Contains(inField.Str, defaultEnvContextMarker) {
-			return rawBody
-		}
-		d.Replace(inField, testInputWithDefaultEnvContext(inField.Str, userAgent))
-		if out, err := d.Bytes(); err == nil {
-			return out
-		}
-		return rawBody
-	case inField.IsArray():
-		items := inField.Array()
-		if len(items) != 1 || !isBareSingleUserPromptWithoutEnv(items[0]) {
-			return rawBody
-		}
-		envItem := defaultEnvContextItemForUserAgent(userAgent)
-		rawItem := strings.TrimSpace(items[0].Raw)
-		spliced := make([]byte, 0, len(envItem)+len(rawItem)+3)
-		spliced = append(spliced, '[')
-		spliced = append(spliced, envItem...)
-		spliced = append(spliced, ',')
-		spliced = append(spliced, rawItem...)
-		spliced = append(spliced, ']')
-		d.Replace(inField, spliced)
-		if out, err := d.Bytes(); err == nil {
-			return out
-		}
-		return rawBody
-	default:
-		return rawBody
-	}
-}
-
-func isBareSingleUserPromptWithoutEnv(item gjson.Result) bool {
-	if !item.IsObject() {
-		return false
-	}
-	typ := strings.TrimSpace(item.Get("type").Str)
-	if (typ != "" && typ != "message") || strings.TrimSpace(item.Get("role").Str) != "user" {
-		return false
-	}
-	content := item.Get("content")
-	if content.Type == gjson.String {
-		return strings.TrimSpace(content.Str) != "" && !strings.Contains(content.Str, defaultEnvContextMarker)
-	}
-	if !content.IsArray() {
-		return false
-	}
-	hasText := false
-	for _, part := range content.Array() {
-		if t := part.Get("text"); t.Type == gjson.String {
-			if strings.Contains(t.Str, defaultEnvContextMarker) {
-				return false
-			}
-			if strings.TrimSpace(t.Str) != "" {
-				hasText = true
-			}
-		}
-	}
-	return hasText
+	return strings.HasPrefix(env.ExternalSessKey, "cc_sess:") ||
+		strings.HasPrefix(env.ExternalSessKey, "cc_sub:") ||
+		strings.HasPrefix(env.ExternalSessKey, "ext_conv:")
 }
 
 func buildPrepareInput(
@@ -192,17 +44,19 @@ func buildPrepareInput(
 	}
 	_, hasRawClientTurnV7 := wiredisguise.CanonicalTurnUUIDv7At(env.ClientTurn, nowMs)
 	threadOnlyPrev := env.WebSocket && env.HasActiveUserTurn && !env.IsToolContinuation && env.PreviousResponseID != ""
+	isSlotProbe := env.IsProbe || req.IsolateProbeSlot
 
 	return bgtelemetry.PrepareInput{
 		PrepareInput: simstate.PrepareInput{
 			AccountID:             accountID,
-			IsProbe:               env.IsProbe,
+			IsProbe:               isSlotProbe,
 			SessionPoolSize:       sSize,
 			TurnPoolSize:          tSize,
 			TurnTTLMinutes:        tTTL,
 			SynthesizedThreadUUID: !hasRawClientThrV7,
 			SynthesizedTurnUUID:   !hasRawClientTurnV7,
-			PreferBorrow:          !env.IsProbe && env.PreferBorrow,
+			ExplicitSessionAnchor: hasExplicitClientSessionAnchor(env),
+			PreferBorrow:          !isSlotProbe && env.PreferBorrow,
 			LogicalThreadID:       logicalThr,
 			ClientOwnerKey:        env.ClientOwnerKey,
 			RawClientThreadUUID:   rawClientThr,
@@ -318,6 +172,7 @@ func accountUpdateInvalidatesAuth(changed []string) bool {
 func syncDispatchedTurnFields(
 	svc *bgtelemetry.Service,
 	accountID int64,
+	isSlotProbe bool,
 	env wiredisguise.InboundEnvelope,
 	ids wiredisguise.TurnIdentity,
 	info wiredisguise.BodyInfo,
@@ -327,7 +182,7 @@ func syncDispatchedTurnFields(
 	if prepMeta.AuxHelper && prepMeta.EffectiveRequestKind != "" {
 		syncReqKind = prepMeta.EffectiveRequestKind
 	}
-	if env.IsProbe {
+	if isSlotProbe {
 		syncReqKind = "probe"
 	}
 	autoReview := info.AutoReviewEnabled
@@ -344,6 +199,7 @@ func syncDispatchedTurnFields(
 		AuxHelper:            prepMeta.AuxHelper,
 		IncrementalTools:     info.ResponsesLite,
 		NumInputImages:       max(info.NumInputImages, env.NumInputImages),
+		WorkspaceKind:        info.WorkspaceKind,
 		ApprovalPolicy:       info.ApprovalPolicy,
 		SandboxMode:          info.SandboxMode,
 		SandboxNetworkAccess: info.SandboxNetworkAccess,

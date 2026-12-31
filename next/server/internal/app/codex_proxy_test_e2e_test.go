@@ -65,7 +65,7 @@ func wantLinuxTUI(t *testing.T, what, originator, userAgent string) {
 // codex-hub and its helper, and follows an account authorized without a client identity to its first turn. The
 // hub has no User-Agent of its own set: with one, a new account would keep following it.
 func TestCodexRealHubProxyTestAndNewIdentityTwoNodeE2E(t *testing.T) {
-	const usagePath = "/backend-api/wham/usage"
+	const probePath = "/cdn-cgi/trace"
 	db := testutil.DB(t)
 	mr := miniredis.RunT(t)
 	openAI := newRealHubMockOpenAI(t)
@@ -105,18 +105,18 @@ func TestCodexRealHubProxyTestAndNewIdentityTwoNodeE2E(t *testing.T) {
 				"pasted":                  {choice: map[string]any{"proxy_url": found}},
 				"pasted without a scheme": {choice: map[string]any{"proxy_url": pasted}, proxyURL: found},
 			} {
-				_, sent := openAI.lastHTTP(usagePath)
+				_, sent := openAI.lastHTTP(probePath)
 				through := exit.countHost(upstream)
 				got := adm.mustOK(http.MethodPost, route, tc.choice)
 				if !got.Get("ok").Bool() || got.Get("verdict").String() != "reachable" || got.Get("via").String() != "codex-hub / sub2api-codex-cli" ||
 					got.Get("protocol").String() != "http" || got.Get("proxy_url").String() != tc.proxyURL ||
-					got.Get("target").String() != openAI.srv.URL+usagePath || got.Get("status_code").Int() != http.StatusOK {
+					got.Get("target").String() != openAI.srv.URL+probePath || got.Get("status_code").Int() != http.StatusOK {
 					t.Errorf("node %d, %s: %s", node+1, name, got.Raw)
 				}
 				if tc.proxyURL == "" && strings.Contains(got.Raw, "e2e-proxy-secret") {
 					t.Errorf("node %d, %s: the answer has the password: %s", node+1, name, got.Raw)
 				}
-				req, now := openAI.lastHTTP(usagePath)
+				req, now := openAI.lastHTTP(probePath)
 				if now != sent+1 || exit.countHost(upstream) != through+1 {
 					t.Errorf("node %d, %s: %d requests arrived, %d of them through the proxy", node+1, name, now-sent, exit.countHost(upstream)-through)
 				}
@@ -127,7 +127,7 @@ func TestCodexRealHubProxyTestAndNewIdentityTwoNodeE2E(t *testing.T) {
 				wantLinuxTUI(t, "the proxy test", "codex-tui", req.Headers.Get("User-Agent"))
 			}
 
-			_, sent := openAI.lastHTTP(usagePath)
+			_, sent := openAI.lastHTTP(probePath)
 			failed := adm.mustOK(http.MethodPost, route, map[string]any{"proxy_id": deadProxy})
 			if failed.Get("ok").Bool() || failed.Get("verdict").String() != "proxy_error" {
 				t.Errorf("node %d, a dead proxy: %s", node+1, failed.Raw)
@@ -135,7 +135,7 @@ func TestCodexRealHubProxyTestAndNewIdentityTwoNodeE2E(t *testing.T) {
 			if st, res := adm.call(http.MethodPost, route, map[string]any{}); st != http.StatusBadRequest {
 				t.Errorf("node %d, no proxy: HTTP %d %s", node+1, st, res.Raw)
 			}
-			if _, after := openAI.lastHTTP(usagePath); after != sent {
+			if _, after := openAI.lastHTTP(probePath); after != sent {
 				t.Errorf("node %d: %d requests left without the proxy", node+1, after-sent)
 			}
 		}

@@ -53,8 +53,17 @@ func (o *OwnerSupervisor) finishSettingsFetchClaim(accountID int64, tokenGen uin
 	o.mu.Unlock()
 }
 
-// EnsureThreadInitializedOnUpstreamStartWithMode emits codex_thread_initialized (with initialization_mode and forked_from_thread_id)
-// and dispatches account-throttled wham/settings/user fetch once per token generation.
+func isExplicitResumeEvolution(rawInitMode string) bool {
+	switch strings.ToLower(strings.TrimSpace(rawInitMode)) {
+	case "cold_resume", "resumed", "resume":
+		return true
+	default:
+		return false
+	}
+}
+
+// EnsureThreadInitializedOnUpstreamStartWithMode emits codex_thread_initialized (with initialization_mode and forked_from_thread_id),
+// supports one-time "new" -> "resumed" evolution on cold_resume, and dispatches account-throttled wham/settings/user fetch once per token generation.
 func (o *OwnerSupervisor) EnsureThreadInitializedOnUpstreamStartWithMode(
 	ctx context.Context, accountID int64,
 	threadID, sessionID, model, threadSource, parentThreadID, subagent, initMode, forkedFromThreadID string,
@@ -70,10 +79,13 @@ func (o *OwnerSupervisor) EnsureThreadInitializedOnUpstreamStartWithMode(
 	}
 	curGen := max(auth.TokenGeneration, cliState.TokenGeneration, uint64(1))
 	accountSettingsDone := cliState.SettingsFetched && cliState.SettingsFetchedGen >= curGen
+	wantResumedEvolution := isExplicitResumeEvolution(initMode)
 	kInit := KeyThreadInit(accountID, threadID)
+	kResumed := KeyThreadInitResumed(accountID, threadID)
 	if rawL1, okL1 := o.store.PeekL1(kInit); okL1 && len(rawL1) > 0 {
 		stInit := decodeThreadInitState(rawL1)
-		if stInit.Initialized && (accountSettingsDone || (stInit.SettingsFetched && stInit.SettingsTokenGen == curGen)) {
+		resumedSatisfied := !wantResumedEvolution || stInit.ResumedInitialized || stInit.LastInitMode == "resumed"
+		if stInit.Initialized && resumedSatisfied && (accountSettingsDone || (stInit.SettingsFetched && stInit.SettingsTokenGen == curGen)) {
 			return
 		}
 	}
@@ -92,7 +104,15 @@ func (o *OwnerSupervisor) EnsureThreadInitializedOnUpstreamStartWithMode(
 	if rawInit, found := o.store.GetFresh(ctx, kInit, TTLThreadInit); found && len(rawInit) > 0 {
 		stInit = decodeThreadInitState(rawInit)
 	}
-	needInit := !stInit.Initialized
+	if wantResumedEvolution && stInit.Initialized && !stInit.ResumedInitialized {
+		if _, foundResumed := o.store.GetFresh(ctx, kResumed, TTLThreadInit); foundResumed {
+			stInit.ResumedInitialized = true
+		}
+	}
+	normMode := normalizeThreadInitializationMode(initMode, forkedFromThreadID)
+	needInitial := !stInit.Initialized
+	needResumed := !needInitial && wantResumedEvolution && !stInit.ResumedInitialized && stInit.LastInitMode != "resumed"
+	needInit := needInitial || needResumed
 	needSettings := !accountSettingsDone && (!stInit.SettingsFetched || stInit.SettingsTokenGen != curGen) && auth.AccessToken != ""
 	if !needInit && !needSettings {
 		return
@@ -104,8 +124,20 @@ func (o *OwnerSupervisor) EnsureThreadInitializedOnUpstreamStartWithMode(
 	if accountSettingsDone || dispatchSettings {
 		stInit.SettingsFetched, stInit.SettingsTokenGen = true, curGen
 	}
-	if needInit {
+	emitMode := initMode
+	if needInitial {
 		stInit.Initialized, stInit.InitializedAtSec = true, resolveThreadInitCreatedAtSec(threadID, now)
+		stInit.LastInitMode = normMode
+		if normMode == "resumed" {
+			stInit.ResumedInitialized = true
+		}
+	} else if needResumed {
+		stInit.ResumedInitialized = true
+		stInit.LastInitMode = "resumed"
+		emitMode = "resumed"
+		if stInit.InitializedAtSec == 0 {
+			stInit.InitializedAtSec = resolveThreadInitCreatedAtSec(threadID, now)
+		}
 	}
 	encodedInit, err := json.Marshal(stInit)
 	if err != nil {
@@ -116,9 +148,16 @@ func (o *OwnerSupervisor) EnsureThreadInitializedOnUpstreamStartWithMode(
 	}
 	_ = o.store.WriteNow(ctx, pluginsdk.KVItem{Key: kInit, Value: encodedInit, TTL: TTLThreadInit})
 	o.store.PublishState(ctx, simstate.BroadcastEventThreadStateSync, accountID, kInit, encodedInit, TTLThreadInit, 0)
+	if stInit.ResumedInitialized {
+		_ = o.store.WriteNow(ctx, pluginsdk.KVItem{Key: kResumed, Value: []byte("1"), TTL: TTLThreadInit})
+	}
 
 	if needInit {
-		o.emitThreadInitializedTelemetry(accountID, kInit, threadID, sessionID, model, threadSource, parentThreadID, subagent, initMode, forkedFromThreadID, isSubagent, subagentDepth, stInit.InitializedAtSec, auth, now)
+		delKey := kInit
+		if needResumed {
+			delKey = kResumed
+		}
+		o.emitThreadInitializedTelemetry(accountID, delKey, threadID, sessionID, model, threadSource, parentThreadID, subagent, emitMode, forkedFromThreadID, isSubagent, subagentDepth, stInit.InitializedAtSec, auth, now)
 	}
 	if dispatchSettings {
 		o.enqueueThreadSettingsFetch(accountID, curGen, auth)
@@ -229,6 +268,14 @@ func (o *OwnerSupervisor) ShutdownDetachAll() []*accountWorker {
 	}
 	clear(o.owners)
 	clear(o.settingsClaims)
+	for acctID, slot := range o.warmups {
+		if slot != nil && !slot.done {
+			slot.done = true
+			close(slot.ch)
+		}
+		delete(o.warmups, acctID)
+	}
+	clear(o.quotaPairs)
 	o.mu.Unlock()
 	for _, w := range owners {
 		w.mu.Lock()

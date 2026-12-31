@@ -26,6 +26,7 @@ type SyncActiveTurnWireInput struct {
 	AuxHelper            bool
 	IncrementalTools     bool
 	NumInputImages       int
+	WorkspaceKind        string
 	ApprovalPolicy       string
 	SandboxMode          string
 	SandboxNetworkAccess bool
@@ -34,34 +35,36 @@ type SyncActiveTurnWireInput struct {
 	HistoryInit          string
 	ForkedFromThreadID   string
 	ToolExposures        map[string]int
+	RegisteredTools      []ObservedToolCall
 }
 
 // SyncActiveTurnWire updates post-rewrite turn metadata, sandbox/approval/history wire facts,
-// and optionally emits codex.tools.registered histograms once per sampling step.
+// and optionally emits codex.tools.registered histograms once per sampling step (official tools only).
 func (s *Service) SyncActiveTurnWire(in SyncActiveTurnWireInput) {
 	if s == nil || s.shuttingDown.Load() {
 		return
 	}
 	cleanFinalThr := strings.TrimSpace(in.FinalThreadID)
 	cleanFinalTurn := strings.TrimSpace(in.FinalTurnID)
-	isAux := in.AuxHelper || simstate.IsAuxHelper(in.RequestKind, "", false, false)
+	isAux := in.AuxHelper || simstate.IsAuxHelper(in.RequestKind, "", false, false) || isTestRequestKind(in.RequestKind)
 	metaThreadID := cmp.Or(strings.TrimSpace(in.LogicalThreadID), cleanFinalThr)
 	if isAux && cleanFinalThr != "" {
 		metaThreadID = cleanFinalThr
 	}
-	if in.AccountID <= 0 || metaThreadID == "" || isTestRequestKind(in.RequestKind) {
+	if in.AccountID <= 0 || metaThreadID == "" {
 		return
 	}
 	in.AuxHelper = isAux
-	p, model, sessSrc, recordTools := s.turns.SyncWireFields(in, metaThreadID, cleanFinalThr, cleanFinalTurn)
-	if recordTools && len(in.ToolExposures) > 0 && codexprim.Supports0180WireFeatures(p.AppVersion) {
+	p, model, sessSrc, synthForeign, recordTools := s.turns.SyncWireFields(in, metaThreadID, cleanFinalThr, cleanFinalTurn)
+	if recordTools && (len(in.ToolExposures) > 0 || len(in.RegisteredTools) > 0) && codexprim.Supports0180WireFeatures(p.AppVersion) {
+		sanitizedExposures := SanitizeOfficialToolExposures(in.ToolExposures, in.RegisteredTools, synthForeign)
 		now := s.store.Now()
 		s.shards.Record(in.AccountID, now, func(sh *OtelMinuteShard) {
 			sh.RecordToolsRegistered(p, map[string]string{
 				"model":             cmp.Or(model, "gpt-5"),
 				"session_source":    cmp.Or(sessSrc, "cli"),
 				"incremental_tools": strconv.FormatBool(in.IncrementalTools),
-			}, in.ToolExposures, now.UnixNano())
+			}, sanitizedExposures, now.UnixNano())
 		})
 	}
 	if isAux {
@@ -81,8 +84,8 @@ func (s *Service) SyncActiveTurnWire(in SyncActiveTurnWireInput) {
 		if meta.LastModel != m {
 			meta.LastModel, changed = m, true
 		}
-		if meta.MultiAgentVersion == "" {
-			meta.MultiAgentVersion, changed = simstate.MultiAgentVersionForModel(m), true
+		if nextVer := simstate.MultiAgentVersionForModel(m); meta.MultiAgentVersion != nextVer {
+			meta.MultiAgentVersion, changed = nextVer, true
 		}
 	}
 	if st := strings.TrimSpace(in.ServiceTier); st != "" && meta.LastServiceTier != st {
@@ -125,13 +128,14 @@ func (s *Service) RecordToolsRegistered(accountID int64, auth TurnAuthInput, mod
 		effModel = cmp.Or(effModel, recModel, "gpt-5")
 		effSrc = cmp.Or(effSrc, recSrc, persona.ResolveOTLPSessionSource(p, "user", "", "", false))
 	}
+	sanitizedExposures := SanitizeOfficialToolExposures(exposures, nil, false)
 	now := s.store.Now()
 	s.shards.Record(accountID, now, func(sh *OtelMinuteShard) {
 		sh.RecordToolsRegistered(p, map[string]string{
 			"model":             effModel,
 			"session_source":    effSrc,
 			"incremental_tools": strconv.FormatBool(incrementalTools),
-		}, exposures, now.UnixNano())
+		}, sanitizedExposures, now.UnixNano())
 	})
 }
 

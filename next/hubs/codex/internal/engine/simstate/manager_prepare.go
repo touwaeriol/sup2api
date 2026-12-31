@@ -140,6 +140,7 @@ func buildPoolResolveParams(
 		CrossAccountFailover:  crossAccountFailover,
 		SynthesizedThreadUUID: in.SynthesizedThreadUUID,
 		SynthesizedTurnUUID:   in.SynthesizedTurnUUID,
+		ExplicitSessionAnchor: in.ExplicitSessionAnchor,
 		PreferBorrow:          in.PreferBorrow,
 		ThreadOnlyPrev:        in.ThreadOnlyPrev,
 		LogicalThreadID:       strings.TrimSpace(in.LogicalThreadID),

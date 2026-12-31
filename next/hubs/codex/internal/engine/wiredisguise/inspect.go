@@ -156,9 +156,12 @@ func InspectInbound(rawBody []byte, inboundHeaders map[string]string, opts Inspe
 	clientSpec, subagent := inspectClientCorrelation(root, cm, tm, tmFromHeader, inboundHeaders, opts, scan, bodyDigest, subagent)
 	reqKind := resolvePreliminaryRequestKind(prewarm, isMemgen, rawReqKind)
 	threadSrc := resolvePreliminaryThreadSource(tm, rawReqKind, subagent, clientSpec.RawParentThread, isGuardian)
+	hasBodyHistory := scan.hasHistoryItems || len(scan.userTurnDigests) > 1
 	historyInit := "new"
 	if hi, ok := NormalizeHistoryInitialization(tm.Get("history_initialization").Str); ok {
 		historyInit = hi
+	} else if hasBodyHistory && !prewarm {
+		historyInit = "supplied_history"
 	}
 	if !isGuardian {
 		if err := rejectDuplicateServiceTier(rawBody, root.Get("service_tier")); err != nil {
@@ -188,7 +191,7 @@ func InspectInbound(rawBody []byte, inboundHeaders map[string]string, opts Inspe
 			IsPrewarm:          prewarm,
 			IsProbe:            isProbe,
 			IsToolContinuation: scan.isToolContinuation,
-			HasHistory:         scan.hasHistoryItems || len(scan.userTurnDigests) > 1 || clientSpec.PreviousResponseID != "",
+			HasHistory:         hasBodyHistory || clientSpec.PreviousResponseID != "" || isResumedOrForkedHistoryInit(historyInit),
 			PreferBorrow:       isAuxiliaryHelperCall(opts.ClientProtocol, clientSpec.ExternalSessKey, root, inboundHeaders, rawReqKind, threadSrc),
 			EmulateClient:      opts.EmulateClient,
 			PopulateDefaults:   populateDefaults,

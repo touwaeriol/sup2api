@@ -48,17 +48,23 @@ func applyStepToTurnAggregate(
 		agg = base.Clone()
 		agg.ThreadID = cmp.Or(agg.ThreadID, in.effectiveThreadID)
 		agg.Model = cmp.Or(in.model, agg.Model)
-		agg.MultiAgentVersion = cmp.Or(agg.MultiAgentVersion, in.multiAgentVer)
+		agg.MultiAgentVersion = cmp.Or(in.multiAgentVer, agg.MultiAgentVersion)
 		agg.ServiceTier = cmp.Or(effTier, agg.ServiceTier)
-		agg.Effort = cmp.Or(effEffort, agg.Effort)
+		if in.rec != nil {
+			agg.Effort = in.rec.Effort
+		} else {
+			agg.Effort = cmp.Or(effEffort, agg.Effort)
+		}
 		agg.Summary = cmp.Or(effSummary, agg.Summary)
 		agg.Subagent = cmp.Or(in.effSub, agg.Subagent)
 		if agg.SubagentDepth <= 0 {
 			agg.SubagentDepth = in.effSubDepth
 		}
 		agg.NumInputImages = max(agg.NumInputImages, in.wireSt.NumInputImages)
+		agg.SamplingRetryCount = max(agg.SamplingRetryCount, in.wireSt.SamplingRetryCount)
 		agg.WireConfig.HistoryInit = cmp.Or(agg.WireConfig.HistoryInit, in.wireSt.HistoryInit, in.meta.HistoryInit)
 		agg.WireConfig.ForkedFromThreadID = cmp.Or(agg.WireConfig.ForkedFromThreadID, in.wireSt.ForkedFromThreadID)
+		agg.WireConfig.WorkspaceKind = cmp.Or(agg.WireConfig.WorkspaceKind, in.wireSt.WorkspaceKind)
 		agg.WireConfig.ApprovalPolicy = cmp.Or(agg.WireConfig.ApprovalPolicy, in.wireSt.ApprovalPolicy)
 		agg.WireConfig.SandboxMode = cmp.Or(agg.WireConfig.SandboxMode, in.wireSt.SandboxMode)
 		if in.wireSt.SandboxNetworkAccess {
@@ -98,12 +104,14 @@ func applyStepToTurnAggregate(
 				IsFirstTurn: effFirst,
 			},
 			PendingTurnStats: simstate.PendingTurnStats{
-				StartedAtMs:    max(in.nowMs-stepDur-firstStepPreMs, 0),
-				NumInputImages: in.wireSt.NumInputImages,
+				StartedAtMs:        max(in.nowMs-stepDur-firstStepPreMs, 0),
+				NumInputImages:     in.wireSt.NumInputImages,
+				SamplingRetryCount: in.wireSt.SamplingRetryCount,
 			},
 			WireConfig: simstate.PendingTurnWireConfig{
 				HistoryInit:           cmp.Or(in.wireSt.HistoryInit, in.meta.HistoryInit),
 				ForkedFromThreadID:    in.wireSt.ForkedFromThreadID,
+				WorkspaceKind:         in.wireSt.WorkspaceKind,
 				ApprovalPolicy:        in.wireSt.ApprovalPolicy,
 				SandboxMode:           in.wireSt.SandboxMode,
 				SandboxNetworkAccess:  in.wireSt.SandboxNetworkAccess,
@@ -142,7 +150,7 @@ func (p *IngestPool) commitTurnAggregateCAS(
 	if in.hasMeta {
 		_, _, _ = p.stateMgr.UpdateThreadMetaCASWithInitial(ctx, obs.AccountID, in.metaThreadID, in.nowMs, in.metaKnown, in.rawMeta, nil, func(cur *simstate.ThreadMeta, _ bool) bool {
 			simstate.ApplyObsFieldsToMeta(cur, obs.TurnState, obs.ResponseID, in.failed, in.rollbackFirst)
-			cur.MultiAgentVersion = cmp.Or(cur.MultiAgentVersion, in.multiAgentVer)
+			cur.MultiAgentVersion = cmp.Or(in.multiAgentVer, cur.MultiAgentVersion)
 			cur.LastTurnFirstClaimed = false
 			built := runApply(cur.PendingTurn)
 			if in.holdPending {

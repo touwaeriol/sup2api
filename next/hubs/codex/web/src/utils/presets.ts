@@ -2,10 +2,11 @@ import { t } from '@/kit'
 
 export type ClientPresetKey =
   | 'inherit'
+  | 'linux-cli'
   | 'macos-desktop'
   | 'macos-cli'
   | 'windows-desktop'
-  | 'linux-cli'
+  | 'windows-cli'
   | 'custom'
 
 export interface OfficialClientPreset {
@@ -19,6 +20,12 @@ export const CODEX_OFFICIAL_VERSION = '0.180.0'
 
 // Official Codex 0.180.0 upstream client identity presets aligned with codex-rs 0.180.0
 export const OFFICIAL_CLIENT_PRESETS: readonly OfficialClientPreset[] = [
+  {
+    key: 'linux-cli',
+    label: 'Linux · CLI',
+    originator: 'codex-tui',
+    userAgent: 'codex-tui/0.180.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.180.0)'
+  },
   {
     key: 'macos-desktop',
     label: 'MacOS · Desktop',
@@ -38,10 +45,10 @@ export const OFFICIAL_CLIENT_PRESETS: readonly OfficialClientPreset[] = [
     userAgent: 'Codex Desktop/0.180.0 (Windows 10.0.26100; x86_64) unknown (Codex Desktop; 26.1215.22330)'
   },
   {
-    key: 'linux-cli',
-    label: 'Linux · CLI',
+    key: 'windows-cli',
+    label: 'Windows · CLI',
     originator: 'codex-tui',
-    userAgent: 'codex-tui/0.180.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.180.0)'
+    userAgent: 'codex-tui/0.180.0 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.180.0)'
   }
 ] as const
 

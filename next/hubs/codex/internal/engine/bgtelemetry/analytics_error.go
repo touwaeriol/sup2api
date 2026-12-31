@@ -15,6 +15,10 @@ func resolveAnalyticsTurnOutcome(obs BridgeWireObservation) (status string, errK
 	case "interrupted", "cancelled", "canceled":
 		return "interrupted", nil, nil, nil
 	}
+	switch strings.ToLower(strings.TrimSpace(obs.ErrorCode)) {
+	case "interrupted", "cancelled", "canceled", "client_disconnected", "client_cancelled", "client_canceled", "context_canceled":
+		return "interrupted", nil, nil, nil
+	}
 
 	// [P1-1] HTTP 200 / WS 101 stream ending with response.incomplete:
 	//   - IncompleteReason == "interrupted" -> status="interrupted", turn_error=nil, codex_error_kind=nil

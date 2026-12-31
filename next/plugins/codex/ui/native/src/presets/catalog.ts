@@ -14,20 +14,20 @@ export const CODEX_DESKTOP_SUFFIX_VERSION = '26.1215.22330'
 export const DESKTOP_ORIGINATOR = 'Codex Desktop'
 export const CLI_ORIGINATOR = 'codex-tui'
 export const LEGACY_CLI_ORIGINATOR = 'codex_cli_rs'
-export const DEFAULT_ORIGINATOR = DESKTOP_ORIGINATOR
+export const DEFAULT_ORIGINATOR = CLI_ORIGINATOR
 export const DEFAULT_DESKTOP_TERMINAL = 'unknown'
 export const CUSTOM_SHELL_VALUE = '__custom__'
 
 export type PresetOSFamily = 'macos' | 'linux' | 'windows'
 export type PresetClientKind = 'desktop' | 'cli'
 export type ClientPresetId =
-  | 'macos-desktop'
-  | 'macos-cli'
   | 'linux-cli'
-  | 'windows-desktop'
+  | 'macos-cli'
   | 'windows-cli'
+  | 'macos-desktop'
+  | 'windows-desktop'
 
-export const DEFAULT_CLIENT_PRESET_ID: ClientPresetId = 'macos-desktop'
+export const DEFAULT_CLIENT_PRESET_ID: ClientPresetId = 'linux-cli'
 
 export interface PresetIdentity {
   userAgent: string
@@ -186,19 +186,19 @@ const WINDOWS_NONDEFAULT_SHELLS: readonly ShellPreset[] = [
 ]
 
 // Official selectable client presets (`codex-rs/cli/src/main.rs` compiles
-// Codex Desktop integration only on macOS and Windows; `macos-desktop` is the
+// Codex Desktop integration only on macOS and Windows; `linux-cli` is the
 // built-in default).
 export const UA_CLIENT_PRESETS: readonly ClientPreset[] = [
   {
-    id: 'macos-desktop',
-    family: 'macos',
-    kind: 'desktop',
-    originator: DESKTOP_ORIGINATOR,
-    suffixVersion: CODEX_DESKTOP_SUFFIX_VERSION,
-    label: { zh: 'MacOS · Desktop', en: 'MacOS · Desktop' },
-    shellPlaceholder: 'unknown / Apple_Terminal/455 / iTerm.app/3.5.11',
-    versions: MACOS_VERSIONS,
-    shells: [SHELL_DESKTOP_DEFAULT, SHELL_APPLE_TERMINAL, ...MACOS_NONDEFAULT_SHELLS]
+    id: 'linux-cli',
+    family: 'linux',
+    kind: 'cli',
+    originator: CLI_ORIGINATOR,
+    suffixVersion: CODEX_CLI_VERSION,
+    label: { zh: 'Linux · CLI', en: 'Linux · CLI' },
+    shellPlaceholder: 'xterm-256color / tmux-256color / kitty',
+    versions: LINUX_VERSIONS,
+    shells: [SHELL_XTERM_DEFAULT, ...LINUX_NONDEFAULT_SHELLS]
   },
   {
     id: 'macos-cli',
@@ -212,15 +212,26 @@ export const UA_CLIENT_PRESETS: readonly ClientPreset[] = [
     shells: [SHELL_APPLE_TERMINAL_DEFAULT, ...MACOS_NONDEFAULT_SHELLS]
   },
   {
-    id: 'linux-cli',
-    family: 'linux',
+    id: 'windows-cli',
+    family: 'windows',
     kind: 'cli',
     originator: CLI_ORIGINATOR,
     suffixVersion: CODEX_CLI_VERSION,
-    label: { zh: 'Linux · CLI', en: 'Linux · CLI' },
-    shellPlaceholder: 'xterm-256color / tmux-256color / kitty',
-    versions: LINUX_VERSIONS,
-    shells: [SHELL_XTERM_DEFAULT, ...LINUX_NONDEFAULT_SHELLS]
+    label: { zh: 'Windows · CLI', en: 'Windows · CLI' },
+    shellPlaceholder: 'WindowsTerminal / vscode/1.105.1 / Alacritty',
+    versions: WINDOWS_VERSIONS,
+    shells: [SHELL_WT_DEFAULT, ...WINDOWS_NONDEFAULT_SHELLS]
+  },
+  {
+    id: 'macos-desktop',
+    family: 'macos',
+    kind: 'desktop',
+    originator: DESKTOP_ORIGINATOR,
+    suffixVersion: CODEX_DESKTOP_SUFFIX_VERSION,
+    label: { zh: 'MacOS · Desktop', en: 'MacOS · Desktop' },
+    shellPlaceholder: 'unknown / Apple_Terminal/455 / iTerm.app/3.5.11',
+    versions: MACOS_VERSIONS,
+    shells: [SHELL_DESKTOP_DEFAULT, SHELL_APPLE_TERMINAL, ...MACOS_NONDEFAULT_SHELLS]
   },
   {
     id: 'windows-desktop',
@@ -232,17 +243,6 @@ export const UA_CLIENT_PRESETS: readonly ClientPreset[] = [
     shellPlaceholder: 'unknown / WindowsTerminal / vscode/1.105.1',
     versions: WINDOWS_VERSIONS,
     shells: [SHELL_DESKTOP_DEFAULT, SHELL_WT, ...WINDOWS_NONDEFAULT_SHELLS]
-  },
-  {
-    id: 'windows-cli',
-    family: 'windows',
-    kind: 'cli',
-    originator: CLI_ORIGINATOR,
-    suffixVersion: CODEX_CLI_VERSION,
-    label: { zh: 'Windows · CLI', en: 'Windows · CLI' },
-    shellPlaceholder: 'WindowsTerminal / vscode/1.105.1 / Alacritty',
-    versions: WINDOWS_VERSIONS,
-    shells: [SHELL_WT_DEFAULT, ...WINDOWS_NONDEFAULT_SHELLS]
   }
 ]
 

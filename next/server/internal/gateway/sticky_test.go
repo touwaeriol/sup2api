@@ -99,7 +99,7 @@ func TestStickyKeyFormatAndTTL(t *testing.T) {
 	if binding != want || !strings.HasPrefix(binding, "sticky:claude-code-session:3:_:") {
 		t.Fatalf("binding key %q, want %q (keys %v)", binding, want, keys)
 	}
-	if ttl := e.mr.TTL(binding); ttl <= 0 || ttl > 3600e9 {
+	if ttl := e.mr.TTL(binding); ttl <= 3600e9 || ttl > 14400e9 {
 		t.Fatalf("ttl %v", ttl)
 	}
 	if v, _ := e.mr.Get(binding); v != "1" {
@@ -387,4 +387,170 @@ func TestRuleCacheHoldsLoadFailure(t *testing.T) {
 	require.Empty(t, c.get(ctx), "the failure is served from the cache")
 	c.invalidate()
 	require.Len(t, c.get(ctx), 1)
+}
+
+func TestBuiltinOpenAIAndAnthropicStickyPriorityAndImages(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+
+	oaiDef := builtinPlatform(t, manifest.PlatformOpenAI).StickyRules[0]
+	oaiRule := activeRules([]*stickyRule{{
+		ID: 1, Name: oaiDef.Name, Source: sourceBuiltin, Enabled: true, Priority: 100,
+		Match: oaiDef.Match, KeySources: oaiDef.KeySources, TTLSeconds: oaiDef.TTLSeconds,
+		KeyIncludes: oaiDef.KeyIncludes, OnFailure: oaiDef.OnFailure,
+	}})[0]
+	require.Equal(t, 14400, oaiRule.TTLSeconds)
+	for _, proto := range []string{"openai.chat", "openai.responses", "openai.responses_ws", "openai.images"} {
+		require.True(t, oaiRule.matches(proto, "gpt-6.3-astra", ""), "openai rule must match %s", proto)
+	}
+	require.False(t, oaiRule.matches("openai.embeddings", "text-embedding-3-small", ""))
+
+	evalOpenAI := func(headers map[string]string, rawBody string) string {
+		ginCtx, _ := newTestContext(headers)
+		c := &call{
+			g:         e.gw,
+			gen:       e.gen,
+			ep:        endpointOf(t, builtinPlatform(t, manifest.PlatformOpenAI), "openai.responses"),
+			model:     "gpt-6.3-astra",
+			principal: e.auth.keys[testKey],
+			c:         ginCtx,
+			body:      []byte(rawBody),
+		}
+		return c.stickyValue(ctx, oaiRule)
+	}
+
+	// Strict priority: parent-thread header > body client_metadata.x-codex-parent-thread-id > prompt_cache_key > hyphen/underscore headers > image turn > metadata.user_id > user.
+	fullHeaders := map[string]string{
+		"X-Codex-Parent-Thread-Id": "019b-hdr-parent",
+		"Session-Id":               "hdr-sess-hyphen",
+		"Thread-Id":                "hdr-thread-hyphen",
+		"Session_id":               "hdr-sess-under",
+		"Conversation_id":          "hdr-conv-under",
+		"X-Session-Id":             "hdr-x-sess",
+		"X-Codex-Image-Turn-Id":    "hdr-img-turn",
+	}
+	fullBody := `{
+		"model": "gpt-6.3-astra",
+		"prompt_cache_key": "019b-child-pck",
+		"client_metadata": {"x-codex-parent-thread-id": "019b-body-parent"},
+		"metadata": {"user_id": "meta-user-1"},
+		"user": "plain-user-1"
+	}`
+	require.Equal(t, "019b-hdr-parent", evalOpenAI(fullHeaders, fullBody))
+	require.Equal(t, "019b-body-parent", evalOpenAI(map[string]string{"Session-Id": "hdr-sess-hyphen"}, fullBody))
+	require.Equal(t, "019b-child-pck", evalOpenAI(fullHeadersWithout(fullHeaders, "X-Codex-Parent-Thread-Id"),
+		`{"model":"gpt-6.3-astra","prompt_cache_key":"019b-child-pck","metadata":{"user_id":"meta-user-1"},"user":"plain-user-1"}`))
+	require.Equal(t, "hdr-sess-hyphen", evalOpenAI(fullHeadersWithout(fullHeaders, "X-Codex-Parent-Thread-Id"),
+		`{"model":"gpt-6.3-astra","metadata":{"user_id":"meta-user-1"},"user":"plain-user-1"}`))
+	require.Equal(t, "hdr-thread-hyphen", evalOpenAI(fullHeadersWithout(fullHeaders, "X-Codex-Parent-Thread-Id", "Session-Id"),
+		`{"model":"gpt-6.3-astra","metadata":{"user_id":"meta-user-1"}}`))
+	require.Equal(t, "hdr-sess-under", evalOpenAI(fullHeadersWithout(fullHeaders, "X-Codex-Parent-Thread-Id", "Session-Id", "Thread-Id"),
+		`{"model":"gpt-6.3-astra","metadata":{"user_id":"meta-user-1"}}`))
+	require.Equal(t, "hdr-conv-under", evalOpenAI(fullHeadersWithout(fullHeaders, "X-Codex-Parent-Thread-Id", "Session-Id", "Thread-Id", "Session_id"),
+		`{"model":"gpt-6.3-astra","metadata":{"user_id":"meta-user-1"}}`))
+	require.Equal(t, "hdr-x-sess", evalOpenAI(fullHeadersWithout(fullHeaders, "X-Codex-Parent-Thread-Id", "Session-Id", "Thread-Id", "Session_id", "Conversation_id"),
+		`{"model":"gpt-6.3-astra","metadata":{"user_id":"meta-user-1"}}`))
+	require.Equal(t, "hdr-img-turn", evalOpenAI(map[string]string{"X-Codex-Image-Turn-Id": "hdr-img-turn"},
+		`{"model":"gpt-image-2","prompt":"cat","metadata":{"user_id":"meta-user-1"},"user":"plain-user-1"}`))
+	require.Equal(t, "meta-user-1", evalOpenAI(nil, `{"model":"gpt-6.3-astra","metadata":{"user_id":"meta-user-1"},"user":"plain-user-1"}`))
+	require.Equal(t, "plain-user-1", evalOpenAI(nil, `{"model":"gpt-6.3-astra","user":"plain-user-1"}`))
+
+	// Parent and spawned child derive the exact same Redis sticky binding key even though the child carries its own prompt_cache_key.
+	parentKey := stickyKey(oaiRule, testGroup, "gpt-6.3-astra", "019b-parent-thread")
+	childKey := stickyKey(oaiRule, testGroup, "gpt-6-luna", evalOpenAI(
+		map[string]string{"X-Codex-Parent-Thread-Id": "019b-parent-thread"},
+		`{"model":"gpt-6-luna","prompt_cache_key":"019b-child-thread"}`,
+	))
+	require.Equal(t, parentKey, childKey)
+
+	// Image generation endpoint matches openai.images and resolves x-codex-image-turn-id.
+	imgGin, _ := newTestContext(map[string]string{"X-Codex-Image-Turn-Id": "turn-img-42"})
+	e.gw.rules.override = []*stickyRule{oaiRule}
+	imgCall := &call{
+		g:         e.gw,
+		gen:       e.gen,
+		ep:        endpointOf(t, builtinPlatform(t, manifest.PlatformOpenAI), "openai.images"),
+		model:     "gpt-image-2",
+		principal: e.auth.keys[testKey],
+		c:         imgGin,
+		body:      []byte(`{"model":"gpt-image-2","prompt":"a red cube"}`),
+		stickyCfg: StickySettings{Enabled: true, DefaultTTLSeconds: 3600},
+	}
+	matchedRule, matchedKey := imgCall.stickyMatch(ctx)
+	require.NotNil(t, matchedRule)
+	require.Equal(t, "openai-prompt-cache-key", matchedRule.Name)
+	require.Equal(t, stickyKey(oaiRule, testGroup, "gpt-image-2", "turn-img-42"), matchedKey)
+
+	// WebSocket response.create frame carrying body:client_metadata.x-codex-parent-thread-id routes to the parent thread's bound account.
+	ws := newWSEnv(t)
+	ws.gw.rules.override = []*stickyRule{oaiRule}
+	ws.setSettings(noQueueSettings(), StickySettings{Enabled: true, DefaultTTLSeconds: 3600})
+	wsParentBinding := stickyKey(oaiRule, testGroup, wsModel, "019b-ws-parent")
+	require.NoError(t, ws.mr.Set(wsParentBinding, "12"))
+	wsConn := ws.mustDial()
+	wsMsg := create(wsModel, "subagent task")
+	wsMsg["prompt_cache_key"] = "019b-ws-child-own-pck"
+	wsMsg["client_metadata"] = map[string]any{"x-codex-parent-thread-id": "019b-ws-parent"}
+	wsConn.send(wsMsg)
+	for {
+		ev, err := wsConn.next()
+		require.NoError(t, err)
+		if ev.Get("type").String() == "response.completed" {
+			break
+		}
+	}
+	_ = wsConn.conn.CloseNow()
+	wsRec := ws.record()
+	require.True(t, wsRec.StickyHit)
+	require.Equal(t, "openai-prompt-cache-key", wsRec.StickyRule)
+	require.NotNil(t, wsRec.AccountID)
+	require.Equal(t, int64(12), *wsRec.AccountID)
+
+	// Anthropic claude-code-session fallback chain.
+	antDef := builtinPlatform(t, manifest.PlatformAnthropic).StickyRules[0]
+	antRule := activeRules([]*stickyRule{{
+		ID: 2, Name: antDef.Name, Source: sourceBuiltin, Enabled: true, Priority: 101,
+		Match: antDef.Match, KeySources: antDef.KeySources, TTLSeconds: antDef.TTLSeconds,
+		KeyIncludes: antDef.KeyIncludes, OnFailure: antDef.OnFailure,
+	}})[0]
+	require.Equal(t, 14400, antRule.TTLSeconds)
+	evalAnthropic := func(headers map[string]string, rawBody string) string {
+		ginCtx, _ := newTestContext(headers)
+		c := &call{
+			g:         e.gw,
+			gen:       e.gen,
+			ep:        endpointOf(t, builtinPlatform(t, manifest.PlatformAnthropic), "anthropic.messages"),
+			model:     testModel,
+			principal: e.auth.keys[testKey],
+			c:         ginCtx,
+			body:      []byte(rawBody),
+		}
+		return c.stickyValue(ctx, antRule)
+	}
+	antHeaders := map[string]string{
+		"X-Claude-Code-Session-Id": "cc-sess-1",
+		"X-Session-Id":             "x-sess-2",
+		"Session_id":               "sess-3",
+	}
+	require.Equal(t, "body-meta-u1", evalAnthropic(antHeaders, `{"model":"m","metadata":{"user_id":"body-meta-u1"}}`))
+	require.Equal(t, "cc-sess-1", evalAnthropic(antHeaders, `{"model":"m"}`))
+	require.Equal(t, "x-sess-2", evalAnthropic(fullHeadersWithout(antHeaders, "X-Claude-Code-Session-Id"), `{"model":"m"}`))
+	require.Equal(t, "sess-3", evalAnthropic(map[string]string{"Session_id": "sess-3"}, `{"model":"m"}`))
+}
+
+func fullHeadersWithout(src map[string]string, drop ...string) map[string]string {
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		skip := false
+		for _, d := range drop {
+			if strings.EqualFold(k, d) {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			out[k] = v
+		}
+	}
+	return out
 }

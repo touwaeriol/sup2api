@@ -179,13 +179,18 @@ func isTestRequestKind(kind string) bool {
 
 func isNonTurnObsRequestKind(kind string) bool {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "test", "quota", "reset_list", "reset_consume",
-		"accounts_check", "analytics_events", "models", "settings_user", "security_setup", "config_bundle",
+	case "quota", "reset_list", "reset_consume",
+		"accounts_check", "analytics_events", "models", "settings_user", "security_setup",
+		"workspace_messages", "config_bundle",
 		"statsig_bootstrap", "statsig_initialize", "otlp_metrics":
 		return true
 	default:
 		return false
 	}
+}
+
+func isUntrackedTestObs(obs BridgeWireObservation, rec *activeTurnRecord) bool {
+	return isTestRequestKind(obs.RequestKind) && (rec == nil || !rec.TelemetryEnabled)
 }
 
 func (p *IngestPool) shouldRecordHTTPFallback(accountID, nowMs int64) bool {
@@ -226,8 +231,21 @@ func (p *IngestPool) ResetAccountFallback(accountID int64) {
 func (p *IngestPool) isAuxObservation(obs BridgeWireObservation, rec *activeTurnRecord, fallbackThreadSrc string) bool {
 	tSrc := cmp.Or(recString(rec, func(r *activeTurnRecord) string { return r.ThreadSource }), fallbackThreadSrc)
 	reqKind := cmp.Or(strings.TrimSpace(obs.RequestKind), recString(rec, func(r *activeTurnRecord) string { return r.RequestKind }))
+	if isTestRequestKind(reqKind) {
+		return true
+	}
 	preferOrFlag := obs.AuxHelper || (rec != nil && rec.AuxHelper)
 	return simstate.IsAuxHelper(reqKind, tSrc, preferOrFlag, false)
+}
+
+func isTrackedAuxAnalyticsTurn(reqKind, threadSrc, subagent string, rec *activeTurnRecord) bool {
+	if strings.EqualFold(strings.TrimSpace(reqKind), "probe") {
+		return true
+	}
+	if isTestRequestKind(reqKind) {
+		return rec != nil && rec.TelemetryEnabled
+	}
+	return isMemoryConsolidationSubagent(reqKind, threadSrc, subagent)
 }
 
 // OnStdoutLine performs microsecond L1 priming and enqueues obs onto obsShards[uint64(accountID)%8].
@@ -256,7 +274,10 @@ func (p *IngestPool) OnStdoutLine(line []byte) {
 	}
 	proxyFP := cmp.Or(strings.TrimSpace(obs.ProxyFP), "direct")
 	isChatGPT := obs.URL == "" || simstate.IsChatGPTCookieTarget(obs.URL, p.stateMgr.ChatGPTHost())
-	if isTestRequestKind(obs.RequestKind) {
+	obsThr, obsLogical, obsTurn := strings.TrimSpace(obs.ThreadID), strings.TrimSpace(obs.LogicalThreadID), strings.TrimSpace(obs.TurnID)
+	failed := obs.IsUpstreamFailure()
+	rec := p.turns.Lookup(obs.AccountID, cmp.Or(obsLogical, obsThr), obsThr, obsTurn, false, failed)
+	if isUntrackedTestObs(obs, rec) {
 		if isChatGPT && len(obs.SetCookies) > 0 {
 			p.stateMgr.ApplyCookieUpdatesL1Fast(obs.AccountID, proxyFP, obs.URL, obs.SetCookies, now)
 			p.enqueueToAccountShard(obs)
@@ -264,8 +285,6 @@ func (p *IngestPool) OnStdoutLine(line []byte) {
 		return
 	}
 
-	obsThr, obsLogical, obsTurn := strings.TrimSpace(obs.ThreadID), strings.TrimSpace(obs.LogicalThreadID), strings.TrimSpace(obs.TurnID)
-	failed := obs.IsUpstreamFailure()
 	is401 := obs.IsUnauthorized()
 
 	if strings.EqualFold(obs.Transport, "ws") && obs.Kind == ObsKindHeaders && obs.Status == http.StatusSwitchingProtocols && strings.TrimSpace(obs.WSConnID) != "" {
@@ -278,7 +297,6 @@ func (p *IngestPool) OnStdoutLine(line []byte) {
 		p.stateMgr.ApplyCookieUpdatesL1Fast(obs.AccountID, proxyFP, obs.URL, obs.SetCookies, now)
 	}
 
-	rec := p.turns.Lookup(obs.AccountID, cmp.Or(obsLogical, obsThr), obsThr, obsTurn, false, failed)
 	isAux := p.isAuxObservation(obs, rec, "")
 	metaThreadID := cmp.Or(obsLogical, recString(rec, func(r *activeTurnRecord) string { return r.LogicalThreadID }), obsThr)
 

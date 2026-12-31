@@ -14,8 +14,8 @@ const (
 	DesktopOriginator = "Codex Desktop"
 	// TUIOriginator is the interactive TUI app-server client name.
 	TUIOriginator = "codex-tui"
-	// DefaultOriginator is the built-in default client originator (MacOS · Desktop).
-	DefaultOriginator = DesktopOriginator
+	// DefaultOriginator is the built-in default client originator (Linux · CLI).
+	DefaultOriginator = TUIOriginator
 	// LegacyOriginator is DEFAULT_ORIGINATOR in codex-rs ("codex_cli_rs").
 	LegacyOriginator = "codex_cli_rs"
 

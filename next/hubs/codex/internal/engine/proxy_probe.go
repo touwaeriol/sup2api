@@ -11,7 +11,6 @@ import (
 
 	"github.com/tidwall/gjson"
 
-	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/account"
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/codexprim"
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/persona"
 	"github.com/Sub2API-Devs/sup2api/next/sdk/pluginsdk/textutil"
@@ -31,6 +30,7 @@ const (
 const (
 	proxyProbeHub     = "codex-hub"
 	proxyProbeHelper  = "sub2api-codex-cli"
+	proxyProbePath    = "/cdn-cgi/trace"
 	proxyProbeTimeout = 15 * time.Second
 	proxyProbeSeed    = "proxy-test"
 )
@@ -93,7 +93,7 @@ func (e *Engine) TestProxy(ctx context.Context, in ProxyProbeInput) (*ProxyProbe
 		return res.set(ProxyInvalid, "invalid_proxy_url", reason), nil
 	}
 	res.ProxyDisplay = display
-	res.Target = e.ep.ChatGPT + account.UsagePath
+	res.Target = e.ep.ChatGPT + proxyProbePath
 	return e.runProxyProbe(ctx, res, proxyURL, creds)
 }
 
@@ -125,14 +125,21 @@ func (e *Engine) runProxyProbe(ctx context.Context, res *ProxyProbeResult, proxy
 	return classifyProxyAnswer(res, answer), nil
 }
 
-// sendProxyProbe sends the official usage query of the identity in creds, without its login and cookies.
+// sendProxyProbe requests a public unauthenticated edge trace endpoint via sub2api-codex-cli
+// without Authorization, cookies, or internal private Codex headers.
 func (e *Engine) sendProxyProbe(ctx context.Context, target, proxyURL string, creds AccountCredentials) (whamAnswer, error) {
-	identity := AccountCredentials{UserAgent: creds.UserAgent, Originator: creds.Originator, PinUserAgentVersion: creds.PinUserAgentVersion}
+	identity := AccountCredentials{
+		InstallationID:      creds.InstallationID,
+		UserAgent:           creds.UserAgent,
+		Originator:          creds.Originator,
+		PinUserAgentVersion: creds.PinUserAgentVersion,
+	}
 	agent := identity.ResolveAgent(e.Settings())
-	headers := account.BackendHeaders(identity, e.Settings())
-	delete(headers, "authorization")
-	headers[account.LunaReserveHeader] = "1"
-	headers[codexprim.InternalTLSProfileHeader] = personaTLSProfile(agent.UserAgent, agent.Originator)
+	headers := map[string]string{
+		"user-agent":                       agent.UserAgent,
+		"accept":                           "*/*",
+		codexprim.InternalTLSProfileHeader: personaTLSProfile(agent.UserAgent, agent.Originator),
+	}
 	resp, err := e.bridge.DoHTTP(ctx, bridge.CallSpec{
 		Ephemeral: true,
 		ProxyURL:  proxyURL,
@@ -174,6 +181,37 @@ func isEdgeChallenge(a whamAnswer) bool {
 	return a.status == http.StatusTooManyRequests && hubcore.IsProxyChallenge403(http.StatusForbidden, a.headers, a.body)
 }
 
+func isValidProxyProbeBody(a whamAnswer) bool {
+	ct := strings.ToLower(a.headers.Get("Content-Type"))
+	if strings.Contains(ct, "text/html") {
+		return false
+	}
+	trimmed := strings.TrimSpace(string(a.body))
+	if trimmed == "" || strings.HasPrefix(trimmed, "<") {
+		return false
+	}
+	if gjson.ValidBytes(a.body) && gjson.ParseBytes(a.body).IsObject() {
+		return true
+	}
+	return a.status == http.StatusOK && isCloudflareTracePayload(trimmed)
+}
+
+func isCloudflareTracePayload(trimmed string) bool {
+	hasIP, hasMeta := false, false
+	for _, line := range strings.Split(trimmed, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "ip=") && len(line) > 3:
+			hasIP = true
+		case strings.HasPrefix(line, "h="), strings.HasPrefix(line, "ts="),
+			strings.HasPrefix(line, "colo="), strings.HasPrefix(line, "fl="),
+			strings.HasPrefix(line, "uag="), strings.HasPrefix(line, "tls="):
+			hasMeta = true
+		}
+	}
+	return hasIP && hasMeta
+}
+
 func classifyProxyAnswer(res *ProxyProbeResult, a whamAnswer) *ProxyProbeResult {
 	switch {
 	case a.status == http.StatusProxyAuthRequired:
@@ -187,8 +225,8 @@ func classifyProxyAnswer(res *ProxyProbeResult, a whamAnswer) *ProxyProbeResult 
 	case a.status >= 500:
 		return res.set(ProxyUpstreamError, "upstream_5xx",
 			fmt.Sprintf("upstream answered with a server error (HTTP %d) / 上游返回服务端错误（HTTP %d）", a.status, a.status))
-	case !gjson.ValidBytes(a.body) || !gjson.ParseBytes(a.body).IsObject():
-		return res.set(ProxyFailed, "unexpected_proxy_response", "proxy returned non-JSON response (possible captive portal or middlebox) / 代理返回非 JSON 响应（疑似认证门户或中间人拦截）")
+	case !isValidProxyProbeBody(a):
+		return res.set(ProxyFailed, "unexpected_proxy_response", "proxy returned unexpected response (possible captive portal or middlebox) / 代理返回异常响应（疑似认证门户或中间人拦截）")
 	case a.status == http.StatusForbidden && strings.Contains(string(a.body), "unsupported_country"):
 		return res.set(ProxyEdgeBlocked, "unsupported_region", "proxy connected, but OpenAI does not serve the region of its exit IP (HTTP 403) / 代理已连通，但 OpenAI 不支持其出口 IP 所在地区（HTTP 403）")
 	default:

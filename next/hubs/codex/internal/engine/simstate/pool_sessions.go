@@ -45,13 +45,14 @@ func (s *AccountPoolState) assignSessionTarget(
 		decision.SessionPooled = true
 		isPre := p.IsPrewarm || strings.EqualFold(p.RequestKind, "prewarm")
 		markInf := !isPre && !p.isAuxHelper()
+		preferShallow := p.isStatelessScatter()
 		var turnCapTs int64
 		if !p.SynthesizedTurnUUID && !p.CrossAccountFailover && isTurnPassthroughUUIDv7At(p.TurnID, p.NowMs) {
 			turnCapTs = UUIDv7TimestampMs(p.TurnID)
 		}
-		resolvedID, tNew, tReused, tForked, tChanged := s.resolveSessionSlotGuarded(
+		resolvedID, tNew, tReused, tForked, tChanged := s.resolveSessionSlotGuardedMode(
 			thrLogical, candThreadUUID, allowThreadUUID, "", p.HistoryInit, p.TurnID,
-			p.slotGuard(), markInf, turnCapTs, p.Cfg.SessionPoolSize, ttlMs, p.NowMs,
+			p.slotGuard(), preferShallow, markInf, turnCapTs, p.Cfg.SessionPoolSize, ttlMs, p.NowMs,
 		)
 		*dirty = *dirty || tChanged
 		decision.ThreadID = resolvedID
@@ -81,16 +82,7 @@ func (s *AccountPoolState) assignSubagentSession(
 	var pooledParent string
 	if p.ParentThreadID != "" {
 		if p.Cfg.SessionPoolSize > 0 {
-			if existing := s.resolveExistingParentThread(p.ParentThreadID, p.Cfg.SessionPoolSize, p.NowMs); existing != "" {
-				pooledParent = existing
-			} else {
-				var pNew, pChanged bool
-				pooledParent, pNew, _, pChanged = s.resolveSessionSlot(
-					p.ParentThreadID, p.ParentThreadID, allowThreadUUID, "", p.Cfg.SessionPoolSize, ttlMs, p.NowMs,
-				)
-				decision.SessionSlotNew = decision.SessionSlotNew || pNew
-				*dirty = *dirty || pChanged
-			}
+			pooledParent = s.resolveExistingParentThread(p.ParentThreadID, p.Cfg.SessionPoolSize, p.NowMs)
 		} else {
 			pooledParent = p.ParentThreadID
 		}
@@ -103,7 +95,7 @@ func (s *AccountPoolState) assignSubagentSession(
 		subKey, candThreadUUID, allowThreadUUID, pooledParent, 0, childDepth, ttlMs, p.NowMs,
 	)
 	decision.ThreadID = tID
-	if p.ParentThreadID != "" && strings.EqualFold(strings.TrimSpace(p.LogicalSessionID), p.ParentThreadID) {
+	if pooledParent != "" && strings.EqualFold(strings.TrimSpace(p.LogicalSessionID), p.ParentThreadID) {
 		decision.SessionID = pooledParent
 	} else {
 		decision.SessionID = formatNonSlotSessionID(p.LogicalSessionID, thrLogical, decision.ThreadID)
@@ -183,6 +175,16 @@ func (s *AccountPoolState) resolveSessionSlotGuarded(
 	logicalID, rawCandidate string, allowPassthrough bool, avoidID, histInit, activeTurnID string,
 	guard slotTurnGuard, markInFlight bool, turnCapTs int64, poolSize int, ttlMs, nowMs int64,
 ) (resolved string, slotNew, reused, forked, changed bool) {
+	return s.resolveSessionSlotGuardedMode(
+		logicalID, rawCandidate, allowPassthrough, avoidID, histInit, activeTurnID,
+		guard, false, markInFlight, turnCapTs, poolSize, ttlMs, nowMs,
+	)
+}
+
+func (s *AccountPoolState) resolveSessionSlotGuardedMode(
+	logicalID, rawCandidate string, allowPassthrough bool, avoidID, histInit, activeTurnID string,
+	guard slotTurnGuard, preferShallow, markInFlight bool, turnCapTs int64, poolSize int, ttlMs, nowMs int64,
+) (resolved string, slotNew, reused, forked, changed bool) {
 	if poolSize <= 0 {
 		return logicalID, false, false, false, false
 	}
@@ -193,6 +195,17 @@ func (s *AccountPoolState) resolveSessionSlotGuarded(
 	s.SessionSeq++
 	curSeq := s.SessionSeq
 	changed = s.expireDeadSessionSlots(nowMs)
+	if logicalID != "" {
+		if route, ok := s.SessionRoutes[logicalID]; ok && route.SlotIdx == evictedSessionRouteSlotIdx {
+			if reloadedID, ok := s.reloadEvictedSessionRoute(
+				logicalID, avoidID, histInit, activeTurnID, route, preferShallow, markInFlight, curSeq, poolSize, ttlMs, nowMs,
+			); ok {
+				return reloadedID, false, true, false, true
+			}
+			delete(s.SessionRoutes, logicalID)
+			changed = true
+		}
+	}
 	hitID, hit, forked, ch := s.tryHitSessionRoute(logicalID, avoidID, guard, curSeq, ttlMs, nowMs)
 	if hit {
 		return hitID, false, true, false, changed || ch
@@ -222,20 +235,16 @@ func (s *AccountPoolState) resolveSessionSlotGuarded(
 		}
 	}
 
-	// [P0-3]: Evict ONLY an idle slot (nowMs >= sl.InFlightUntilMs), minting a brand-new sl.ID
-	// and resetting WindowNumber = 0, FirstTurnClaimed = false, HistoryInit = normalizedInit!
-	if targetIdx := s.pickIdleSessionSlot(avoidID, poolSize, nowMs); targetIdx >= 0 {
-		oldID := s.SessionSlots[targetIdx].ID
+	// Evict ONLY an idle slot (nowMs >= sl.InFlightUntilMs), preserving the displaced
+	// conversation's logical -> finalThreadID mapping in SessionRoutes for 4h TTL!
+	if targetIdx := s.pickIdleSessionSlotMode(avoidID, preferShallow, poolSize, nowMs); targetIdx >= 0 {
+		oldSlot := s.SessionSlots[targetIdx]
 		newID := s.mintSlotOrOverflowThreadID(logicalID, rawCandidate, allowPassthrough && !forked, avoidID, turnCapTs, nowMs)
 		bindKey := logicalID
 		if forked {
 			bindKey = newID
 		}
-		for k, r := range s.SessionRoutes {
-			if k != bindKey && (r.SlotIdx == targetIdx || strings.EqualFold(r.ID, oldID)) {
-				delete(s.SessionRoutes, k)
-			}
-		}
+		s.demoteSlotToRetainedRoute(targetIdx, oldSlot, bindKey, nowMs, nowMs)
 		s.writeFreshSessionSlot(targetIdx, newID, bindKey, initHist, initTurn, initInf, curSeq, ttlMs, nowMs)
 		return newID, true, false, forked, true
 	}
@@ -308,13 +317,8 @@ func (s *AccountPoolState) expireDeadSessionSlots(nowMs int64) bool {
 		if sl == nil || (nowMs < sl.IdleDeadlineMs && nowMs < sl.HardDeadlineMs) {
 			continue
 		}
-		expiredID := sl.ID
 		s.SessionSlots[i], changed = nil, true
-		for k, r := range s.SessionRoutes {
-			if r.SlotIdx == i || (r.SlotIdx >= 0 && strings.EqualFold(r.ID, expiredID)) {
-				delete(s.SessionRoutes, k)
-			}
-		}
+		s.demoteSlotToRetainedRoute(i, sl, "", cmp.Or(sl.LastSeenAtMs, sl.CreatedAtMs), nowMs)
 	}
 	return changed
 }

@@ -7,6 +7,7 @@ import {
   CODEX_DESKTOP_SUFFIX_VERSION,
   DEFAULT_CLIENT_PRESET_ID,
   DEFAULT_DESKTOP_TERMINAL,
+  DEFAULT_ORIGINATOR,
   DESKTOP_ORIGINATOR,
   findClientPreset,
   LINUX_DISTRO_PREFIXES,
@@ -31,24 +32,25 @@ import {
 const FORBIDDEN_SHELL_NAMES = new Set(['bash', 'zsh', 'fish', 'pwsh', 'powershell', 'cmd', 'zellij', 'Rex'])
 
 describe('uaPresets', () => {
-  it('defaults to macos-desktop and exposes the 5 official Desktop and CLI presets', () => {
-    expect(DEFAULT_CLIENT_PRESET_ID).toBe('macos-desktop')
+  it('defaults to linux-cli and exposes all 5 official CLI and Desktop presets', () => {
+    expect(DEFAULT_CLIENT_PRESET_ID).toBe('linux-cli')
+    expect(DEFAULT_ORIGINATOR).toBe('codex-tui')
     expect(UA_CLIENT_PRESETS.map((p) => p.id)).toEqual([
-      'macos-desktop',
-      'macos-cli',
       'linux-cli',
-      'windows-desktop',
-      'windows-cli'
+      'macos-cli',
+      'windows-cli',
+      'macos-desktop',
+      'windows-desktop'
     ])
     expect(findClientPreset('linux-desktop')).toBeUndefined()
 
     expect(defaultPresetIdentity()).toEqual({
-      originator: 'Codex Desktop',
-      userAgent: 'Codex Desktop/0.180.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)'
-    })
-    expect(defaultPresetIdentity('linux-cli')).toEqual({
       originator: 'codex-tui',
       userAgent: 'codex-tui/0.180.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.180.0)'
+    })
+    expect(defaultPresetIdentity('macos-desktop')).toEqual({
+      originator: 'Codex Desktop',
+      userAgent: 'Codex Desktop/0.180.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)'
     })
   })
 

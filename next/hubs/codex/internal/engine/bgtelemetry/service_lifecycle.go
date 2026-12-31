@@ -177,6 +177,7 @@ func (s *Service) NotifyAccountChanged(ctx context.Context, accountID int64, cre
 	_ = s.store.DeleteNow(ctx, kStatsig)
 	s.store.PublishState(ctx, simstate.BroadcastEventClientStateSync, accountID, kStatsig, nil, 0, 0)
 	s.ingest.ResetAccountFallback(accountID)
+	s.owners.resetWarmupLatch(accountID)
 	_, _ = s.auth.MutateClientState(ctx, accountID, simstate.BroadcastEventClientStateSync, func(cur *ClientState, exists bool) bool {
 		if exists && cur.PendingFlushPersona == nil && oldPersona.UserAgent != "" && (cur.BootedAtMs > 0 || cur.ProcessStartRecorded) {
 			cp := oldPersona.WithSanitizedProxyFP()
@@ -286,6 +287,8 @@ func (s *Service) Shutdown(ctx context.Context) error {
 	defer cancel()
 
 	s.StopBackground()
+	s.ingest.DrainOnShutdown(sctx)
+	s.drainPendingTurnsOnStop(sctx)
 	s.auth.ClearAllMemo()
 	owners := s.owners.ShutdownDetachAll()
 

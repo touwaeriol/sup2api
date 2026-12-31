@@ -101,7 +101,7 @@ func (c Credentials) ResolveAgent(settings *persona.Settings) persona.Agent {
 		sUA = settings.UserAgent
 		sOrig = settings.Originator
 	}
-	return persona.ResolveAgent(c.UserAgent, c.Originator, c.PinUserAgentVersion, sUA, sOrig)
+	return persona.ResolveAgentForInstallation(c.UserAgent, c.Originator, c.PinUserAgentVersion, sUA, sOrig, c.InstallationID)
 }
 
 type rawCredentialsWire struct {

@@ -11,7 +11,7 @@ import (
 
 const (
 	// Version is the Codex plugin package version (manifest.json "version").
-	Version = "0.9.10"
+	Version = "0.9.11"
 	// OfficialVersion is the official codex-rs release version emulated by codex-hub.
 	OfficialVersion = "0.180.0"
 
@@ -73,6 +73,7 @@ var PassHeaders = []string{
 	"x-claude-code-request-class",
 	"x-client-request-id",
 	"x-codex-routing-hint",
+	"x-codex-image-turn-id",
 }
 
 // HubIdentity is what the shared hub client knows codex-hub by.

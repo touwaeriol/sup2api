@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"strings"
 
+	"github.com/tidwall/gjson"
+
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/codexprim"
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/persona"
 )
@@ -94,7 +96,7 @@ func applyTurnMetadataSubagentKind(m map[string]any, subagent, saltedParentThrea
 func applyConvergedPersonaSourceFields(
 	m map[string]any,
 	orig, subagent string,
-	prewarm, isGuardian, isSubagentTurn, wasThreadTitle bool,
+	prewarm, isGuardian, isSubagentTurn, wasThreadTitle, hasWorkspaceCue bool,
 ) {
 	if isGuardian {
 		m["thread_source"] = "guardian_review"
@@ -129,18 +131,22 @@ func applyConvergedPersonaSourceFields(
 		return
 	}
 	isTUI := strings.EqualFold(orig, persona.TUIOriginator) || strings.EqualFold(orig, "codex_tui")
+	isExec := orig == persona.LegacyOriginator || orig == "codex_exec"
 	switch {
 	case isTUI:
 		m["turn_trigger"] = "user"
-	case orig == persona.LegacyOriginator || orig == "codex_exec":
+	case isExec:
 		m["turn_trigger"] = "exec"
 	default:
 		delete(m, "turn_trigger")
 	}
-	if isTUI {
-		m["workspace_kind"] = "projectless"
-	} else {
+	switch {
+	case isExec:
 		delete(m, "workspace_kind")
+	case hasWorkspaceCue:
+		m["workspace_kind"] = "project"
+	default:
+		m["workspace_kind"] = "projectless"
 	}
 }
 
@@ -246,6 +252,9 @@ func mergeTurnMetadataMap(
 	if reqKind == "memory" {
 		return buildStage1MemoryTurnMetadata(ids, saltedRootTurn)
 	}
+	if wasThreadTitle && !prewarm {
+		return buildThreadTitleTurnMetadata(ids)
+	}
 
 	effHistoryInit := "new"
 	if lockedHI, ok := NormalizeHistoryInitialization(ids.LockedHistoryInit); ok {
@@ -272,18 +281,27 @@ func mergeTurnMetadataMap(
 	effSandbox := ids.effectiveSandbox()
 	finalSandbox := cmp.Or(ids.ExplicitSandbox, effSandbox)
 	effSandboxMode := resolveConvergedTurnSandboxMode(finalSandbox, subagent, isGuardian)
+	if !isGuardian && ids.bodySandboxMode != "" {
+		effSandboxMode = ids.bodySandboxMode
+		if effSandboxMode == "danger-full-access" {
+			finalSandbox = "none"
+		}
+	}
 	m["sandbox"] = finalSandbox
 	m["sandbox_mode"] = effSandboxMode
 
 	applyTurnMetadataSubagentKind(m, subagent, saltedParentThread, isGuardian, isSubagentTurn)
-	applyConvergedPersonaSourceFields(m, ids.effectiveOriginator(), subagent, prewarm, isGuardian, isSubagentTurn, wasThreadTitle)
+	applyConvergedPersonaSourceFields(m, ids.effectiveOriginator(), subagent, prewarm, isGuardian, isSubagentTurn, wasThreadTitle, ids.hasWorkspaceCue)
 	autoReview := applyTurnMetadataAgentAndFlags(m, ids, subagent, saltedParentThread, model, reasoningEffort, reqKind, effSandboxMode, prewarm, isGuardian, isSubagentTurn)
 	approvalPolicy, netAccess := resolveConvergedApprovalAndNetwork(effSandboxMode, isGuardian)
 
+	headerJSON := fitTurnMetadataASCII(m, false, effSandbox)
+	bodyJSON := fitTurnMetadataASCII(m, true, effSandbox)
 	return turnMetaResolved{
-		HeaderJSON:         fitTurnMetadataASCII(m, false, effSandbox),
-		BodyJSON:           fitTurnMetadataASCII(m, true, effSandbox),
+		HeaderJSON:         headerJSON,
+		BodyJSON:           bodyJSON,
 		RequestKind:        reqKind,
+		WorkspaceKind:      strings.TrimSpace(gjson.Get(bodyJSON, "workspace_kind").Str),
 		SandboxMode:        effSandboxMode,
 		ApprovalPolicy:     approvalPolicy,
 		SandboxNetwork:     netAccess,

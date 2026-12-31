@@ -116,6 +116,7 @@ type mergedMetadata struct {
 	ParentThreadID     string
 	TurnState          string
 	RequestKind        string
+	WorkspaceKind      string
 	ResponsesLite      bool
 	MemgenRequest      bool
 	IsGuardian         bool
@@ -181,6 +182,21 @@ func classifyTurnMetaFlags(tmMap map[string]any, extra, inboundHeaders map[strin
 	return isMemKind, isGuardian
 }
 
+func stripOrphanSubagentMetadata(extra map[string]string, tmMap map[string]any) {
+	delete(extra, "x-openai-subagent")
+	delete(extra, "x-codex-guardian")
+	delete(extra, "parent_response_id")
+	if tmMap == nil {
+		return
+	}
+	for _, k := range []string{"parent_thread_id", "parent_turn_id", "subagent_kind", "guardian_recorded_items", "parent_response_id"} {
+		delete(tmMap, k)
+	}
+	if ts, _ := tmMap["thread_source"].(string); strings.EqualFold(strings.TrimSpace(ts), "subagent") || strings.EqualFold(strings.TrimSpace(ts), "guardian_review") {
+		delete(tmMap, "thread_source")
+	}
+}
+
 func mergeClientMetadata(
 	existing gjson.Result,
 	inboundHeaders map[string]string,
@@ -191,14 +207,23 @@ func mergeClientMetadata(
 	ws, prewarm bool,
 ) mergedMetadata {
 	extra, tmMap := extractInboundClientMetaExtras(existing, inboundHeaders, prewarm)
+	if ids.DropOrphanSubagent {
+		stripOrphanSubagentMetadata(extra, tmMap)
+	}
 	var tmParentResp string
 	if tmMap != nil {
 		if pr, ok := tmMap["parent_response_id"].(string); ok {
 			tmParentResp = strings.TrimSpace(pr)
 		}
 	}
-	subagent := NormalizeSubagentHeader(firstNonEmpty(ids.Subagent, extra["x-openai-subagent"], codexprim.LookupHeaderCI(inboundHeaders, "x-openai-subagent")))
+	var subagent string
+	if !ids.DropOrphanSubagent {
+		subagent = NormalizeSubagentHeader(firstNonEmpty(ids.Subagent, extra["x-openai-subagent"], codexprim.LookupHeaderCI(inboundHeaders, "x-openai-subagent")))
+	}
 	isMemKind, isGuardian := classifyTurnMetaFlags(tmMap, extra, inboundHeaders, subagent)
+	if ids.DropOrphanSubagent {
+		isGuardian = false
+	}
 
 	effRootTurn := ids.SaltedRootTurn
 	if prewarm {
@@ -235,6 +260,7 @@ func mergeClientMetadata(
 		ParentThreadID:     ids.SaltedParentThread,
 		TurnState:          turnState,
 		RequestKind:        tmRes.RequestKind,
+		WorkspaceKind:      tmRes.WorkspaceKind,
 		ResponsesLite:      responsesLite,
 		MemgenRequest:      memgenRequest,
 		IsGuardian:         isGuardian,

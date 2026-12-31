@@ -92,6 +92,7 @@ type RelayMeta struct {
 	UpstreamModel      string
 	Stream             bool
 	IsProbe            bool
+	IsolateProbeSlot   bool
 }
 
 // UpstreamHTTPResult holds a streaming (or refusal-buffered) upstream HTTP response.

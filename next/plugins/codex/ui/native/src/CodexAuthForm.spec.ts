@@ -327,6 +327,59 @@ describe('CodexAuthForm: orphan Hub account prevention on again() in create mode
     await pickAgentMode(edit, 'global')
     expect(await start(edit)).toBe(true)
   })
+
+  it('prunes untouched client identity on first-time create save so codex-hub newly assigned Linux · CLI persona is not overwritten or cleared', async () => {
+    answer = (path) => {
+      if (path === '/auth/codex/start') return { session_id: 'w-new', authorize_url: 'https://auth.openai.com/a' }
+      if (path === '/auth/codex/exchange') {
+        return {
+          credentials: {
+            ...OAUTH_CREDS,
+            user_agent: LINUX_CLI_UA,
+            originator: 'codex-tui',
+            pin_user_agent_version: false
+          }
+        }
+      }
+      throw new Error(`unexpected ${path}`)
+    }
+    proxyTicket.mockResolvedValue('')
+
+    // 1. Default "Follow Global" (even after toggling dedicated -> global before login):
+    const w = mountForm({ accountType: { type: 'codex_oauth' } })
+    const inst = installInput(w)
+    await pickAgentMode(w, 'dedicated')
+    await pickAgentMode(w, 'global')
+
+    await w.get('[data-testid="codex-oauth-start"]').trigger('click')
+    await flushPromises()
+    await w.get('[data-testid="codex-oauth-callback"]').setValue(`${CALLBACK}?code=c&state=s`)
+    await w.get('[data-testid="codex-oauth-complete"]').trigger('click')
+    await flushPromises()
+
+    // Stays in global mode without adopting Hub's Linux CLI UA as dedicated override or leaving empty user_agent: ''
+    expect(w.find('[data-testid="codex-agent-global-hint"]').exists()).toBe(true)
+    expect(lastValue(w)).toEqual({ ...OAUTH_CREDS, installation_id: inst })
+
+    // On validate() (save), untouched CLIENT_FIELDS are pruned so zero redundant/clearing PATCHes are triggered
+    await w.setProps({ modelValue: lastValue(w) })
+    expect(await (w.vm as unknown as { validate: () => Promise<boolean> }).validate()).toBe(true)
+    expect(lastValue(w)).toEqual({ ...OAUTH_CREDS })
+    // Installation ID remains visible in the UI if the outer modal stays open
+    expect(installInput(w)).toBe(inst)
+
+    // 2. If the operator customizes identity AFTER OAuth before saving, explicit CLIENT_FIELDS are preserved!
+    await pickAgentMode(w, 'dedicated')
+    await w.get('[data-testid="codex-ua-preset"]').setValue('3')
+    await w.setProps({ modelValue: lastValue(w) })
+    expect(await (w.vm as unknown as { validate: () => Promise<boolean> }).validate()).toBe(true)
+    expect(lastValue(w)).toEqual({
+      ...OAUTH_CREDS,
+      installation_id: inst,
+      user_agent: MAC_DESKTOP_UA,
+      originator: 'Codex Desktop'
+    })
+  })
 })
 
 describe('CodexAuthForm: editing shadow accounts, live subscriptionOf merge & always-visible Upstream Identity', () => {
@@ -421,8 +474,8 @@ describe('CodexAuthForm: editing shadow accounts, live subscriptionOf merge & al
     expect(UUID_V4.test(newInst)).toBe(true)
     expect(lastValue(w)?.installation_id).toBe(newInst)
 
-    // Switch to MacOS · Desktop preset ([0]) and then back to Global settings
-    await w.get('[data-testid="codex-ua-preset"]').setValue('0')
+    // Switch to MacOS · Desktop preset ([3]) and then back to Global settings
+    await w.get('[data-testid="codex-ua-preset"]').setValue('3')
     expect(lastValue(w)?.user_agent).toBe(MAC_DESKTOP_UA)
 
     await pickAgentMode(w, 'global')
@@ -468,8 +521,8 @@ describe('CodexAuthForm: editing shadow accounts, live subscriptionOf merge & al
       path: '/auth/codex/start',
       body: {
         account_id: 7,
-        user_agent: MAC_DESKTOP_UA,
-        originator: 'Codex Desktop',
+        user_agent: LINUX_CLI_UA,
+        originator: 'codex-tui',
         pin_user_agent_version: true,
         installation_id: inst
       },
@@ -483,8 +536,8 @@ describe('CodexAuthForm: editing shadow accounts, live subscriptionOf merge & al
     expect(lastValue(w)).toEqual({
       ...OAUTH_CREDS,
       email: 'old@example.com',
-      user_agent: MAC_DESKTOP_UA,
-      originator: 'Codex Desktop',
+      user_agent: LINUX_CLI_UA,
+      originator: 'codex-tui',
       pin_user_agent_version: true,
       installation_id: inst,
       auto_credits_mode: 'on'
@@ -494,8 +547,8 @@ describe('CodexAuthForm: editing shadow accounts, live subscriptionOf merge & al
     await w.get('[data-testid="codex-again"]').trigger('click')
     expect(lastValue(w)).toEqual({
       ...masked,
-      user_agent: MAC_DESKTOP_UA,
-      originator: 'Codex Desktop',
+      user_agent: LINUX_CLI_UA,
+      originator: 'codex-tui',
       pin_user_agent_version: true,
       installation_id: inst,
       auto_credits_mode: 'on'

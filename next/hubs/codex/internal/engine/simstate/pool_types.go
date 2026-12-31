@@ -10,9 +10,11 @@ import (
 )
 
 const (
-	maxPoolRoutesPerMap        = 128
-	maxTurnIDMapEntries        = 128
+	maxPoolRoutesPerMap        = 256
+	maxTurnIDMapEntries        = 256
 	maxPoolStateBytes          = 48 * 1024
+	evictedSessionRouteSlotIdx = -2
+	evictedRouteRetentionMs    = int64(4 * time.Hour / time.Millisecond)
 	minPoolUUIDv7Ms            = 946_684_800_000 // 2000-01-01T00:00:00Z floor for client UUIDv7 plausibility
 	maxFutureUUIDv7Skew        = codexprim.MaxFutureUUIDv7SkewMs
 	maxTurnPassthroughPastSkew = 60_000
@@ -73,25 +75,26 @@ func NormalizePoolConfig(sessionSize, sessionTTLMins, turnSize, turnTTLMins int)
 
 // PoolDecision contains the resolved session, thread, and turn lineage produced by pool resolution.
 type PoolDecision struct {
-	SessionPooled     bool
-	TurnPooled        bool
-	ThreadID          string
-	SessionID         string
-	ParentThreadID    string
-	BorrowedSubagent  string
-	SubagentDepth     int
-	RootTurnID        string
-	ParentTurnID      string
-	TurnID            string
-	SessionSlotNew    bool
-	SessionReused     bool
-	CollisionForked   bool
-	ClaimedFirstTurn  bool
-	MinWindowNumber   int
-	LockedHistoryInit string
-	TurnSlotNew       bool
-	TurnBorrowed      bool
-	TurnIDMap         map[string]string
+	SessionPooled         bool
+	TurnPooled            bool
+	ThreadID              string
+	SessionID             string
+	ParentThreadID        string
+	BorrowedSubagent      string
+	SubagentDepth         int
+	OrphanSubagentDropped bool
+	RootTurnID            string
+	ParentTurnID          string
+	TurnID                string
+	SessionSlotNew        bool
+	SessionReused         bool
+	CollisionForked       bool
+	ClaimedFirstTurn      bool
+	MinWindowNumber       int
+	LockedHistoryInit     string
+	TurnSlotNew           bool
+	TurnBorrowed          bool
+	TurnIDMap             map[string]string
 }
 
 // LookupTurnID returns the rewritten effective turn_id for origTurnID when non-identity.
@@ -117,9 +120,12 @@ type SessionSlot struct {
 	ActiveTurnID     string `json:"act_turn,omitempty"`
 	MaxWindowNumber  int    `json:"max_win,omitempty"`
 	HistoryInit      string `json:"hist_init,omitempty"`
+	TurnCount        int    `json:"tc,omitempty"`
+	HasHistory       bool   `json:"hh,omitempty"`
 }
 
-// SessionRoute maps a logical conversation ID to a session slot (or non-slot route with SlotIdx == -1).
+// SessionRoute maps a logical conversation ID to a session slot (SlotIdx >= 0),
+// a non-slot route (SlotIdx == -1), or an LRU-evicted 4h retained route (SlotIdx == -2).
 type SessionRoute struct {
 	SlotIdx          int    `json:"slot_idx"`
 	ID               string `json:"id"`
@@ -129,6 +135,8 @@ type SessionRoute struct {
 	MaxWindowNumber  int    `json:"max_win,omitempty"`
 	HistoryInit      string `json:"hist_init,omitempty"`
 	Depth            int    `json:"depth,omitempty"`
+	TurnCount        int    `json:"tc,omitempty"`
+	HasHistory       bool   `json:"hh,omitempty"`
 }
 
 // RootTurnSlot represents one fixed-window root_turn_id quota slot.

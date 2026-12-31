@@ -7,6 +7,9 @@
 mod envelope;
 mod images_sse;
 mod proxy;
+mod proxy_http;
+mod proxy_ws;
+mod turn_lease_gate;
 
 #[cfg(test)]
 mod tests;

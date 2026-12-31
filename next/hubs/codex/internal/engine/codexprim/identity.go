@@ -24,8 +24,8 @@ const (
 	DesktopOriginator = "Codex Desktop"
 	// TUIOriginator is the interactive TUI app-server client name.
 	TUIOriginator = "codex-tui"
-	// DefaultOriginator is the built-in default client originator (MacOS · Desktop).
-	DefaultOriginator = DesktopOriginator
+	// DefaultOriginator is the built-in default client originator (Linux · CLI).
+	DefaultOriginator = TUIOriginator
 	// LegacyOriginator is DEFAULT_ORIGINATOR in codex-rs ("codex_cli_rs").
 	LegacyOriginator = "codex_cli_rs"
 	// WhamFallbackOriginator is DEFAULT_ORIGINATOR in codex-rs before TUI client initialization.
@@ -101,7 +101,7 @@ func WhamUserAgent(ua, version string) string {
 	ver := cmp.Or(strings.TrimSpace(version), DefaultOfficialVersion)
 	trimmed := strings.TrimSpace(ua)
 	if trimmed == "" {
-		return DesktopOriginator + "/" + ver + " (Mac OS 15.7.1; arm64) unknown"
+		return WhamFallbackOriginator + "/" + ver + " (Ubuntu 24.4.0; x86_64) xterm-256color"
 	}
 	rawOrig, rawVer, sysInside, term, _, ok := ParseOfficialUserAgent(trimmed)
 	if !ok {

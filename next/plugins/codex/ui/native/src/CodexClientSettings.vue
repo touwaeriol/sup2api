@@ -12,7 +12,7 @@ import {
   type SelectOption
 } from '@sub2api/ui'
 import { useCodexHost } from './host'
-import { CODEX_CLI_VERSION, CODEX_DESKTOP_SUFFIX_VERSION, DESKTOP_ORIGINATOR, type PresetIdentity } from './presets/catalog'
+import { CODEX_CLI_VERSION, DEFAULT_ORIGINATOR, type PresetIdentity } from './presets/catalog'
 import { defaultPresetIdentity } from './presets/selector'
 import type { CodexSettingsValue } from './settings'
 import UserAgentPresetPicker from './UserAgentPresetPicker.vue'
@@ -75,8 +75,7 @@ function onSelectIdentityMode(raw: SelectOption['value']) {
           {{
             t('settings.hostModeHint', {
               version: CODEX_CLI_VERSION,
-              desktopVersion: CODEX_DESKTOP_SUFFIX_VERSION,
-              originator: DESKTOP_ORIGINATOR
+              originator: DEFAULT_ORIGINATOR
             })
           }}
         </SHint>

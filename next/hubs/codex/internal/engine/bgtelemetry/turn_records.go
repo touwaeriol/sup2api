@@ -18,6 +18,7 @@ type activeTurnRecord struct {
 	FinalThreadID      string
 	SessionID          string
 	TurnID             string
+	WSPendingKey       string
 	RootTurnID         string
 	ParentTurnID       string
 	ParentThreadID     string
@@ -70,18 +71,20 @@ func turnMemoKey(accountID int64, turnID string) string {
 }
 
 // TurnRecordStore maintains bounded in-memory per-turn metadata, wire config memos,
-// and auth snapshots between request dispatch and stdout wire-observation ingestion.
+// terminal dedup entries, and auth snapshots between request dispatch and stdout wire-observation ingestion.
 type TurnRecordStore struct {
-	mu    sync.Mutex
-	turns map[string]*activeTurnRecord
-	memos map[string]*turnWireMemo
+	mu      sync.Mutex
+	turns   map[string]*activeTurnRecord
+	memos   map[string]*turnWireMemo
+	settled map[string]settledTurnEntry
 }
 
 // NewTurnRecordStore constructs an empty TurnRecordStore.
 func NewTurnRecordStore() *TurnRecordStore {
 	return &TurnRecordStore{
-		turns: make(map[string]*activeTurnRecord),
-		memos: make(map[string]*turnWireMemo),
+		turns:   make(map[string]*activeTurnRecord),
+		memos:   make(map[string]*turnWireMemo),
+		settled: make(map[string]settledTurnEntry),
 	}
 }
 
@@ -144,7 +147,7 @@ func (s *TurnRecordStore) StoreWithMode(rec *activeTurnRecord, replaceInPlace bo
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if len(s.turns) >= MaxActiveTurnRecords/2 || len(s.memos) >= MaxActiveTurnRecords/2 {
+	if len(s.turns) >= MaxActiveTurnRecords/2 || len(s.memos) >= MaxActiveTurnRecords/2 || len(s.settled) >= MaxActiveTurnRecords/2 {
 		cutoff := rec.CreatedAtMs - ActiveTurnRecordTTLMs
 		for k, v := range s.turns {
 			if v.CreatedAtMs < cutoff {
@@ -153,6 +156,7 @@ func (s *TurnRecordStore) StoreWithMode(rec *activeTurnRecord, replaceInPlace bo
 			}
 		}
 		s.sweepMemosLocked(cutoff)
+		s.sweepSettledLocked(rec.CreatedAtMs - MaxPendingTurnIdleMs)
 	}
 
 	metaThr := cmp.Or(rec.LogicalThreadID, rec.FinalThreadID)
@@ -303,6 +307,7 @@ func (s *TurnRecordStore) SweepExpired(nowMs int64) {
 		}
 	}
 	s.sweepMemosLocked(cutoff)
+	s.sweepSettledLocked(nowMs - MaxPendingTurnIdleMs)
 }
 
 // PurgeAccount zeroes and deletes all stored turn records and wire memos belonging to accountID.
@@ -325,48 +330,10 @@ func (s *TurnRecordStore) PurgeAccount(accountID int64) {
 			delete(s.memos, k)
 		}
 	}
-	s.mu.Unlock()
-}
-
-// PurgeMismatchedIdentity deletes turn records for accountID bound to an older ChatGPTAccountID.
-func (s *TurnRecordStore) PurgeMismatchedIdentity(accountID int64, activeChatGPTAccountID string) {
-	activeID := strings.TrimSpace(activeChatGPTAccountID)
-	if accountID <= 0 || activeID == "" {
-		return
-	}
-	s.mu.Lock()
-	for k, r := range s.turns {
-		if r == nil || r.AccountID != accountID {
-			continue
-		}
-		recID := strings.TrimSpace(r.Auth.ChatGPTAccountID)
-		if recID != "" && recID != activeID {
-			r.zeroAll()
-			delete(s.turns, k)
+	for k := range s.settled {
+		if strings.HasPrefix(k, prefix) {
+			delete(s.settled, k)
 		}
 	}
-	s.mu.Unlock()
-}
-
-// DisableTelemetry clears TelemetryEnabled and zeroes Auth on all active turn records.
-func (s *TurnRecordStore) DisableTelemetry() {
-	s.mu.Lock()
-	for _, r := range s.turns {
-		for cur := r; cur != nil; cur = cur.prev {
-			cur.TelemetryEnabled = false
-			cur.Auth.zero()
-		}
-	}
-	s.mu.Unlock()
-}
-
-// ClearAndZeroAll zeroes all stored secrets and empties the turn record map on shutdown.
-func (s *TurnRecordStore) ClearAndZeroAll() {
-	s.mu.Lock()
-	for _, r := range s.turns {
-		r.zeroAll()
-	}
-	clear(s.turns)
-	clear(s.memos)
 	s.mu.Unlock()
 }

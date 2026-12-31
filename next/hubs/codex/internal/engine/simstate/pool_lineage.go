@@ -85,13 +85,20 @@ func (s *AccountPoolState) canSatisfyWindowAndHistoryL1(threadID string, winNum 
 	if threadID == "" || (winNum <= 0 && hi == "") {
 		return true
 	}
+	isExplicitColdResume := hi == "cold_resume"
 	for _, sl := range s.SessionSlots {
 		if sl != nil && strings.EqualFold(sl.ID, threadID) {
+			if isExplicitColdResume && sl.HistoryInit == "new" {
+				return false
+			}
 			return winNum <= sl.MaxWindowNumber && (hi == "" || sl.HistoryInit != "")
 		}
 	}
 	for _, r := range s.SessionRoutes {
-		if r.SlotIdx == -1 && strings.EqualFold(r.ID, threadID) {
+		if r.SlotIdx < 0 && strings.EqualFold(r.ID, threadID) {
+			if isExplicitColdResume && r.HistoryInit == "new" {
+				return false
+			}
 			return winNum <= r.MaxWindowNumber && (hi == "" || r.HistoryInit != "")
 		}
 	}
@@ -112,18 +119,18 @@ func (s *AccountPoolState) syncWindowAndHistory(threadID string, winNum int, his
 			if winNum > sl.MaxWindowNumber {
 				sl.MaxWindowNumber, changed = winNum, true
 			}
-			if sl.HistoryInit == "" && hi != "" {
+			if (sl.HistoryInit == "" && hi != "") || (sl.HistoryInit == "new" && hi == "cold_resume") {
 				sl.HistoryInit, changed = hi, true
 			}
 			return sl.MaxWindowNumber, sl.HistoryInit, changed
 		}
 	}
 	for k, r := range s.SessionRoutes {
-		if r.SlotIdx == -1 && strings.EqualFold(r.ID, threadID) {
+		if r.SlotIdx < 0 && strings.EqualFold(r.ID, threadID) {
 			if winNum > r.MaxWindowNumber {
 				r.MaxWindowNumber, changed = winNum, true
 			}
-			if r.HistoryInit == "" && hi != "" {
+			if (r.HistoryInit == "" && hi != "") || (r.HistoryInit == "new" && hi == "cold_resume") {
 				r.HistoryInit, changed = hi, true
 			}
 			if changed {
@@ -145,7 +152,7 @@ func (s *AccountPoolState) isThreadFirstTurnClaimed(threadID string) bool {
 		}
 	}
 	for _, r := range s.SessionRoutes {
-		if r.SlotIdx == -1 && strings.EqualFold(r.ID, threadID) {
+		if r.SlotIdx < 0 && strings.EqualFold(r.ID, threadID) {
 			return r.FirstTurnClaimed
 		}
 	}
@@ -163,7 +170,7 @@ func (s *AccountPoolState) touchDispatchedThread(threadID, activeTurnID string, 
 		}
 	}
 	for k, r := range s.SessionRoutes {
-		if r.SlotIdx == -1 && strings.EqualFold(r.ID, threadID) {
+		if r.SlotIdx < 0 && strings.EqualFold(r.ID, threadID) {
 			if claimFirstTurn && !r.FirstTurnClaimed {
 				r.FirstTurnClaimed = true
 				s.SessionRoutes[k] = r
@@ -234,12 +241,18 @@ func (s *AccountPoolState) ClearSlotInFlightTurn(threadID, turnID string) bool {
 }
 
 func (s *AccountPoolState) pruneSessionRoutesAt(nowMs int64) {
+	if nowMs > 0 {
+		for k, r := range s.SessionRoutes {
+			if r.SlotIdx < 0 && (r.ID == "" || nowMs >= r.ExpiresAtMs) {
+				delete(s.SessionRoutes, k)
+			}
+		}
+	}
 	if len(s.SessionRoutes) < maxPoolRoutesPerMap {
 		return
 	}
 	for k, r := range s.SessionRoutes {
-		if (r.SlotIdx == -1 && (r.ID == "" || (nowMs > 0 && nowMs >= r.ExpiresAtMs))) ||
-			(r.SlotIdx >= 0 && (r.SlotIdx >= len(s.SessionSlots) || s.SessionSlots[r.SlotIdx] == nil || s.SessionSlots[r.SlotIdx].ID != r.ID)) {
+		if r.SlotIdx >= 0 && (r.SlotIdx >= len(s.SessionSlots) || s.SessionSlots[r.SlotIdx] == nil || s.SessionSlots[r.SlotIdx].ID != r.ID) {
 			delete(s.SessionRoutes, k)
 		}
 	}

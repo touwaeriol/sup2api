@@ -59,7 +59,7 @@ func (p *Plugin) BuildUpstream(ctx context.Context, in *pluginv1.ExecuteRequest)
 		u = pluginsdk.NewUpstream(http.MethodGet, pluginsdk.WebSocketURL(hubBase+hubResponsesPath))
 		subhubclient.ApplyInboundPassHeaders(persona.HubIdentity, u, in.GetInboundHeaders())
 		if gjson.ParseBytes(in.GetBody()).IsObject() {
-			u.DefaultHeader(HeaderHubWSInit, encodeWSInitHeader(bodyBytes, root, effModel))
+			u.DefaultHeader(HeaderHubWSInit, encodeWSInitHeader(bodyBytes, root, effModel, in.GetInboundHeaders()))
 		}
 	case ProtocolImages:
 		targetPath := hubImagesGenerationsPath
@@ -74,11 +74,22 @@ func (p *Plugin) BuildUpstream(ctx context.Context, in *pluginv1.ExecuteRequest)
 		return nil, status.Errorf(codes.InvalidArgument, "unsupported upstream protocol %q", proto)
 	}
 
-	subhubclient.ApplyGatewayHeaders(persona.HubIdentity, u, meta, effModel, st.HubAPIKey, creds.AccountAPIKey, false)
+	subhubclient.ApplyGatewayHeaders(persona.HubIdentity, u, meta, effModel, st.HubAPIKey, creds.AccountAPIKey, isProbeRequestMeta(meta))
 	if effModel != "" {
 		u.Model(effModel)
 	}
 	return u.Body(bodyBytes).Build()
+}
+
+func isProbeRequestMeta(meta *pluginv1.RequestMeta) bool {
+	if meta == nil {
+		return false
+	}
+	if strings.HasPrefix(strings.TrimSpace(meta.GetSessionFingerprint()), "probe-") {
+		return true
+	}
+	return meta.GetUserId() == 0 && meta.GetApiKeyId() == 0 &&
+		strings.HasPrefix(strings.TrimSpace(meta.GetRequestId()), "probe-")
 }
 
 // BuildTestRequest builds an ephemeral probe request to codex-hub /v1/responses or /v1/images/generations.

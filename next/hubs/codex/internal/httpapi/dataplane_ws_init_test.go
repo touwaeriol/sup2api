@@ -135,4 +135,43 @@ func TestBuildSyntheticWSInitPayloadPreservesRawJSONObjects(t *testing.T) {
 	if err != nil || len(emptySynth) != 0 {
 		t.Fatalf("expected empty seed {} to produce nil payload (no __ws_turn__), got err=%v body=%s", err, emptySynth)
 	}
+
+	// Explicit has_history=true on a single-sample seed preserves history signal for WS handshake slot resolution,
+	// and claude_task_subagent=true preserves caller tools array when explicitly provided.
+	histSubSeed := base64.RawURLEncoding.EncodeToString([]byte(`{
+		"model": "gpt-5.4-codex",
+		"first_user_sample": "continue tool loop",
+		"has_history": true,
+		"claude_task_subagent": true,
+		"tools": [{"type": "function", "name": "TodoWrite"}]
+	}`))
+	histSubSynth, err := buildSyntheticWSInitPayload(histSubSeed)
+	if err != nil {
+		t.Fatalf("buildSyntheticWSInitPayload(histSubSeed) error: %v", err)
+	}
+	if gjson.GetBytes(histSubSynth, "tools.0.name").Str != "TodoWrite" {
+		t.Fatalf("expected explicit TodoWrite tool preserved on claude_task_subagent seed, got %s", histSubSynth)
+	}
+	histItems := gjson.GetBytes(histSubSynth, "input").Array()
+	if len(histItems) != 2 || histItems[1].Get("role").Str != "assistant" {
+		t.Fatalf("expected synthetic assistant history item when has_history=true, got %s", histSubSynth)
+	}
+
+	// Expanded 10-signature parity with wiredisguise/claude_subagent.go: existing signature in instructions_sample
+	// must not be double-prefixed with claudeSubagentPromptMarker.
+	for _, sig := range []string{
+		"You are an agent for the coding agent.",
+		"You are a subagent working on tests.",
+		"Context: running as a subagent.",
+		"Role: codebase exploration specialist.",
+	} {
+		sigSeed := base64.RawURLEncoding.EncodeToString([]byte(`{"model":"gpt-5.4-codex","claude_task_subagent":true,"instructions_sample":"` + sig + `"}`))
+		sigSynth, err := buildSyntheticWSInitPayload(sigSeed)
+		if err != nil {
+			t.Fatalf("buildSyntheticWSInitPayload(%q) error: %v", sig, err)
+		}
+		if gotInstr := gjson.GetBytes(sigSynth, "instructions").Str; gotInstr != sig {
+			t.Fatalf("expected recognized subagent signature %q preserved verbatim without duplicate marker prefix, got %q", sig, gotInstr)
+		}
+	}
 }

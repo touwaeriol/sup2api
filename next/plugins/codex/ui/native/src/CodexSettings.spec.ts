@@ -132,8 +132,8 @@ describe('CodexSettings', () => {
     ])
     expect(hubPuts).toEqual([
       {
-        user_agent: MAC_DESKTOP_UA,
-        originator: 'Codex Desktop',
+        user_agent: LINUX_CLI_UA,
+        originator: 'codex-tui',
         session_pool_size: 6,
         session_ttl_minutes: 180,
         turn_pool_size: 7,

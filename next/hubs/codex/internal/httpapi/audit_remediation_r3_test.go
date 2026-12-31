@@ -179,10 +179,17 @@ func TestR3ActiveWSRevocationWSInitFullSeedReauthAndValkeyPTTL(t *testing.T) {
 	}
 	defer conn.CloseNow()
 
-	// Verify 101 handshake had subagent correlation ("collab_spawn" / parent thread)
+	// Verify 101 handshake runs ClaudeTaskSubagent as an isolated root user session without fake collab_spawn / parent-thread headers.
 	_, wsHeaders := env.upstream.recordedWSFrames()
-	if len(wsHeaders) == 0 || wsHeaders[len(wsHeaders)-1].Get("X-Openai-Subagent") == "" {
-		t.Fatalf("expected ClaudeTaskSubagent WS-Init to populate X-Openai-Subagent on handshake, got %+v", wsHeaders)
+	if len(wsHeaders) == 0 {
+		t.Fatalf("expected recorded WS handshake headers, got none")
+	}
+	lastWSHdr := wsHeaders[len(wsHeaders)-1]
+	if lastWSHdr.Get("X-Openai-Subagent") != "" || lastWSHdr.Get("X-Codex-Parent-Thread-Id") != "" {
+		t.Fatalf("ClaudeTaskSubagent WS-Init must NOT forge X-Openai-Subagent or X-Codex-Parent-Thread-Id, got %+v", lastWSHdr)
+	}
+	if gotTS := gjson.Get(lastWSHdr.Get("X-Codex-Turn-Metadata"), "thread_source").Str; gotTS != "user" {
+		t.Fatalf("expected ClaudeTaskSubagent WS-Init thread_source=user, got %q (tm=%s)", gotTS, lastWSHdr.Get("X-Codex-Turn-Metadata"))
 	}
 
 	// 2. [BIZ-15] Rotating cxh_ak_... key MUST immediately close the active WebSocket connection!

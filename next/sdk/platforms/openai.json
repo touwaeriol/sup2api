@@ -369,13 +369,30 @@
         "protocols": [
           "openai.chat",
           "openai.responses",
-          "openai.responses_ws"
+          "openai.responses_ws",
+          "openai.images"
         ]
       },
       "keySources": [
         {
+          "type": "header",
+          "name": "x-codex-parent-thread-id"
+        },
+        {
+          "type": "body",
+          "path": "client_metadata.x-codex-parent-thread-id"
+        },
+        {
           "type": "body",
           "path": "prompt_cache_key"
+        },
+        {
+          "type": "header",
+          "name": "session-id"
+        },
+        {
+          "type": "header",
+          "name": "thread-id"
         },
         {
           "type": "header",
@@ -388,9 +405,21 @@
         {
           "type": "header",
           "name": "x-session-id"
+        },
+        {
+          "type": "header",
+          "name": "x-codex-image-turn-id"
+        },
+        {
+          "type": "body",
+          "path": "metadata.user_id"
+        },
+        {
+          "type": "body",
+          "path": "user"
         }
       ],
-      "ttlSeconds": 3600,
+      "ttlSeconds": 14400,
       "keyIncludes": [
         "group",
         "rule"

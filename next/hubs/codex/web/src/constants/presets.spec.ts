@@ -15,12 +15,13 @@ describe('constants/presets (Codex 0.180.0 official client identities)', () => {
     expect(DEFAULT_HUB_SETTINGS.user_agent).toBe('')
   })
 
-  it('defines all four 0.180.0 Desktop and CLI presets with matching versioned User-Agents', () => {
+  it('defines all five 0.180.0 Desktop and CLI presets with linux-cli first as the default', () => {
     expect(OFFICIAL_CLIENT_PRESETS.map((p) => p.key)).toEqual([
+      'linux-cli',
       'macos-desktop',
       'macos-cli',
       'windows-desktop',
-      'linux-cli'
+      'windows-cli'
     ])
 
     for (const preset of OFFICIAL_CLIENT_PRESETS) {
@@ -40,6 +41,9 @@ describe('constants/presets (Codex 0.180.0 official client identities)', () => {
 
     const winDesktop = findOfficialPreset('windows-desktop')!
     expect(detectClientPreset(winDesktop.originator, winDesktop.userAgent)).toBe('windows-desktop')
+
+    const winCli = findOfficialPreset('windows-cli')!
+    expect(detectClientPreset(winCli.originator, winCli.userAgent)).toBe('windows-cli')
 
     const linuxCli = findOfficialPreset('linux-cli')!
     expect(detectClientPreset(linuxCli.originator, linuxCli.userAgent)).toBe('linux-cli')

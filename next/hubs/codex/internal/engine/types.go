@@ -24,6 +24,8 @@ import (
 const (
 	OfficialVersion              = persona.OfficialVersion
 	DefaultOriginator            = persona.DefaultOriginator
+	DesktopOriginator            = persona.DesktopOriginator
+	TUIOriginator                = persona.TUIOriginator
 	DefaultAuthBase              = account.DefaultAuthBase
 	DefaultChatGPTBase           = account.DefaultChatGPTBase
 	TypeOAuth                    = account.TypeOAuth
@@ -72,6 +74,16 @@ func NormalizePlanType(s string) string { return codexprim.NormalizePlanType(s) 
 
 // AccountInstallationID derives a per-process salted UUIDv4 fallback installation ID for id.
 func AccountInstallationID(id int64) string { return codexprim.AccountInstallationID(id) }
+
+// FormatDesktopUserAgent formats an official Codex Desktop User-Agent string.
+func FormatDesktopUserAgent(osLabel, arch, term string) string {
+	return persona.FormatDesktopUserAgent(osLabel, arch, term)
+}
+
+// DefaultLinuxClientIdentity returns the deterministic official Linux · CLI identity for installationID.
+func DefaultLinuxClientIdentity(installationID string) (originator, userAgent string) {
+	return persona.DefaultLinuxClientIdentity(installationID)
+}
 
 func resolveWSFrameLineageOverride(handshake *WSHandshakeLineage, matchTurn1 bool) *wiredisguise.LineageOverride {
 	ov := handshake.ToLineageOverride(matchTurn1)

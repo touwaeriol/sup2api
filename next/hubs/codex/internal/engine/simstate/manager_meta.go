@@ -29,10 +29,19 @@ func initBasePreparedMeta(in PrepareInput, out *PrepareOutput, logicalInput, obs
 	if out.LookupPrevTurn != nil && out.LookupPrevTurn.LogicalThreadID != "" && logicalInput == "" {
 		pm.LogicalThreadID = out.LookupPrevTurn.LogicalThreadID
 	}
-	pm.EffectiveSubagent = cmp.Or(out.PoolDecision.BorrowedSubagent, strings.TrimSpace(in.Subagent))
-	pm.EffectiveIsSubagent = in.IsSubagent || pm.EffectiveSubagent != ""
-	if pm.EffectiveIsSubagent && pm.SubagentDepth <= 0 {
-		pm.SubagentDepth = 1
+	if out.PoolDecision.OrphanSubagentDropped {
+		pm.EffectiveSubagent = ""
+		pm.EffectiveIsSubagent = false
+		pm.SubagentDepth = 0
+		if strings.EqualFold(pm.EffectiveThreadSource, "subagent") || strings.EqualFold(pm.EffectiveThreadSource, "guardian_review") {
+			pm.EffectiveThreadSource = "user"
+		}
+	} else {
+		pm.EffectiveSubagent = cmp.Or(out.PoolDecision.BorrowedSubagent, strings.TrimSpace(in.Subagent))
+		pm.EffectiveIsSubagent = in.IsSubagent || pm.EffectiveSubagent != ""
+		if pm.EffectiveIsSubagent && pm.SubagentDepth <= 0 {
+			pm.SubagentDepth = 1
+		}
 	}
 	if strings.TrimSpace(in.Model) != "" {
 		pm.MultiAgentVersion = MultiAgentVersionForModel(in.Model)
@@ -138,7 +147,9 @@ func mutatePreparedThreadMeta(
 	if applyTurnCountAndMultiAgentKind(in, out, meta, pm, isCont, isRetry) {
 		broadcastSnap = true
 	}
-	syncMetaWindowAndFields(in, out, meta, pm, reqKind, isCont || isRetry)
+	if syncMetaWindowAndFields(in, out, meta, pm, reqKind, isCont || isRetry) {
+		broadcastSnap = true
+	}
 	return broadcastSnap
 }
 
@@ -222,37 +233,39 @@ func applyTurnCountAndMultiAgentKind(in PrepareInput, out *PrepareOutput, meta *
 	return true
 }
 
-func syncMetaWindowAndFields(in PrepareInput, out *PrepareOutput, meta *ThreadMeta, pm *PreparedMeta, reqKind string, isContOrRetry bool) {
+func syncMetaWindowAndFields(in PrepareInput, out *PrepareOutput, meta *ThreadMeta, pm *PreparedMeta, reqKind string, isContOrRetry bool) bool {
+	prevHist, prevMAV := meta.HistoryInit, meta.MultiAgentVersion
 	normInHist := normalizeHistoryInit(in.HistoryInit)
 	if in.IsPrewarm {
 		normInHist = ""
 	}
 	effHistoryInit := cmp.Or(out.PoolDecision.LockedHistoryInit, normInHist)
 	switchedSlot := meta.LastFinalThreadID != "" && pm.FinalThreadID != "" && !strings.EqualFold(meta.LastFinalThreadID, pm.FinalThreadID)
+	if in.HasHistory && !in.IsPrewarm && (effHistoryInit == "" || effHistoryInit == "new") &&
+		(out.PoolDecision.SessionSlotNew || switchedSlot || out.CrossAccountFailover) {
+		effHistoryInit = "cold_resume"
+		if out.CrossAccountFailover {
+			effHistoryInit = "supplied_history"
+		}
+		out.PoolDecision.LockedHistoryInit = effHistoryInit
+	}
 	if out.PoolDecision.SessionPooled && out.PoolDecision.SessionSlotNew && effHistoryInit == "new" {
-		meta.MaxWindowNumber = 0
-		meta.HistoryInit = "new"
-		out.PoolDecision.MinWindowNumber = 0
-		out.ResetWindowZero = true
+		meta.MaxWindowNumber, meta.HistoryInit = 0, "new"
+		out.PoolDecision.MinWindowNumber, out.ResetWindowZero = 0, true
 	} else if switchedSlot {
-		meta.MaxWindowNumber = max(in.WindowNumber, out.PoolDecision.MinWindowNumber)
-		meta.HistoryInit = effHistoryInit
+		meta.MaxWindowNumber, meta.HistoryInit = max(in.WindowNumber, out.PoolDecision.MinWindowNumber), effHistoryInit
 	} else if out.PoolDecision.MinWindowNumber > meta.MaxWindowNumber {
 		meta.MaxWindowNumber = max(meta.MaxWindowNumber, in.WindowNumber, out.PoolDecision.MinWindowNumber)
-		if meta.HistoryInit == "" {
-			meta.HistoryInit = effHistoryInit
-		}
+		meta.HistoryInit = cmp.Or(meta.HistoryInit, effHistoryInit)
 	} else {
 		meta.MaxWindowNumber = max(meta.MaxWindowNumber, in.WindowNumber)
-		if meta.HistoryInit == "" && effHistoryInit != "" {
-			meta.HistoryInit = effHistoryInit
-		}
+		meta.HistoryInit = cmp.Or(meta.HistoryInit, effHistoryInit)
 	}
 	out.MinWindowNumber = max(out.PoolDecision.MinWindowNumber, meta.MaxWindowNumber)
 	out.LockedHistoryInit = cmp.Or(out.PoolDecision.LockedHistoryInit, meta.HistoryInit)
 
-	if meta.MultiAgentVersion == "" && strings.TrimSpace(in.Model) != "" {
-		meta.MultiAgentVersion = MultiAgentVersionForModel(in.Model)
+	if curModel := strings.TrimSpace(in.Model); curModel != "" {
+		meta.MultiAgentVersion = MultiAgentVersionForModel(curModel)
 	}
 	pm.MultiAgentVersion = cmp.Or(meta.MultiAgentVersion, pm.MultiAgentVersion)
 	if pm.SubagentDepth > 0 {
@@ -270,18 +283,14 @@ func syncMetaWindowAndFields(in PrepareInput, out *PrepareOutput, meta *ThreadMe
 		meta.ActiveTurnAnchor = in.ActiveTurnAnchor
 	}
 	meta.LastFinalThreadID, meta.LastSessionID = pm.FinalThreadID, pm.FinalSessionID
-	meta.LastTurnID = pm.FinalTurnID
-	meta.LastRootTurnID = out.PoolDecision.RootTurnID
-	meta.LastParentTurnID = out.PoolDecision.ParentTurnID
-	meta.LastIsPrewarm = in.IsPrewarm
-	meta.LastModel = strings.TrimSpace(in.Model)
+	meta.LastTurnID, meta.LastRootTurnID, meta.LastParentTurnID = pm.FinalTurnID, out.PoolDecision.RootTurnID, out.PoolDecision.ParentTurnID
+	meta.LastIsPrewarm, meta.LastModel = in.IsPrewarm, strings.TrimSpace(in.Model)
 	meta.LastServiceTier = strings.TrimSpace(in.ServiceTier)
-	meta.LastEffort = strings.TrimSpace(in.ReasoningEffort)
-	meta.LastSummary = strings.TrimSpace(in.ReasoningSummary)
-	meta.LastThreadSource = pm.EffectiveThreadSource
-	meta.LastRequestKind = reqKind
+	meta.LastEffort, meta.LastSummary = strings.TrimSpace(in.ReasoningEffort), strings.TrimSpace(in.ReasoningSummary)
+	meta.LastThreadSource, meta.LastRequestKind = pm.EffectiveThreadSource, reqKind
 	meta.LastSubagent, meta.LastIsSubagent = pm.EffectiveSubagent, pm.EffectiveIsSubagent
 	meta.LastParentThread = out.PoolDecision.ParentThreadID
+	return meta.HistoryInit != prevHist || meta.MultiAgentVersion != prevMAV
 }
 
 // PersistResponseLineage writes resp:<acct>:<resp_id> and broadcasts it across nodes.

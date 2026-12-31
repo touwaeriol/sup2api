@@ -157,20 +157,22 @@ func BuildTurnEventsPayload(in TurnAnalyticsInput, obs BridgeWireObservation) ([
 	statusStr, errKindPtr, turnErrVal, httpStatusPtr := resolveAnalyticsTurnOutcome(obs)
 	usageLimitWinPtr := resolveUsageLimitWindowMinutes(in, obs, errKindPtr)
 
-	isStandaloneCompact := !obs.CompactionCompleted &&
-		(strings.EqualFold(obs.RequestKind, "compact") || strings.EqualFold(in.RequestKind, "compact"))
-	isCompaction := obs.CompactionCompleted || isStandaloneCompact ||
-		strings.EqualFold(obs.RequestKind, "compaction") || strings.EqualFold(in.RequestKind, "compaction")
+	isStandaloneCompact := isStandaloneCompactionKind(obs.RequestKind) || isStandaloneCompactionKind(in.RequestKind)
+	isCompaction := obs.CompactionCompleted || isStandaloneCompact
 
-	timingParams := buildConservedTurnTiming(in, obs, completedAtMs, durMs, durPtr, startedSec, completedSec, isCompaction)
 	rawToolRecords := coalesceToolRecords(in, obs, startedAtMs, completedAtMs)
 	sanitizedTools := sanitizeToolsObservation(obs.Tools, obs.ObservedTools, rawToolRecords)
 	toolRecords := filterReportableToolRecords(rawToolRecords)
 	toolCounts := buildTurnToolCounts(sanitizedTools)
+	totalReportableTools := 0
+	if sanitizedTools != nil {
+		totalReportableTools = sanitizedTools.Total
+	}
+	timingParams := buildConservedTurnTiming(in, obs, completedAtMs, durMs, durPtr, startedSec, completedSec, isStandaloneCompact, totalReportableTools)
 	tokCounts, compCachedTok, compWriteTok := buildTurnTokenUsage(obs.Usage)
 
 	triggerPtr := persona.ResolveAnalyticsTurnTrigger(in.Persona, effSub, in.RequestKind, in.ThreadSource)
-	workspaceKindPtr := persona.ResolveAnalyticsWorkspaceKind(in.Persona, effSub, in.RequestKind, in.ThreadSource)
+	workspaceKindPtr := resolveTurnWorkspaceKind(in, effSub)
 	sandboxPolicy, sandboxNet, approvalPolicy, approvalsReviewer, granularCfg := resolveTurnApprovalAndSandbox(in, effSub)
 	collabMode := "default"
 	initMode := normalizeThreadInitializationMode(in.InitializationMode, in.ForkedFromThreadID)
@@ -231,7 +233,12 @@ func BuildTurnEventsPayload(in TurnAnalyticsInput, obs BridgeWireObservation) ([
 	return json.Marshal(TrackEventsRequest{Events: events})
 }
 
-func computeSamplingBreakdown(in TurnAnalyticsInput, obs BridgeWireObservation, durMs uint64, isCompaction bool) (samplingMs, compactionMs, overheadMs uint64) {
+func isStandaloneCompactionKind(kind string) bool {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	return k == "compact" || k == "compaction"
+}
+
+func computeSamplingBreakdown(in TurnAnalyticsInput, obs BridgeWireObservation, durMs uint64, isStandaloneCompact bool) (samplingMs, compactionMs, overheadMs uint64) {
 	samplingMs, compactionMs, overheadMs = in.SamplingMs, in.CompactionMs, in.OverheadMs
 	if samplingMs != 0 || compactionMs != 0 {
 		return
@@ -240,7 +247,7 @@ func computeSamplingBreakdown(in TurnAnalyticsInput, obs BridgeWireObservation, 
 	if obs.DurationMs != nil && *obs.DurationMs >= 0 {
 		stepDur = uint64(*obs.DurationMs)
 	}
-	if isCompaction && !obs.CompactionCompleted {
+	if isStandaloneCompact {
 		compactionMs = stepDur
 	} else {
 		samplingMs = stepDur
@@ -281,13 +288,13 @@ func buildCompactionEvent(
 	compCachedTok, compWriteTok *int64, startedSec, completedSec uint64,
 ) TrackEventEnvelope {
 	compStatus := "completed"
-	if ctx.statusStr == "failed" {
+	switch ctx.statusStr {
+	case "failed":
 		compStatus = "failed"
+	case "interrupted":
+		compStatus = "interrupted"
 	}
-	var beforeTok, afterTok int64
-	if ctx.obs.Usage != nil {
-		beforeTok, afterTok = ctx.obs.Usage.InputTokens, ctx.obs.Usage.OutputTokens
-	}
+	beforeTok, afterTok, summaryPtr := resolveCompactionTokenCounts(ctx.obs, isStandalone, compStatus)
 	compTrigger, compReason, compPhase := "auto", "context_limit", "mid_turn"
 	if isStandalone {
 		compTrigger, compReason, compPhase = "manual", "user_requested", "standalone_turn"
@@ -303,8 +310,40 @@ func buildCompactionEvent(
 			CodexErrorKind: errKindPtr, CodexErrorHTTPStatusCode: httpStatusPtr,
 			UsageLimitWindowMinutes:   usageLimitWinPtr,
 			ActiveContextTokensBefore: beforeTok, ActiveContextTokensAfter: afterTok,
-			CachedInputTokens: compCachedTok, CacheWriteInputTokens: compWriteTok,
+			CompactionSummaryTokens: summaryPtr,
+			CachedInputTokens:       compCachedTok, CacheWriteInputTokens: compWriteTok,
 			StartedAt: startedSec, CompletedAt: completedSec, DurationMs: ctx.durPtr,
 		},
 	}
+}
+
+func resolveCompactionTokenCounts(obs BridgeWireObservation, isStandalone bool, compStatus string) (beforeTok, afterTok int64, summaryPtr *int64) {
+	if obs.CompactionSummaryTokens != nil {
+		v := max(*obs.CompactionSummaryTokens, 0)
+		summaryPtr = &v
+	}
+	if obs.Usage != nil {
+		beforeTok = max(obs.Usage.InputTokens, 0)
+		if isStandalone && compStatus == "completed" && summaryPtr == nil {
+			s := max(obs.Usage.OutputTokens, 0)
+			summaryPtr = &s
+		}
+	}
+	if obs.CompactionTokensBefore != nil {
+		beforeTok = max(*obs.CompactionTokensBefore, 0)
+	}
+	if obs.CompactionTokensAfter != nil {
+		return beforeTok, max(*obs.CompactionTokensAfter, 0), summaryPtr
+	}
+	if compStatus != "completed" {
+		return beforeTok, beforeTok, nil
+	}
+	if isStandalone && obs.Usage != nil && obs.Usage.CachedInputTokens > 0 && obs.Usage.CachedInputTokens < beforeTok {
+		sum := int64(0)
+		if summaryPtr != nil {
+			sum = *summaryPtr
+		}
+		return beforeTok, min(obs.Usage.CachedInputTokens+sum, beforeTok), summaryPtr
+	}
+	return beforeTok, 0, summaryPtr
 }

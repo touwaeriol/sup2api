@@ -48,6 +48,15 @@ func resolvePreliminaryRequestKind(prewarm, isMemgen bool, rawReqKind string) st
 	return "turn"
 }
 
+func isResumedOrForkedHistoryInit(hi string) bool {
+	switch hi {
+	case "cold_resume", "supplied_history", "warm_fork", "cold_fork":
+		return true
+	default:
+		return false
+	}
+}
+
 func resolvePreliminaryThreadSource(tm gjson.Result, rawReqKind, subagent, rawParentThread string, isGuardian bool) string {
 	if isGuardian {
 		return "guardian_review"

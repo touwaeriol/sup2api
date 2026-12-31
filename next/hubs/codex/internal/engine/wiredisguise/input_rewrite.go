@@ -53,6 +53,9 @@ func threadBaseTimestampID(ids TurnIdentity) string {
 }
 
 func threadItemTimestampMs(ids TurnIdentity, idx int) int64 {
+	if ids.plannedItemTsMs >= minPlausibleUUIDv7Ms {
+		return ids.plannedItemTsMs
+	}
 	turnTs := ids.TurnTimestampMs
 	if turnTs < minPlausibleUUIDv7Ms && ids.NowMs >= minPlausibleUUIDv7Ms {
 		turnTs = ids.NowMs
@@ -231,6 +234,12 @@ func rewriteSingleObjectInput(
 	if prewarm {
 		firstTurnID = ""
 	}
+	if plannedTs, allowHist := planInputItemTimestamps(src, []gjson.Result{input}, ids); allowHist {
+		ids.allowHistoricalItemTs = true
+		if len(plannedTs) > 0 {
+			ids.plannedItemTsMs = plannedTs[0]
+		}
+	}
 	mappableCallIDs := collectMappableCallIDs(input, ids.ForceSalted)
 	editedObj := rewriteOneInputObject(sliceOfResult(src, input), 0, firstTurnID, ids, responsesLite, emulateClient, profile, mappableCallIDs)
 	if len(atItem) == 0 && len(devPrefix) > 0 && isAdditionalToolsItem(input) {
@@ -249,6 +258,10 @@ func rewriteArrayInput(
 ) []byte {
 	kept, _ := filterConfigurationUpdates(input.Array(), profile.SupportsReasoningEffortUpdates)
 	firstTurnID, perElemTurnID := planInputTurnIDsFromItems(src, kept, ids, prewarm)
+	plannedTs, allowHist := planInputItemTimestamps(src, kept, ids)
+	if allowHist {
+		ids.allowHistoricalItemTs = true
+	}
 	mappableCallIDs := collectMappableCallIDs(input, ids.ForceSalted)
 	insertDevAfterFirstAT := len(atItem) == 0 && len(devPrefix) > 0 && len(kept) > 0 && isAdditionalToolsItem(kept[0])
 
@@ -264,7 +277,11 @@ func rewriteArrayInput(
 		if idx < len(perElemTurnID) {
 			elemTurn = perElemTurnID[idx]
 		}
-		editedElem := rewriteOneInputObject(sliceOfResult(src, elem), idx, elemTurn, ids, responsesLite, emulateClient, profile, mappableCallIDs)
+		elemIDs := ids
+		if idx < len(plannedTs) {
+			elemIDs.plannedItemTsMs = plannedTs[idx]
+		}
+		editedElem := rewriteOneInputObject(sliceOfResult(src, elem), idx, elemTurn, elemIDs, responsesLite, emulateClient, profile, mappableCallIDs)
 		if len(editedElem) > 0 {
 			outItems = append(outItems, editedElem)
 		}

@@ -133,6 +133,7 @@ func (s *AsyncSender) SendAccountRequest(ctx context.Context, req *pluginv1.Send
 		cancel()
 	}()
 	resp, err := pluginsdk.SendAccountRequest(rctx, s.host, req)
+	logBackgroundHTTPFailure(req, resp, err)
 	if err == nil && resp != nil && req.GetAccountId() > 0 && simstate.IsChatGPTCookieTarget(req.GetUrl(), s.chatgptHost) {
 		if setCookies := codexprim.ExtractSetCookieHeaders(resp.GetHeaders()); len(setCookies) > 0 {
 			proxyFP := "direct"

@@ -82,7 +82,7 @@ func rewriteInputItemID(
 			newUUID = recomputeClientItemUUIDv5(prefix, uuidPart, item, ids, normalizedToolsJSON)
 		case 7:
 			newUUID = ResolveEntityUUIDv7ForCaller(ids.Salt, ids.UserID, ids.ApiKeyID, uuidPart, 0, ids.NowMs, ids.ForceSalted)
-			newUUID = clampItemUUIDv7ToThread(newUUID, ids)
+			newUUID = applyItemUUIDv7Timestamp(newUUID, ids)
 		case 4:
 			newUUID = saltedUUIDv4(ids.Salt, ids.UserID, ids.ApiKeyID, "item", uuidPart)
 		}
@@ -102,9 +102,28 @@ func rewriteInputItemID(
 	return rawID, false
 }
 
+func applyItemUUIDv7Timestamp(uuidStr string, ids TurnIdentity) string {
+	if ids.plannedItemTsMs >= minPlausibleUUIDv7Ms {
+		if rewritten, okRw := codexprim.RewriteUUIDv7Timestamp(uuidStr, ids.plannedItemTsMs); okRw {
+			return rewritten
+		}
+		return uuidStr
+	}
+	return clampItemUUIDv7ToThread(uuidStr, ids)
+}
+
 func clampItemUUIDv7ToThread(uuidStr string, ids TurnIdentity) string {
 	curTs, ok := codexprim.ExtractUUIDv7UnixMs(uuidStr)
 	if !ok {
+		return uuidStr
+	}
+	ceilingTs := effectiveItemCeilingMs(ids)
+	if ceilingTs >= minPlausibleUUIDv7Ms && curTs > ceilingTs {
+		if rewritten, okRw := codexprim.RewriteUUIDv7Timestamp(uuidStr, ceilingTs); okRw {
+			return rewritten
+		}
+	}
+	if ids.allowHistoricalTimestamps() && curTs >= minPlausibleUUIDv7Ms {
 		return uuidStr
 	}
 	thrTs, okThr := codexprim.ExtractUUIDv7UnixMs(ids.ThreadID)
@@ -112,14 +131,14 @@ func clampItemUUIDv7ToThread(uuidStr string, ids TurnIdentity) string {
 		return uuidStr
 	}
 	effFloor := thrTs
-	if ids.TurnTimestampMs >= minPlausibleUUIDv7Ms && effFloor > ids.TurnTimestampMs {
-		effFloor = max(minPlausibleUUIDv7Ms, ids.TurnTimestampMs-500)
+	if ceilingTs >= minPlausibleUUIDv7Ms && effFloor > ceilingTs {
+		effFloor = max(minPlausibleUUIDv7Ms, ceilingTs-500)
 	}
 	if curTs >= effFloor {
 		return uuidStr
 	}
 	target := effFloor + 1
-	if ids.TurnTimestampMs >= effFloor && target > ids.TurnTimestampMs {
+	if ceilingTs >= effFloor && target > ceilingTs {
 		target = effFloor
 	}
 	if rewritten, okRw := codexprim.RewriteUUIDv7Timestamp(uuidStr, target); okRw {

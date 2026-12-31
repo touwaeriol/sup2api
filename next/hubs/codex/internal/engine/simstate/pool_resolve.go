@@ -12,6 +12,7 @@ type PoolResolveParams struct {
 	CrossAccountFailover   bool
 	SynthesizedThreadUUID  bool
 	SynthesizedTurnUUID    bool
+	ExplicitSessionAnchor  bool
 	PreferBorrow           bool
 	ThreadOnlyPrev         bool
 	LogicalThreadID        string
@@ -193,6 +194,9 @@ func (s *AccountPoolState) canSatisfyPrevLineageL1(p PoolResolveParams) bool {
 func (s *AccountPoolState) canSatisfySessionRouteL1(p PoolResolveParams, thrKey string) bool {
 	isPre := p.IsPrewarm || strings.EqualFold(p.RequestKind, "prewarm")
 	if p.IsSubagent {
+		if p.CrossAccountFailover {
+			return false
+		}
 		avoid := p.ParentThreadID
 		if p.ParentThreadID != "" && p.Cfg.SessionPoolSize > 0 {
 			existing := s.resolveExistingParentThread(p.ParentThreadID, p.Cfg.SessionPoolSize, p.NowMs)
@@ -211,6 +215,9 @@ func (s *AccountPoolState) canSatisfySessionRouteL1(p PoolResolveParams, thrKey 
 	}
 	if p.Cfg.SessionPoolSize <= 0 {
 		return true
+	}
+	if r, ok := s.SessionRoutes[thrKey]; !ok || r.SlotIdx == evictedSessionRouteSlotIdx {
+		return false
 	}
 	resolvedID := s.lookupLiveRouteThreadID(thrKey, "", p.Cfg.SessionPoolSize, p.NowMs)
 	if resolvedID == "" {
@@ -231,6 +238,7 @@ func (s *AccountPoolState) Resolve(p PoolResolveParams) (decision PoolDecision, 
 		return s.resolveContinuedPrevLineage(p)
 	}
 
+	s.demoteOrphanSubagentParams(&p, &decision)
 	allowPassthrough := !p.CrossAccountFailover
 	allowThreadUUID := allowPassthrough && !p.SynthesizedThreadUUID
 	thrLogical := cmp.Or(p.LogicalThreadID, p.RawClientThreadUUID)
@@ -261,46 +269,55 @@ func (s *AccountPoolState) Resolve(p PoolResolveParams) (decision PoolDecision, 
 		decision.TurnIDMap = s.snapshotTurnIDMap(p.CallerScope, p.NowMs)
 		return decision, dirty
 	}
+	isNewUserTurn := !p.isAuxHelper() && !p.IsToolContinuation
 	if p.Cfg.TurnPoolSize == 0 || p.isTurnPoolExempt() {
+		prevAct := s.activeTurnForThread(decision.ThreadID)
 		claimed, ch := s.touchDispatchedThread(decision.ThreadID, p.TurnID, p.NowMs, !p.isAuxHelper(), p.ClaimFirstTurn)
+		ach := s.recordDispatchedTurnActivity(decision.ThreadID, p.HasHistory, isNewUserTurn, prevAct, p.TurnID)
 		decision.ClaimedFirstTurn = claimed
 		decision.TurnID, decision.RootTurnID, decision.ParentTurnID = p.TurnID, p.RootTurnID, p.ParentTurnID
 		decision.TurnIDMap = s.snapshotTurnIDMap(p.CallerScope, p.NowMs)
-		return decision, dirty || ch
+		return decision, dirty || ch || ach
 	}
 
 	s.assignTurnTarget(p, pooledParent, allowPassthrough, &decision, &dirty)
+	prevAct := s.activeTurnForThread(decision.ThreadID)
 	claimed, ch := s.touchDispatchedThread(decision.ThreadID, decision.TurnID, p.NowMs, !p.isAuxHelper(), p.ClaimFirstTurn)
+	ach := s.recordDispatchedTurnActivity(decision.ThreadID, p.HasHistory, isNewUserTurn, prevAct, decision.TurnID)
 	decision.ClaimedFirstTurn = claimed
 	decision.TurnIDMap = s.snapshotTurnIDMap(p.CallerScope, p.NowMs)
-	return decision, dirty || ch
+	return decision, dirty || ch || ach
 }
 
 func (s *AccountPoolState) resolveContinuedPrevLineage(p PoolResolveParams) (PoolDecision, bool) {
+	orphanDropped := p.IsSubagent && p.RestoredParentThreadID == "" && p.RestoredSubagent == "" && s.isOrphanSubagent(p)
 	d := PoolDecision{
-		SessionPooled:    p.Cfg.SessionPoolSize > 0,
-		TurnPooled:       p.Cfg.TurnPoolSize > 0 && !p.isTurnPoolExempt(),
-		SessionReused:    true,
-		SubagentDepth:    s.threadSubagentDepth(p.PrevLineage.ThreadID),
-		ThreadID:         p.PrevLineage.ThreadID,
-		SessionID:        cmp.Or(p.PrevLineage.SessionID, p.PrevLineage.ThreadID),
-		ParentThreadID:   p.RestoredParentThreadID,
-		BorrowedSubagent: p.RestoredSubagent,
-		TurnID:           p.PrevLineage.TurnID,
-		RootTurnID:       p.PrevLineage.RootTurnID,
-		ParentTurnID:     p.PrevLineage.ParentTurnID,
-		TurnBorrowed:     p.IsSubagent && (p.PrevLineage.ParentTurnID != "" || !strings.EqualFold(p.PrevLineage.RootTurnID, p.PrevLineage.TurnID)),
-		TurnIDMap:        s.snapshotTurnIDMap(p.CallerScope, p.NowMs),
+		SessionPooled:         p.Cfg.SessionPoolSize > 0,
+		TurnPooled:            p.Cfg.TurnPoolSize > 0 && !p.isTurnPoolExempt(),
+		SessionReused:         true,
+		OrphanSubagentDropped: orphanDropped,
+		SubagentDepth:         s.threadSubagentDepth(p.PrevLineage.ThreadID),
+		ThreadID:              p.PrevLineage.ThreadID,
+		SessionID:             cmp.Or(p.PrevLineage.SessionID, p.PrevLineage.ThreadID),
+		ParentThreadID:        p.RestoredParentThreadID,
+		BorrowedSubagent:      p.RestoredSubagent,
+		TurnID:                p.PrevLineage.TurnID,
+		RootTurnID:            p.PrevLineage.RootTurnID,
+		ParentTurnID:          p.PrevLineage.ParentTurnID,
+		TurnBorrowed:          !orphanDropped && p.IsSubagent && (p.PrevLineage.ParentTurnID != "" || !strings.EqualFold(p.PrevLineage.RootTurnID, p.PrevLineage.TurnID)),
+		TurnIDMap:             s.snapshotTurnIDMap(p.CallerScope, p.NowMs),
 	}
 	isPre := p.IsPrewarm || strings.EqualFold(p.RequestKind, "prewarm")
 	reboundCh := s.rebindEvictedContinuationThread(p, d.ThreadID)
+	prevAct := s.activeTurnForThread(d.ThreadID)
 	claimed, ch := s.touchDispatchedThread(d.ThreadID, d.TurnID, p.NowMs, !isPre, p.ClaimFirstTurn)
+	ach := s.recordDispatchedTurnActivity(d.ThreadID, p.HasHistory, false, prevAct, d.TurnID)
 	winNum, histInit, wch := s.syncWindowAndHistory(d.ThreadID, p.WindowNumber, p.HistoryInit, isPre)
 	d.ClaimedFirstTurn, d.MinWindowNumber, d.LockedHistoryInit = claimed, winNum, histInit
 	if p.IsPrewarm {
 		d.TurnID, d.RootTurnID = "", ""
 	}
-	return d, reboundCh || ch || wch
+	return d, reboundCh || ch || ach || wch
 }
 
 // BorrowReadOnlyOnContention computes a wire-valid PoolDecision strictly from already-committed

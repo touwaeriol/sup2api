@@ -117,10 +117,11 @@ func (e *Engine) probeNativeResponsesWS(
 		return nil, false, err
 	}
 	sess, refusal, err := e.OpenResponsesWS(ctx, acc, RelayMeta{
-		Endpoint:       "/v1/responses",
-		ClientProtocol: ProtocolResponsesWS,
-		UpstreamModel:  effModel,
-		Stream:         true,
+		Endpoint:         "/v1/responses",
+		ClientProtocol:   ProtocolResponsesWS,
+		UpstreamModel:    effModel,
+		Stream:           true,
+		IsolateProbeSlot: true,
 	}, nil, wsBody)
 	if err != nil {
 		if allowFallback && errors.Is(err, bridge.ErrLocalWSCapacity) {
@@ -184,10 +185,11 @@ func (e *Engine) probeNativeResponsesHTTP(
 		return nil, err
 	}
 	res, err := e.ExecuteResponsesHTTP(ctx, acc, RelayMeta{
-		Endpoint:       "/v1/responses",
-		ClientProtocol: ProtocolResponses,
-		UpstreamModel:  effModel,
-		Stream:         true,
+		Endpoint:         "/v1/responses",
+		ClientProtocol:   ProtocolResponses,
+		UpstreamModel:    effModel,
+		Stream:           true,
+		IsolateProbeSlot: true,
 	}, nil, httpBody)
 	if err != nil {
 		return e.classifyProbeExecError(acc, transport, effModel, err)

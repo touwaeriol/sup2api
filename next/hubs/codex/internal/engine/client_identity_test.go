@@ -153,8 +153,29 @@ func TestExistingAccountWithoutIdentityDoesNotJump(t *testing.T) {
 	if _, err := eng.QueryUsage(context.Background(), acc); err != nil {
 		t.Fatal(err)
 	}
+	_, wantUA := persona.DefaultLinuxClientIdentity(acc.ResolvedCredentials().InstallationID)
 	calls := script.take()
-	if len(calls) != 1 || calls[0].Header("user-agent") != persona.DefaultUserAgent || calls[0].Header(codexprim.InternalTLSProfileHeader) == "native" {
-		t.Fatalf("calls = %+v", calls)
+	if len(calls) != 1 || calls[0].Header("user-agent") != wantUA || calls[0].Header(codexprim.InternalTLSProfileHeader) == "rustls" {
+		t.Fatalf("calls = %+v, want UA=%q native TLS", calls, wantUA)
+	}
+	if _, err := eng.QueryUsage(context.Background(), acc); err != nil {
+		t.Fatal(err)
+	}
+	calls2 := script.take()
+	if len(calls2) != 1 || calls2[0].Header("user-agent") != wantUA {
+		t.Fatalf("second call jumped UA: %+v, want %q", calls2, wantUA)
+	}
+
+	macAcc := expiringAccount(5, "")
+	macAcc.Credentials.ExpiresAt = time.Now().Add(24 * time.Hour).Unix()
+	macAcc.Originator = persona.DesktopOriginator
+	macAcc.UserAgent = persona.FormatDesktopUserAgent("Mac OS 15.7.1", "arm64", "unknown")
+	mem.Put(macAcc)
+	if _, err := eng.QueryUsage(context.Background(), macAcc); err != nil {
+		t.Fatal(err)
+	}
+	macCalls := script.take()
+	if len(macCalls) != 1 || macCalls[0].Header("user-agent") != macAcc.UserAgent || macCalls[0].Header(codexprim.InternalTLSProfileHeader) == "native" {
+		t.Fatalf("explicit MacOS Desktop account calls = %+v", macCalls)
 	}
 }

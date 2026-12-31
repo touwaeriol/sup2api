@@ -34,7 +34,7 @@ func (e *Engine) StartCodexOAuth(ctx context.Context, in OAuthStartInput) (*Code
 		return nil, err
 	}
 	assigned := e.assignNewAccountIdentity(&in)
-	agent := (AccountCredentials{UserAgent: in.UserAgent, Originator: in.Originator, PinUserAgentVersion: in.PinUserAgentVersion}).ResolveAgent(e.Settings())
+	agent := (AccountCredentials{InstallationID: in.InstallationID, UserAgent: in.UserAgent, Originator: in.Originator, PinUserAgentVersion: in.PinUserAgentVersion}).ResolveAgent(e.Settings())
 	sess := storedCodexOAuthSession{
 		State:            randomOAuthToken(32),
 		Verifier:         randomOAuthToken(64),
@@ -135,7 +135,7 @@ func (e *Engine) redeemOAuthAuthorizationCode(
 	meta OAuthStartInput,
 	code, verifier, redirectURI string,
 ) (*AuthorizedAccountPayload, error) {
-	agent := (AccountCredentials{UserAgent: meta.UserAgent, Originator: meta.Originator, PinUserAgentVersion: meta.PinUserAgentVersion}).ResolveAgent(e.Settings())
+	agent := (AccountCredentials{InstallationID: meta.InstallationID, UserAgent: meta.UserAgent, Originator: meta.Originator, PinUserAgentVersion: meta.PinUserAgentVersion}).ResolveAgent(e.Settings())
 	formBytes := account.EncodeOrderedForm([]account.FormPair{
 		{Key: "grant_type", Val: "authorization_code"},
 		{Key: "client_id", Val: CodexClientID},

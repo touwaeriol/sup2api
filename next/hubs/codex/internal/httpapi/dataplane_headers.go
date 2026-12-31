@@ -39,10 +39,14 @@ func (s *Server) extractDataplaneHeaders(ctx context.Context, h http.Header, p *
 		APIKeyID:           claims.APIKeyID,
 		SessionFingerprint: claims.SessionFingerprint,
 	}
-	if claims.IsProbe {
+	isProbe := claims.IsProbe ||
+		strings.HasPrefix(strings.TrimSpace(meta.SessionFingerprint), "probe-") ||
+		(claims.UserID == 0 && claims.APIKeyID == 0 && strings.HasPrefix(strings.TrimSpace(meta.RequestID), "probe-"))
+	meta.IsProbe = isProbe
+	if isProbe {
 		meta.SessionFingerprint = normalizeProbeFingerprint(meta.SessionFingerprint)
 	} else if meta.APIKeyID == 0 && p != nil && p.APIKeyID > 0 {
 		meta.APIKeyID = p.APIKeyID
 	}
-	return clean, meta, get(id.Header("WS-Init")), claims.IsProbe
+	return clean, meta, get(id.Header("WS-Init")), isProbe
 }

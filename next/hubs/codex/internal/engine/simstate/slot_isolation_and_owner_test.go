@@ -226,28 +226,48 @@ func TestIdleSessionSlotEvictionMintsFreshThreadAndLocksHistoryInit(t *testing.T
 	if err := json.Unmarshal(rawPool, &ps); err != nil {
 		t.Fatalf("unmarshal pool: %v", err)
 	}
-	if _, stale := ps.SessionRoutes["user-conv-0"]; stale {
-		t.Fatal("stale SessionRoutes[user-conv-0] was not deleted on idle eviction")
+	ret0, hasRet0 := ps.SessionRoutes["user-conv-0"]
+	if !hasRet0 || ret0.SlotIdx != evictedSessionRouteSlotIdx || ret0.ID != slotIDs[0] || ret0.HistoryInit != "cold_resume" {
+		t.Fatalf("expected SessionRoutes[user-conv-0] retained for 4h with original ID=%s and cold_resume, got ok=%v route=%+v",
+			slotIDs[0], hasRet0, ret0)
 	}
 	if ps.SessionSlots[0].BoundLogical != "user-conv-4" || ps.SessionSlots[0].ID != out4.PoolDecision.ThreadID ||
 		ps.SessionSlots[0].MaxWindowNumber != 0 || ps.SessionSlots[0].HistoryInit != "new" {
 		t.Fatalf("unexpected evicted slot 0 state: %+v", ps.SessionSlots[0])
 	}
 
-	// User 0 returns later with explicit HistoryInit="resumed" and evicts LRU idle Slot 1 -> mints fresh ThreadID, win=0, hist="resumed".
+	// User 0 returns within 4h (even with default HistoryInit="new") -> reloads onto idle Slot 1
+	// REUSING original slotIDs[0] and locking HistoryInit="cold_resume"!
 	curNow = curNow.Add(20 * time.Millisecond)
 	out0Return, err := mgr.PrepareTurnState(ctx, PrepareInput{
 		AccountID: acctID, LogicalThreadID: "user-conv-0", SynthesizedThreadUUID: true, SynthesizedTurnUUID: true,
 		TurnID: MintUUIDv7WithMinTs(curNow.UnixMilli()), SessionPoolSize: 4, TurnPoolSize: 5,
+		PrepareTurnContext: PrepareTurnContext{HistoryInit: "new", HasHistory: true},
+	})
+	if err != nil {
+		t.Fatalf("user 0 return within 4h: %v", err)
+	}
+	if out0Return.PoolDecision.ThreadID != slotIDs[0] || !out0Return.PoolDecision.SessionReused ||
+		out0Return.PoolDecision.SessionSlotNew || out0Return.LockedHistoryInit != "cold_resume" {
+		t.Fatalf("expected user 0 returning within 4h to reuse ThreadID %s with cold_resume, got thr=%s dec=%+v hist=%q",
+			slotIDs[0], out0Return.PoolDecision.ThreadID, out0Return.PoolDecision, out0Return.LockedHistoryInit)
+	}
+	mgr.ClearPoolSlotInFlightTurn(ctx, acctID, out0Return.PoolDecision.ThreadID, out0Return.PoolDecision.TurnID)
+
+	// User 1 (displaced into 4h SessionRoutes when User 0 reloaded onto Slot 1) returns AFTER >4h TTL -> mints fresh ThreadID!
+	curNow = curNow.Add(4*time.Hour + time.Minute)
+	out1Expired, err := mgr.PrepareTurnState(ctx, PrepareInput{
+		AccountID: acctID, LogicalThreadID: "user-conv-1", SynthesizedThreadUUID: true, SynthesizedTurnUUID: true,
+		TurnID: MintUUIDv7WithMinTs(curNow.UnixMilli()), SessionPoolSize: 4, TurnPoolSize: 5,
 		PrepareTurnContext: PrepareTurnContext{HistoryInit: "resumed"},
 	})
 	if err != nil {
-		t.Fatalf("user 0 return: %v", err)
+		t.Fatalf("user 1 return after >4h: %v", err)
 	}
-	if seen[out0Return.PoolDecision.ThreadID] || !out0Return.PoolDecision.SessionSlotNew ||
-		out0Return.MinWindowNumber != 0 || out0Return.LockedHistoryInit != "resumed" {
-		t.Fatalf("expected user 0 returning onto idle S1 to mint fresh ThreadID win=0/resumed, got thr=%s win=%d hist=%q",
-			out0Return.PoolDecision.ThreadID, out0Return.MinWindowNumber, out0Return.LockedHistoryInit)
+	if seen[out1Expired.PoolDecision.ThreadID] || !out1Expired.PoolDecision.SessionSlotNew ||
+		out1Expired.LockedHistoryInit != "resumed" {
+		t.Fatalf("expected user 1 returning after >4h TTL to mint fresh ThreadID, got thr=%s (oldS1=%s) dec=%+v hist=%q",
+			out1Expired.PoolDecision.ThreadID, slotIDs[1], out1Expired.PoolDecision, out1Expired.LockedHistoryInit)
 	}
 
 	// Prewarm-only slot leaves HistoryInit unlocked until Turn 1 claims it.

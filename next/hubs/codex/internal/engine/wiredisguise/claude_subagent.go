@@ -14,9 +14,13 @@ var claudeCodeSessionUUIDRE = regexp.MustCompile(`(?i)(?:^|_)session_([0-9a-f]{8
 
 var claudeCodeSubagentSignatures = []string{
 	"you are an agent for claude code",
+	"you are an agent for the coding agent",
+	"you are a subagent",
+	"running as a subagent",
 	"command execution specialist",
 	"file search specialist",
 	"software architect and planning specialist",
+	"codebase exploration specialist",
 	"general-purpose agent",
 	"spawned subagent",
 }
@@ -94,36 +98,51 @@ func applyClaudeSubagentCorrelation(
 	if rawParentThread != "" {
 		return externalSessKey, rawParentThread, subagent
 	}
+	subSuffix := cmp.Or(anchorSeed, "body:"+bodyDigest)
 	if parentSessHdr := extractClaudeParentHeader(inboundHeaders); parentSessHdr != "" && !strings.HasPrefix(strings.ToLower(parentSessHdr), "conformance-client-") {
 		lowerHdr := strings.ToLower(parentSessHdr)
-		parentKey := "cc_sess:" + lowerHdr
-		if externalSessKey == "" || strings.EqualFold(externalSessKey, parentKey) {
-			externalSessKey = "cc_sub:" + lowerHdr + ":" + cmp.Or(anchorSeed, "body:"+bodyDigest)
+		if !strings.HasPrefix(externalSessKey, "cc_sub:") {
+			if sessUUID, isCC := strings.CutPrefix(externalSessKey, "cc_sess:"); isCC && sessUUID != "" && sessUUID != lowerHdr {
+				externalSessKey = "cc_sub:" + sessUUID + ":" + lowerHdr + ":" + subSuffix
+			} else {
+				externalSessKey = "cc_sub:" + lowerHdr + ":" + subSuffix
+			}
 		}
-		return externalSessKey, parentKey, cmp.Or(subagent, "collab_spawn")
+		// Never forge collab_spawn or x-codex-parent-thread-id for Claude Code subagents:
+		// run as an isolated root user session (thread_source: "user") without colliding with parent PendingTurn.
+		return externalSessKey, "", subagent
 	}
-	if sessUUID, isCC := strings.CutPrefix(externalSessKey, "cc_sess:"); isCC && sessUUID != "" && isClaudeCodeTaskSubagent(root, inboundHeaders) {
-		return "cc_sub:" + sessUUID + ":" + cmp.Or(anchorSeed, "body:"+bodyDigest),
-			"cc_sess:" + sessUUID,
-			cmp.Or(subagent, "collab_spawn")
+	if isClaudeCodeTaskSubagent(root, inboundHeaders) {
+		switch {
+		case strings.HasPrefix(externalSessKey, "cc_sub:"):
+		case strings.HasPrefix(externalSessKey, "cc_sess:"):
+			sessUUID := strings.TrimPrefix(externalSessKey, "cc_sess:")
+			if sessUUID != "" {
+				externalSessKey = "cc_sub:" + sessUUID + ":" + subSuffix
+			} else {
+				externalSessKey = "cc_sub:" + subSuffix
+			}
+		case externalSessKey != "":
+			externalSessKey = "cc_sub:" + externalSessKey + ":" + subSuffix
+		default:
+			externalSessKey = "cc_sub:" + subSuffix
+		}
+		return externalSessKey, "", subagent
 	}
 	return externalSessKey, rawParentThread, subagent
 }
 
 // isClaudeCodeTaskSubagent detects parallel Claude Code Task/Agent subagent requests
-// sharing the parent session's x-claude-code-session-id or user_..._session_<uuid>.
+// sharing the parent session's x-claude-code-session-id or user_..._session_<uuid>,
+// including subagents whose tool lists retain TodoWrite or Task.
 func isClaudeCodeTaskSubagent(root gjson.Result, inboundHeaders map[string]string) bool {
+	if parentHdr := extractClaudeParentHeader(inboundHeaders); parentHdr != "" && !strings.HasPrefix(strings.ToLower(parentHdr), "conformance-client-") {
+		return true
+	}
 	switch strings.ToLower(codexprim.LookupHeaderCI(inboundHeaders, "x-claude-code-request-class")) {
 	case "subagent":
 		return true
 	case "main", "interactive", "background", "helper", "title":
-		return false
-	}
-	if extractClaudeParentHeader(inboundHeaders) != "" {
-		return true
-	}
-	toolCount, hasMainOnlyTool := inspectClaudeSubagentTools(root.Get("tools"))
-	if toolCount == 0 || hasMainOnlyTool {
 		return false
 	}
 	sys := collectLeadingSystemInstructionsLower(root)
@@ -136,56 +155,6 @@ func isClaudeCodeTaskSubagent(root gjson.Result, inboundHeaders map[string]strin
 		}
 	}
 	return false
-}
-
-func inspectClaudeSubagentTools(tools gjson.Result) (toolCount int, hasMainOnlyTool bool) {
-	if !tools.IsArray() {
-		return 0, false
-	}
-	for _, t := range tools.Array() {
-		cnt, mainOnly := inspectClaudeToolEntry(t)
-		toolCount += cnt
-		if mainOnly {
-			return toolCount, true
-		}
-	}
-	return toolCount, false
-}
-
-func inspectClaudeToolEntry(t gjson.Result) (toolCount int, hasMainOnlyTool bool) {
-	if !t.IsObject() {
-		return 0, false
-	}
-	if t.Get("type").Str == "namespace" && t.Get("tools").IsArray() {
-		for _, sub := range t.Get("tools").Array() {
-			cnt, mainOnly := classifyClaudeToolObject(sub)
-			toolCount += cnt
-			if mainOnly {
-				return toolCount, true
-			}
-		}
-		return toolCount, false
-	}
-	return classifyClaudeToolObject(t)
-}
-
-func classifyClaudeToolObject(t gjson.Result) (toolCount int, hasMainOnlyTool bool) {
-	if !t.IsObject() {
-		return 0, false
-	}
-	name := strings.TrimSpace(t.Get("name").Str)
-	if name == "" && t.Get("function").IsObject() {
-		name = strings.TrimSpace(t.Get("function.name").Str)
-	}
-	if name == "" {
-		return 0, false
-	}
-	switch strings.ToLower(name) {
-	case "task", "agent", "todowrite", "taskcreate", "enterplanmode", "exitplanmode", "askuserquestion":
-		return 1, true
-	default:
-		return 1, false
-	}
 }
 
 // isAuxiliaryHelperCall detects lightweight background classifier, title-generation,

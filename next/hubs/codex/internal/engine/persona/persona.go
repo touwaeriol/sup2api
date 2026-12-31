@@ -197,7 +197,7 @@ func resolveWhamUAPrefix(orig, uaOrig string) string {
 }
 
 func parseFallbackUASysInside(ua string) (runtimeOS, otelOS, osVer, arch, sandbox string) {
-	runtimeOS, otelOS, osVer, arch, sandbox = "macos", "Mac_OS", "15.7.1", "arm64", "seatbelt"
+	runtimeOS, otelOS, osVer, arch, sandbox = "linux", "Ubuntu", "24.4.0", "x86_64", "seccomp"
 	open := strings.IndexByte(ua, '(')
 	if open < 0 {
 		return runtimeOS, otelOS, osVer, arch, sandbox
@@ -275,7 +275,7 @@ func splitSysInside(inside string) (osLabel, arch string) {
 func splitOSTypeAndVersion(osLabel string) (osType, osVer string) {
 	s := strings.TrimSpace(osLabel)
 	if s == "" {
-		return "Mac OS", "15.7.1"
+		return "Ubuntu", "24.4.0"
 	}
 	if strings.HasSuffix(s, " Rolling Release") {
 		return strings.TrimSpace(strings.TrimSuffix(s, " Rolling Release")), "Rolling Release"
@@ -290,7 +290,7 @@ func classifyOSFamily(osType string) (runtimeOS, sandbox string) {
 	if fam := codexprim.ClassifyOSFamily(osType); fam != "" {
 		return fam, codexprim.DefaultSandboxForOSFamily(fam)
 	}
-	return "macos", "seatbelt"
+	return "linux", "seccomp"
 }
 
 func defaultOtelOSForRuntime(runtimeOS string) string {

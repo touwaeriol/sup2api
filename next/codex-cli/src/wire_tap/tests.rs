@@ -28,6 +28,22 @@ fn obs_ctx_parses_header_and_falls_back_to_cookie_scope_and_proxy_fp() {
     assert_eq!(ctx.thread_id.as_deref(), Some("thr-1"));
     assert_eq!(ctx.turn_id.as_deref(), Some("turn-1"));
     assert_eq!(ctx.request_kind.as_deref(), Some("turn"));
+    assert!(ctx.has_obs_header);
+    assert!(ctx.has_ws_correlation());
+
+    let spec_alias_hdr = HttpRequestSpec {
+        method: "GET".into(),
+        url: "wss://chatgpt.com/backend-api/codex/responses".into(),
+        headers: vec![(
+            "x-sub2api-codex-obs".into(),
+            r#"{"account_id":51,"proxy_fp":"direct"}"#.into(),
+        )],
+        ..Default::default()
+    };
+    let alias_ctx = ObsCtx::from_spec(&spec_alias_hdr);
+    assert_eq!(alias_ctx.account_id, 51);
+    assert!(alias_ctx.has_obs_header);
+    assert!(alias_ctx.has_ws_correlation());
 
     let spec_fallback = HttpRequestSpec {
         method: "GET".into(),
@@ -2120,4 +2136,67 @@ fn observe_error_event_accepts_status_code_429_aliases_across_nesting() {
             "case {idx}: {done}"
         );
     }
+}
+
+#[test]
+fn ws_handshake_rejection_emits_turn_done_for_426_and_502_with_exact_fields() {
+    let (tap, mut rx) = WireTap::with_channel(16);
+    let hm = HeaderMap::new();
+    let header_only_ctx = ObsCtx::from_spec(&HttpRequestSpec {
+        method: "GET".into(),
+        url: "wss://chatgpt.com/backend-api/codex/responses".into(),
+        headers: vec![(
+            "x-sub2api-codex-obs-ctx".into(),
+            r#"{"account_id":64,"proxy_fp":"direct","request_kind":"prewarm"}"#.into(),
+        )],
+        ..Default::default()
+    });
+
+    // 1. 426 Upgrade Required with plain-text body emits exactly 1 failed ws turn_done.
+    tap.emit_ws_handshake_rejection(426, &header_only_ctx, 19, &hm, b"Upgrade Required");
+    let raw_426 = rx.try_recv().expect("ws 426 turn_done emitted");
+    let ev_426: Value = serde_json::from_slice(&raw_426[..raw_426.len() - 1]).unwrap();
+    assert_eq!(ev_426["kind"], "turn_done");
+    assert_eq!(ev_426["transport"], "ws");
+    assert_eq!(ev_426["status"], 426);
+    assert_eq!(ev_426["http_error_status"], 426);
+    assert_eq!(ev_426["account_id"], 64);
+    assert_eq!(ev_426["request_kind"], "prewarm");
+    assert_eq!(ev_426["completed_status"], "failed");
+    assert_eq!(ev_426["error_code"], "upgrade_required");
+    assert_eq!(ev_426["connect_ms"], 19);
+    assert_eq!(ev_426["duration_ms"], 19);
+    assert!(rx.try_recv().is_err());
+
+    // 2. 502 Bad Gateway with HTML body falls back to deterministic `http_502` summary.
+    tap.emit_ws_handshake_rejection(502, &header_only_ctx, 31, &hm, b"<html>Bad Gateway</html>");
+    let raw_502 = rx.try_recv().expect("ws 502 turn_done emitted");
+    let ev_502: Value = serde_json::from_slice(&raw_502[..raw_502.len() - 1]).unwrap();
+    assert_eq!(ev_502["transport"], "ws");
+    assert_eq!(ev_502["status"], 502);
+    assert_eq!(ev_502["http_error_status"], 502);
+    assert_eq!(ev_502["error_code"], "http_502");
+    assert_eq!(ev_502["duration_ms"], 31);
+    assert!(rx.try_recv().is_err());
+
+    // 3. Pure WS connect failure on header-only obs context emits status=0 transport_error.
+    tap.emit_transport_failure(
+        "ws",
+        "wss://chatgpt.com/backend-api/codex/responses",
+        &header_only_ctx,
+        Some(14),
+        "transport_error",
+    );
+    let raw_conn = rx.try_recv().expect("ws connect failure turn_done");
+    let ev_conn: Value = serde_json::from_slice(&raw_conn[..raw_conn.len() - 1]).unwrap();
+    assert_eq!(ev_conn["transport"], "ws");
+    assert_eq!(ev_conn["status"], 0);
+    assert!(ev_conn["http_error_status"].is_null());
+    assert_eq!(ev_conn["error_code"], "transport_error");
+    assert_eq!(ev_conn["duration_ms"], 14);
+    assert!(rx.try_recv().is_err());
+
+    // 4. 101 Switching Protocols never emits a handshake rejection event.
+    tap.emit_ws_handshake_rejection(101, &header_only_ctx, 5, &hm, b"");
+    assert!(rx.try_recv().is_err());
 }

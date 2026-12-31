@@ -53,7 +53,7 @@ func (e *Engine) StartDeviceOAuth(ctx context.Context, in OAuthStartInput) (*Dev
 		return nil, err
 	}
 	assigned := e.assignNewAccountIdentity(&in)
-	agent := (AccountCredentials{UserAgent: in.UserAgent, Originator: in.Originator, PinUserAgentVersion: in.PinUserAgentVersion}).ResolveAgent(e.Settings())
+	agent := (AccountCredentials{InstallationID: in.InstallationID, UserAgent: in.UserAgent, Originator: in.Originator, PinUserAgentVersion: in.PinUserAgentVersion}).ResolveAgent(e.Settings())
 	reqBody, _ := json.Marshal(map[string]string{"client_id": CodexClientID})
 	status, body, err := e.postRawAuthEndpoint(ctx, in.ProxyURL, agent, e.ep.Auth+"/api/accounts/deviceauth/usercode", "application/json", reqBody)
 	if err != nil {
@@ -159,7 +159,7 @@ func (e *Engine) pollDeviceUnderLock(ctx context.Context, sessionID string, in D
 	if err := e.checkProxyRequired(meta.ProxyURL); err != nil {
 		return nil, err
 	}
-	agent := (AccountCredentials{UserAgent: meta.UserAgent, Originator: meta.Originator, PinUserAgentVersion: meta.PinUserAgentVersion}).ResolveAgent(e.Settings())
+	agent := (AccountCredentials{InstallationID: meta.InstallationID, UserAgent: meta.UserAgent, Originator: meta.Originator, PinUserAgentVersion: meta.PinUserAgentVersion}).ResolveAgent(e.Settings())
 	pollBody, _ := json.Marshal(map[string]string{
 		"device_auth_id": sess.DeviceAuthID,
 		"user_code":      sess.UserCode,

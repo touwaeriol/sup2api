@@ -173,16 +173,18 @@ func TestP1F2FirstPartyOriginatorsAndUserAgentAutoUpgrade(t *testing.T) {
 			wantOrig: "codex_exec",
 		},
 		{
-			name:     "legacy codex_cli_rs originator ignored when UA moved to default Desktop",
+			name:     "legacy codex_cli_rs originator ignored when UA moved to default Linux CLI",
 			acctOrig: "codex_cli_rs",
 			wantUA:   DefaultUserAgent,
 			wantOrig: DefaultOriginator,
 		},
 		{
-			name:     "legacy codex-tui originator ignored when UA moved to default Desktop",
+			name:     "explicit codex-tui originator preserved even when settings uses Desktop",
 			acctOrig: "codex-tui",
-			wantUA:   DefaultUserAgent,
-			wantOrig: DefaultOriginator,
+			setUA:    FormatDesktopUserAgent("Mac OS 15.7.1", "arm64", "unknown"),
+			setOrig:  DesktopOriginator,
+			wantUA:   FormatDesktopUserAgent("Mac OS 15.7.1", "arm64", "unknown"),
+			wantOrig: "codex-tui",
 		},
 		{
 			name:     "explicit codex-tui UA preserves codex-tui originator and upgrades to 0.180.0",
@@ -238,9 +240,13 @@ func TestP22TelemetrySpecExplicitAppServerClientAndSources(t *testing.T) {
 		}
 	}
 
-	desktopDefaultPersona := ResolvePersona(DefaultUserAgent, DefaultOriginator, OfficialVersion)
-	if desktopDefaultPersona.RuntimeOS != "macos" || desktopDefaultPersona.Sandbox != "seatbelt" || desktopDefaultPersona.RPCTransport != "stdio" {
-		t.Fatalf("default MacOS Desktop Persona = %+v", desktopDefaultPersona)
+	linuxDefaultPersona := ResolvePersona(DefaultUserAgent, DefaultOriginator, OfficialVersion)
+	if linuxDefaultPersona.RuntimeOS != "linux" || linuxDefaultPersona.Sandbox != "seccomp" || linuxDefaultPersona.RPCTransport != "websocket" {
+		t.Fatalf("default Linux CLI Persona = %+v", linuxDefaultPersona)
+	}
+	fallbackP := ResolvePersona("malformed-ua", "", OfficialVersion)
+	if fallbackP.RuntimeOS != "linux" || fallbackP.OtelOS != "Ubuntu" || fallbackP.OSVersion != "24.4.0" || fallbackP.Arch != "x86_64" || fallbackP.Sandbox != "seccomp" {
+		t.Fatalf("fallbackPersona = %+v, want linux/Ubuntu/24.4.0/x86_64/seccomp", fallbackP)
 	}
 	tuiPersona := ResolvePersona(FormatCodexUserAgent(TUIOriginator, "Ubuntu 24.4.0", "x86_64", "xterm-256color"), TUIOriginator, OfficialVersion)
 	execPersona := ResolvePersona("codex_exec/0.179.0 (Ubuntu 24.4.0; x86_64) dumb", "codex_exec", OfficialVersion)
@@ -447,11 +453,11 @@ func TestEncryptedRectifySetting(t *testing.T) {
 }
 
 func TestPersonaOSInfoAndPlanCatalog(t *testing.T) {
-	if FormatDesktopUserAgent("Mac OS 15.7.1", "arm64", "unknown") != DefaultUserAgent {
+	if FormatCodexUserAgent(TUIOriginator, "Ubuntu 24.4.0", "x86_64", "xterm-256color") != DefaultUserAgent {
 		t.Fatalf("DefaultUserAgent mismatch: %q", DefaultUserAgent)
 	}
-	if FormatCodexUserAgent(TUIOriginator, "Ubuntu 24.4.0", "x86_64", "xterm-256color") != "codex-tui/0.180.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.180.0)" {
-		t.Fatalf("FormatCodexUserAgent TUI mismatch")
+	if FormatDesktopUserAgent("Mac OS 15.7.1", "arm64", "unknown") != "Codex Desktop/0.180.0 (Mac OS 15.7.1; arm64) unknown (Codex Desktop; 26.1215.22330)" {
+		t.Fatalf("FormatDesktopUserAgent mismatch")
 	}
 	if IsLegacyDefaultUserAgent(DefaultUserAgent) {
 		t.Fatal("DefaultUserAgent must not be treated as legacy")
@@ -529,11 +535,12 @@ func TestMacOSDesktopDefaultAndMultiOSPresets(t *testing.T) {
 	for _, tc := range []struct {
 		ua, orig, wantOS, wantSB, wantRPC string
 	}{
-		{DefaultUserAgent, DefaultOriginator, "macos", "seatbelt", "stdio"},
+		{DefaultUserAgent, DefaultOriginator, "linux", "seccomp", "websocket"},
+		{FormatDesktopUserAgent("Mac OS 15.7.1", "arm64", "unknown"), DesktopOriginator, "macos", "seatbelt", "stdio"},
 		{"codex-tui/0.179.0 (Mac OS 15.7.1; arm64) Apple_Terminal/455 (codex-tui; 0.179.0)", TUIOriginator, "macos", "seatbelt", "websocket"},
 		{"Codex Desktop/0.179.0 (Windows 10.0.26100; x86_64) unknown (Codex Desktop; 26.1215.22330)", DesktopOriginator, "windows", "windows_sandbox", "stdio"},
 		{"codex-tui/0.179.0 (Windows 10.0.26100; x86_64) WindowsTerminal (codex-tui; 0.179.0)", TUIOriginator, "windows", "windows_sandbox", "websocket"},
-		{"codex-tui/0.179.0 (Ubuntu 24.4.0; x86_64) xterm-256color (codex-tui; 0.179.0)", TUIOriginator, "linux", "seccomp", "websocket"},
+		{"codex-tui/0.179.0 (Arch Linux Unknown; x86_64) WezTerm/20240203-110809-5046fc22 (codex-tui; 0.179.0)", TUIOriginator, "linux", "seccomp", "websocket"},
 	} {
 		p := ResolvePersona(tc.ua, tc.orig, OfficialVersion)
 		if p.RuntimeOS != tc.wantOS || p.Sandbox != tc.wantSB || p.RPCTransport != tc.wantRPC {

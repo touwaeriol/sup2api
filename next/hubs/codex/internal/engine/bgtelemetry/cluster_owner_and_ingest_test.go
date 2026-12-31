@@ -383,8 +383,25 @@ func TestF02EndToEndAuxHelpersNeverEmitThreadInitTurnEventOrTouchThreadMeta(t *t
 		return cnt
 	}
 
-	var auxThreadID, preferBorrowTurn string
+	countAnalyticsThreadInits := func() int {
+		cnt := 0
+		for _, r := range ch.snapshotReqs() {
+			if !strings.Contains(r.URL, "/analytics-events/events") {
+				continue
+			}
+			for _, ev := range gjson.GetBytes(r.Body, "events").Array() {
+				if ev.Get("event_type").Str == EventThreadInitialized {
+					cnt++
+				}
+			}
+		}
+		return cnt
+	}
+
+	var memConsolidationTurnID, preferBorrowTurn string
 	for i, in := range auxInputs {
+		initsBefore := countAnalyticsThreadInits()
+		turnsBefore := countAnalyticsTurnEvents()
 		auxOut, err := svc.PrepareRequest(ctx, in)
 		if err != nil {
 			t.Fatalf("aux %d PrepareRequest: %v", i, err)
@@ -396,7 +413,6 @@ func TestF02EndToEndAuxHelpersNeverEmitThreadInitTurnEventOrTouchThreadMeta(t *t
 		if !ok || !obsCtx.AuxHelper {
 			t.Fatalf("aux %d __sub2api_obs_ctx must carry AuxHelper=true: %s", i, auxOut.WSObsMetaValue)
 		}
-		auxThreadID = auxOut.Meta.FinalThreadID
 		for _, kind := range []string{ObsKindHeaders, ObsKindTurnStarted, ObsKindTurnDone} {
 			line, _ := json.Marshal(BridgeWireObservation{
 				Kind: kind, Status: 200, AccountID: 7,
@@ -408,12 +424,24 @@ func TestF02EndToEndAuxHelpersNeverEmitThreadInitTurnEventOrTouchThreadMeta(t *t
 			svc.OnStdoutLine(line)
 		}
 		_ = svc.WaitAsync(ctx)
-		if !in.PreferBorrow {
-			if got := countAnalyticsTurnEvents(); got != 0 {
-				t.Fatalf("memory aux %d must NOT emit codex_turn_event, got %d", i, got)
+		switch {
+		case in.RequestKind == "memory":
+			if gotInits, gotTurns := countAnalyticsThreadInits(), countAnalyticsTurnEvents(); gotInits != initsBefore || gotTurns != turnsBefore {
+				t.Fatalf("Stage-1 memory aux must NOT emit thread_initialized or turn_event (inits=%d->%d turns=%d->%d)",
+					initsBefore, gotInits, turnsBefore, gotTurns)
 			}
-		} else {
+		case in.ThreadSource == "memory_consolidation":
+			memConsolidationTurnID = auxOut.Meta.FinalTurnID
+			if gotInits, gotTurns := countAnalyticsThreadInits(), countAnalyticsTurnEvents(); gotInits != initsBefore+1 || gotTurns != turnsBefore+1 {
+				t.Fatalf("[MF-06] Stage-2 memory_consolidation must emit 1 thread_initialized + 1 turn_event (inits=%d->%d turns=%d->%d)",
+					initsBefore, gotInits, turnsBefore, gotTurns)
+			}
+		case in.PreferBorrow:
 			preferBorrowTurn = auxOut.Meta.FinalTurnID
+			if gotInits, gotTurns := countAnalyticsThreadInits(), countAnalyticsTurnEvents(); gotInits != initsBefore || gotTurns != turnsBefore {
+				t.Fatalf("[MF-06] PreferBorrow aux helper must NOT emit thread_initialized or orphaned turn_event (inits=%d->%d turns=%d->%d)",
+					initsBefore, gotInits, turnsBefore, gotTurns)
+			}
 		}
 	}
 
@@ -446,16 +474,20 @@ func TestF02EndToEndAuxHelpersNeverEmitThreadInitTurnEventOrTouchThreadMeta(t *t
 	svc.OnStdoutLine(step2Done)
 	_ = svc.WaitAsync(ctx)
 
-	mainTurns, preferBorrowTurns := 0, 0
+	mainTurns, memConsInits, memConsTurns := 0, 0, 0
 	for _, r := range ch.snapshotReqs() {
 		if !strings.Contains(r.URL, "/analytics-events/events") {
 			continue
 		}
 		for _, ev := range gjson.GetBytes(r.Body, "events").Array() {
-			tid := ev.Get("event_params.thread_id").Str
 			et := ev.Get("event_type").Str
-			if tid == auxThreadID && et == EventThreadInitialized {
-				t.Fatalf("AuxHelper must NEVER emit codex_thread_initialized: %s", ev.Raw)
+			if et == EventThreadInitialized {
+				ts := ev.Get("event_params.thread_source").Str
+				if ts == "memory_consolidation" {
+					memConsInits++
+				} else if ts != "user" {
+					t.Fatalf("untracked AuxHelper emitted unexpected codex_thread_initialized: %s", ev.Raw)
+				}
 			}
 			if et == EventTurn {
 				switch ev.Get("event_params.turn_id").Str {
@@ -464,20 +496,22 @@ func TestF02EndToEndAuxHelpersNeverEmitThreadInitTurnEventOrTouchThreadMeta(t *t
 						t.Fatalf("unexpected main codex_turn_event: %s", ev.Raw)
 					}
 					mainTurns++
-				case preferBorrowTurn:
+				case memConsolidationTurnID:
 					if ev.Get("event_params.sampling_request_count").Int() != 1 {
-						t.Fatalf("unexpected PreferBorrow codex_turn_event: %s", ev.Raw)
+						t.Fatalf("unexpected memory_consolidation codex_turn_event: %s", ev.Raw)
 					}
-					preferBorrowTurns++
+					memConsTurns++
+				case preferBorrowTurn:
+					t.Fatalf("[MF-06] PreferBorrow aux helper emitted orphaned codex_turn_event: %s", ev.Raw)
 				default:
 					t.Fatalf("unexpected codex_turn_event: %s", ev.Raw)
 				}
 			}
 		}
 	}
-	if mainTurns != 1 || preferBorrowTurns != 1 {
-		t.Fatalf("expected 1 main 2-step turn event and 1 PreferBorrow 1-step turn event, got main=%d preferBorrow=%d",
-			mainTurns, preferBorrowTurns)
+	if mainTurns != 1 || memConsInits != 1 || memConsTurns != 1 {
+		t.Fatalf("expected 1 main 2-step turn event and 1 memory_consolidation thread_init+turn_event (0 PreferBorrow orphan turns), got main=%d memConsInits=%d memConsTurns=%d",
+			mainTurns, memConsInits, memConsTurns)
 	}
 }
 

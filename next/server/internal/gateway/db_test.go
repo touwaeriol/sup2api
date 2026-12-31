@@ -119,7 +119,8 @@ func TestStickyRulesAPI(t *testing.T) {
 	code, res := e.api("GET", "/sticky-rules", nil)
 	r := findRule(res.Get("data"), "claude-code-session", sourceBuiltin)
 	if code != 200 || !r.Exists() || r.Get("plugin_key").Exists() || !r.Get("enabled").Bool() ||
-		r.Get("ttl_seconds").Int() != 3600 || r.Get("key_sources.0.path").String() != "metadata.user_id" ||
+		r.Get("ttl_seconds").Int() != 14400 || r.Get("key_sources.0.path").String() != "metadata.user_id" ||
+		r.Get("key_sources.#").Int() != 4 || r.Get("key_sources.1.name").String() != "x-claude-code-session-id" ||
 		!r.Get("match.models").IsArray() || r.Get("match.models.#").Int() != 0 || r.Get("on_failure").String() != "failover" {
 		t.Fatalf("list: %d %s", code, res.Raw)
 	}
@@ -415,6 +416,81 @@ func TestBuiltinStickyDefaults(t *testing.T) {
 	}
 	if code, _ := e.api("POST", "/sticky-rules/"+itoa(res.Get("data.id").Int())+"/reset", nil); code != 400 {
 		t.Fatalf("reset admin rule: %d", code)
+	}
+}
+
+// SyncBuiltinDefaults smoothly upgrades unedited legacy 1h built-in openai-prompt-cache-key
+// and claude-code-session rows to 4h (14400s) and the expanded protocols/keySources while
+// preserving operator switches (enabled, priority) and never overwriting customized rules.
+func TestSyncBuiltinDefaultsUpgradesUneditedLegacyRulesOnly(t *testing.T) {
+	e := newDBEnv(t)
+	ctx := context.Background()
+
+	// Seed legacy v0.3.35 unedited built-in definitions (customized=false) with non-default operator switches.
+	if _, err := e.db.SQL.ExecContext(ctx, `
+		UPDATE sticky_rules
+		SET enabled = false,
+		    priority = 7,
+		    customized = false,
+		    ttl_seconds = 3600,
+		    match = '{"protocols":["openai.chat","openai.responses","openai.responses_ws"]}'::jsonb,
+		    key_sources = '[{"type":"body","path":"prompt_cache_key"},{"type":"header","name":"session_id"},{"type":"header","name":"conversation_id"},{"type":"header","name":"x-session-id"}]'::jsonb
+		WHERE name = 'openai-prompt-cache-key' AND source = 'builtin'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.SQL.ExecContext(ctx, `
+		UPDATE sticky_rules
+		SET enabled = true,
+		    priority = 42,
+		    customized = false,
+		    ttl_seconds = 3600,
+		    match = '{"protocols":["anthropic.messages"]}'::jsonb,
+		    key_sources = '[{"type":"body","path":"metadata.user_id"}]'::jsonb
+		WHERE name = 'claude-code-session' AND source = 'builtin'`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.gw.SyncBuiltinDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	_, res := e.api("GET", "/sticky-rules", nil)
+	oai := findRule(res.Get("data"), "openai-prompt-cache-key", sourceBuiltin)
+	if !oai.Exists() || oai.Get("enabled").Bool() || oai.Get("priority").Int() != 7 || oai.Get("customized").Bool() ||
+		oai.Get("ttl_seconds").Int() != 14400 ||
+		oai.Get("match.protocols.#").Int() != 4 || oai.Get("match.protocols.3").String() != "openai.images" ||
+		oai.Get("key_sources.#").Int() != 11 ||
+		oai.Get("key_sources.0.name").String() != "x-codex-parent-thread-id" ||
+		oai.Get("key_sources.1.path").String() != "client_metadata.x-codex-parent-thread-id" ||
+		oai.Get("key_sources.2.path").String() != "prompt_cache_key" {
+		t.Fatalf("unedited openai-prompt-cache-key was not upgraded smoothly: %s", oai.Raw)
+	}
+
+	ant := findRule(res.Get("data"), "claude-code-session", sourceBuiltin)
+	if !ant.Exists() || !ant.Get("enabled").Bool() || ant.Get("priority").Int() != 42 || ant.Get("customized").Bool() ||
+		ant.Get("ttl_seconds").Int() != 14400 ||
+		ant.Get("key_sources.#").Int() != 4 ||
+		ant.Get("key_sources.1.name").String() != "x-claude-code-session-id" {
+		t.Fatalf("unedited claude-code-session was not upgraded smoothly: %s", ant.Raw)
+	}
+
+	// Mark openai-prompt-cache-key as administrator-customized via PATCH; SyncBuiltinDefaults must leave it intact.
+	oaiID := oai.Get("id").Int()
+	code, patched := e.api("PATCH", "/sticky-rules/"+itoa(oaiID), map[string]any{
+		"ttl_seconds": 900,
+		"key_sources": []any{map[string]any{"type": "header", "name": "x-custom-thread"}},
+	})
+	if code != 200 || !patched.Get("data.customized").Bool() {
+		t.Fatalf("customize builtin: %d %s", code, patched.Raw)
+	}
+	if err := e.gw.SyncBuiltinDefaults(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, res = e.api("GET", "/sticky-rules", nil)
+	oaiAfter := findRule(res.Get("data"), "openai-prompt-cache-key", sourceBuiltin)
+	if !oaiAfter.Get("customized").Bool() || oaiAfter.Get("ttl_seconds").Int() != 900 ||
+		oaiAfter.Get("key_sources.#").Int() != 1 || oaiAfter.Get("key_sources.0.name").String() != "x-custom-thread" {
+		t.Fatalf("customized builtin rule was overwritten by SyncBuiltinDefaults: %s", oaiAfter.Raw)
 	}
 }
 

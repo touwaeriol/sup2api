@@ -6,7 +6,7 @@
     "en": "Forwards HTTP and WebSocket /v1/responses, native /v1/images/generations and /v1/images/edits (model gpt-image-2), and core-converted /v1/chat/completions, /v1/messages, and Gemini protocols to a dedicated codex-hub single-client reverse-proxy service using per-account codex-hub API keys (cxh_ak_...). Real OpenAI OAuth tokens, residential proxies, single-flight token refresh, and official Codex client sessions stay isolated inside codex-hub. Only for the account owner's own use with their own ChatGPT subscription; do not pool several people's accounts or resell access (this violates OpenAI's terms).",
     "zh": "通过单账号专属密钥（cxh_ak_...）将 HTTP 与 WebSocket /v1/responses、原生 /v1/images/generations 和 /v1/images/edits（生图模型 gpt-image-2），以及经核心转换的 /v1/chat/completions、/v1/messages 与 Gemini 协议转发至独立的 codex-hub 单机单客户端反代服务。真实 OpenAI OAuth 令牌、住宅代理、单飞令牌刷新与官方 Codex 客户端会话统一收敛在 codex-hub 内隔离运行。仅用于账号所有者用自己的 ChatGPT 订阅自用；不得把多人账号做成号池对外出售（违反 OpenAI 条款）。"
   },
-  "version": "0.9.10",
+  "version": "0.9.11",
   "publisher": "sub2api",
   "icon": "assets/openai.svg",
   "runtime": "grpc",
@@ -94,7 +94,8 @@
             "x-claude-code-parent-agent-id",
             "x-claude-code-request-class",
             "x-client-request-id",
-            "x-codex-routing-hint"
+            "x-codex-routing-hint",
+            "x-codex-image-turn-id"
           ],
           "accountBoundHeaders": ["x-codex-turn-state"],
           "streamOnly": ["openai.responses"]
@@ -168,7 +169,8 @@
             "x-claude-code-parent-agent-id",
             "x-claude-code-request-class",
             "x-client-request-id",
-            "x-codex-routing-hint"
+            "x-codex-routing-hint",
+            "x-codex-image-turn-id"
           ],
           "accountBoundHeaders": ["x-codex-turn-state"],
           "streamOnly": ["openai.responses"]
