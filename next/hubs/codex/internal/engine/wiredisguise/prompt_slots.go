@@ -1,7 +1,6 @@
 package wiredisguise
 
 import (
-	"cmp"
 	"encoding/json"
 	"strings"
 
@@ -11,7 +10,7 @@ import (
 )
 
 type preparedPromptSlots struct {
-	track1Official      bool
+	official            bool
 	slot1Base           []byte
 	slot2Dev            []byte
 	consumedLeadCount   int
@@ -34,35 +33,29 @@ func buildBaseInstructionsItem(threadID, baseText string, responsesLite bool) []
 func preparePromptSlots(
 	d *jsonedit.Doc,
 	src []byte,
-	root, cm, inField gjson.Result,
-	inboundHeaders map[string]string,
+	root, inField gjson.Result,
 	env InboundEnvelope,
 	ids TurnIdentity,
-	prewarm, isGuardian, memgen, hasCodexTurnMeta bool,
-	reqKind string,
-	responsesLite, supportsEffortUpdates bool,
+	official, prewarm, responsesLite, supportsEffortUpdates bool,
 ) preparedPromptSlots {
-	res := preparedPromptSlots{normalizeLeadBaseAt: -1}
-	if isOfficialCodexTrack1(root, cm, inField, inboundHeaders, env, prewarm, isGuardian, memgen, hasCodexTurnMeta, supportsEffortUpdates, reqKind) {
-		res.track1Official = true
-		res.slot1Base = extractTrack1TopInstructions(d, root, ids, responsesLite)
-		if len(res.slot1Base) == 0 {
-			res.normalizeLeadBaseAt = findLeadingInputOfficialBase(inField, supportsEffortUpdates)
-		}
+	res := preparedPromptSlots{
+		official:            official,
+		slot1Base:           takeTopInstructions(d, root, ids, responsesLite),
+		normalizeLeadBaseAt: -1,
+	}
+	if len(res.slot1Base) > 0 {
+		return res
+	}
+	if official {
+		res.normalizeLeadBaseAt = findLeadingInputOfficialBase(inField, supportsEffortUpdates)
 		return res
 	}
 
 	// Track 2: Non-official / third-party API request -> uniform codex-rs 0.180.0
 	// isolated_dynamic_tools encapsulation (BaseInstructionsProvenance::Custom, zero text modification).
-	instr := root.Get("instructions")
-	if instr.Exists() {
-		d.Delete("instructions")
+	if env.WebSocket && env.PreviousResponseID != "" {
+		return res // only the new items: the system prompt went out in an earlier turn
 	}
-	if instr.Type == gjson.String && instr.Str != "" {
-		res.slot1Base = buildBaseInstructionsItem(ids.ThreadID, instr.Str, responsesLite)
-		return res
-	}
-
 	baseText, residualParts, consumed := extractLeadingSystemBaseInstructions(inField, supportsEffortUpdates)
 	res.consumedLeadCount = consumed
 	if baseText != "" {
@@ -75,7 +68,8 @@ func preparePromptSlots(
 	return res
 }
 
-func extractTrack1TopInstructions(d *jsonedit.Doc, root gjson.Result, ids TurnIdentity, responsesLite bool) []byte {
+// takeTopInstructions moves the top-level instructions into a base instructions message.
+func takeTopInstructions(d *jsonedit.Doc, root gjson.Result, ids TurnIdentity, responsesLite bool) []byte {
 	instr := root.Get("instructions")
 	if !instr.Exists() {
 		return nil
@@ -84,12 +78,7 @@ func extractTrack1TopInstructions(d *jsonedit.Doc, root gjson.Result, ids TurnId
 	if instr.Type != gjson.String || instr.Str == "" {
 		return nil
 	}
-	runtimeOS := runtimeOSForSandbox(cmp.Or(ids.ExplicitSandbox, ids.effectiveSandbox()))
-	cleaned := scrubForeignPermissionsWritableRoots(instr.Str, runtimeOS)
-	if cleaned == "" || (cleaned != instr.Str && strings.TrimSpace(cleaned) == "") {
-		return nil
-	}
-	return buildBaseInstructionsItem(ids.ThreadID, cleaned, responsesLite)
+	return buildBaseInstructionsItem(ids.ThreadID, instr.Str, responsesLite)
 }
 
 func extractLeadingSystemBaseInstructions(inField gjson.Result, supportsEffortUpdates bool) (string, []string, int) {

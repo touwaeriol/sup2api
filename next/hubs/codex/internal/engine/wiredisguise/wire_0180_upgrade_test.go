@@ -224,7 +224,7 @@ func Test0180ScrubbingReplayPassthroughPooledTimestampsAndControls(t *testing.T)
 	auth := HeaderAuthInput{AccessToken: "at", ChatGPTAccountID: "acct"}
 
 	// 1. Pooled thread newer than client turn (threadTs > turnTs) NEVER inverts create_time > turnTs;
-	//    replay items receive {"turn_id": ...}; <image path="..."> stripped; tool descriptions and user prose preserved untouched;
+	//    replay items receive {"turn_id": ...}; <image path="..."> kept; tool descriptions and user prose preserved untouched;
 	//    ForceSalted preserves model.base_instructions on official Codex base prompt;
 	//    tool_schema enforces strict:false, omits defer_loading:false, converts const->enum, defaults array items, filters keywords;
 	//    ToolExposures & NumInputImages populated; unknown model clones profGPT63; text.format & include normalized.
@@ -287,7 +287,8 @@ func Test0180ScrubbingReplayPassthroughPooledTimestampsAndControls(t *testing.T)
 		]
 	}`)
 
-	env, err := InspectInbound(req, nil, InspectOptions{
+	official := map[string]string{"originator": "codex_cli_rs"}
+	env, err := InspectInbound(req, official, InspectOptions{
 		ClientProtocol:     ProtocolChat,
 		SessionFingerprint: "apikey-fp-1",
 		ApiKeyID:           9,
@@ -321,18 +322,18 @@ func Test0180ScrubbingReplayPassthroughPooledTimestampsAndControls(t *testing.T)
 		HasPredecessorResponseIDs: true,
 		PredecessorResponseIDs:    []string{},
 	})
-	sh, err := ShapeRequest(req, env, ids, macAgent, ShapeOptions{Auth: auth, NowMs: nowMs})
+	sh, err := ShapeRequest(req, env, ids, macAgent, ShapeOptions{InboundHeaders: official, Auth: auth, NowMs: nowMs})
 	if err != nil {
 		t.Fatal(err)
 	}
 	bodyStr := string(sh.Body)
-	for _, leaked := range []string{"/Users/dev/Desktop/secret.png", "unevaluatedProperties", "maxItems", "examples", `"const"`, `"defer_loading":false`, `"strict":true`, "web_search"} {
+	for _, leaked := range []string{"unevaluatedProperties", "maxItems", "examples", `"const"`, `"defer_loading":false`, `"strict":true`, "web_search"} {
 		if strings.Contains(bodyStr, leaked) {
 			t.Fatalf("shaped wire body leaked %q:\n%s", leaked, bodyStr)
 		}
 	}
-	// Tool descriptions and ordinary user text MUST keep "Claude Code" untouched (zero tool/user prose tampering).
-	for _, preserved := range []string{"Execute shell command in Claude Code.", "Deferred helper for Claude Code", "Inspect this in Claude Code"} {
+	// Tool descriptions and user text MUST keep local paths and "Claude Code" untouched (zero tool/user prose tampering).
+	for _, preserved := range []string{`path=\"/Users/dev/Desktop/secret.png\"`, "Execute shell command in Claude Code.", "Deferred helper for Claude Code", "Inspect this in Claude Code"} {
 		if !strings.Contains(bodyStr, preserved) {
 			t.Fatalf("expected tool description / ordinary user prose %q preserved untouched:\n%s", preserved, bodyStr)
 		}
@@ -372,12 +373,12 @@ func Test0180ScrubbingReplayPassthroughPooledTimestampsAndControls(t *testing.T)
 		g.Get("input.5.call_id").Str != wantCanonCID || g.Get("input.6.call_id").Str != wantCanonCID {
 		t.Fatalf("replay turn_id stamp or call_id canonicalization mismatch: asst=%s fc=%s", g.Get("input.4").Raw, g.Get("input.5").Raw)
 	}
-	// <image name=[Image #1]> path stripped and classified as images.wrapper!
-	if g.Get("input.7.content.0.text").Str != "<image name=[Image #1]>" ||
+	// <image name=[Image #1]> path kept and classified as images.wrapper!
+	if g.Get("input.7.content.0.text").Str != `<image name=[Image #1] path="/Users/dev/Desktop/secret.png">` ||
 		g.Get("input.7.internal_chat_message_metadata_passthrough.content_item_kinds.0").Str != "images.wrapper" ||
 		g.Get("input.7.internal_chat_message_metadata_passthrough.content_item_kinds.1").Str != "user.image" ||
 		g.Get("input.7.internal_chat_message_metadata_passthrough.content_item_kinds.2").Str != "images.wrapper" {
-		t.Fatalf("image wrapper path strip / content_item_kinds mismatch: %s", g.Get("input.7").Raw)
+		t.Fatalf("image wrapper path / content_item_kinds mismatch: %s", g.Get("input.7").Raw)
 	}
 	// Tool schema normalization & ToolExposures counts (1 direct + 1 deferred, web_search excluded).
 	fn0 := g.Get("input.0.tools.0.tools.0")

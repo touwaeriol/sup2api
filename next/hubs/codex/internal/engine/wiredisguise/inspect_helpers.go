@@ -237,15 +237,6 @@ func appendAnchorContentPart(sb *strings.Builder, part gjson.Result) bool {
 	return sb.Len() < maxPromptScanItemSample
 }
 
-func isMemgenHeaderFlag(cm gjson.Result, inboundHeaders map[string]string, reqKind, subagent string) bool {
-	if reqKind == "memory" {
-		return false
-	}
-	return strings.EqualFold(subagent, "memory_consolidation") ||
-		strings.EqualFold(codexprim.LookupHeaderCI(inboundHeaders, "x-openai-memgen-request"), "true") ||
-		strings.EqualFold(strings.TrimSpace(cm.Get("x-openai-memgen-request").Str), "true")
-}
-
 func extractClientPredecessorRespIDs(tm gjson.Result) ([]string, bool) {
 	if !tm.Exists() {
 		return nil, false

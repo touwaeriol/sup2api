@@ -4,11 +4,16 @@
 # Build context: next/ (sdk, runtime-contract, and the shared Hub core subhub are
 # siblings of this module).
 #
-#   docker build -f next/hubs/antigravity/Dockerfile next/ -t antigravity-hub:latest
+#   docker build --build-arg REVISION=$(git rev-parse HEAD) \
+#     -f next/hubs/antigravity/Dockerfile next/ -t antigravity-hub:latest
+#
+# REVISION is the commit the startup log, /healthz and the image label
+# org.opencontainers.image.revision report; without it the Hub says "unknown".
 #
 # Export the standalone single binary for host deployments with:
 #
-#   docker build -f next/hubs/antigravity/Dockerfile next/ \
+#   docker build --build-arg REVISION=$(git rev-parse HEAD) \
+#     -f next/hubs/antigravity/Dockerfile next/ \
 #     --target antigravity-hub-bin --output type=local,dest=out
 #
 # The image carries Google's official `agy` CLI. The installer always fetches the current release; pin it with
@@ -46,9 +51,11 @@ COPY subhub ./subhub
 COPY hubs/antigravity ./hubs/antigravity
 COPY --from=web-builder /src/hubs/antigravity/internal/webui/dist ./hubs/antigravity/internal/webui/dist
 WORKDIR /src/hubs/antigravity
+# Declared late: a new value invalidates every later step of a stage.
+ARG REVISION
 RUN --mount=type=cache,id=antigravity-hub-gomod,target=/go/pkg/mod \
     --mount=type=cache,id=antigravity-hub-gobuild,target=/root/.cache/go-build \
-    GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/antigravity-hub ./cmd/antigravity-hub
+    GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X github.com/Sub2API-Devs/sup2api/next/subhub/hubcore.Revision=${REVISION}" -o /out/antigravity-hub ./cmd/antigravity-hub
 
 # -----------------------------------------------------------------------------
 # Stage 3: Binary export for host deployments (--target antigravity-hub-bin)
@@ -107,5 +114,8 @@ EXPOSE 18920
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=3 \
   CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/18920 && printf 'GET /healthz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+
+ARG REVISION
+LABEL org.opencontainers.image.revision="${REVISION}"
 
 ENTRYPOINT ["/app/antigravity-hub"]

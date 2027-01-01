@@ -61,7 +61,7 @@ func TestF1PersistentDisabledAndExplicitReasoningSummary(t *testing.T) {
 		g := gjson.ParseBytes(body)
 		if g.Get("reasoning.effort").Str != tc.wantEffort ||
 			g.Get("reasoning.summary").Str != tc.wantSummary ||
-			g.Get("stream_options.reasoning_summary_delivery").Str != "sequential_cutoff" ||
+			g.Get("stream_options").Exists() ||
 			info.ReasoningSummary != tc.wantSummary {
 			t.Fatalf("[F-1] explicit summary wiped on %s:\nout=%s", tc.body, body)
 		}

@@ -4,12 +4,17 @@
 # Build context: next/ (sdk, runtime-contract, the shared Hub core subhub and the
 # codex-cli Rust transport helper are siblings of this module).
 #
-#   docker build -f next/hubs/codex/Dockerfile next/ -t codex-hub:latest
+#   docker build --build-arg REVISION=$(git rev-parse HEAD) \
+#     -f next/hubs/codex/Dockerfile next/ -t codex-hub:latest
+#
+# REVISION is the commit the startup log, /healthz and the image label
+# org.opencontainers.image.revision report; without it the Hub says "unknown".
 #
 # The Rust helper is embedded in codex-hub (build tag embedcli, linux/amd64
 # only), so the image and a host deployment both ship one binary. Export it with:
 #
-#   docker build -f next/hubs/codex/Dockerfile next/ \
+#   docker build --build-arg REVISION=$(git rev-parse HEAD) \
+#     -f next/hubs/codex/Dockerfile next/ \
 #     --target codex-hub-bin --output type=local,dest=out
 # =============================================================================
 
@@ -66,9 +71,11 @@ COPY hubs/codex ./hubs/codex
 COPY --from=web-builder /src/hubs/codex/internal/webui/dist ./hubs/codex/internal/webui/dist
 COPY --from=cli-builder /out/sub2api-codex-cli ./hubs/codex/internal/clibin/bin/${TARGETOS}-${TARGETARCH}/sub2api-codex-cli
 WORKDIR /src/hubs/codex
+# Declared late: a new value invalidates every later step of a stage.
+ARG REVISION
 RUN --mount=type=cache,id=codex-hub-gomod,target=/go/pkg/mod \
     --mount=type=cache,id=codex-hub-gobuild,target=/root/.cache/go-build \
-    GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -tags embedcli -trimpath -ldflags="-s -w" -o /out/codex-hub ./cmd/codex-hub
+    GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -tags embedcli -trimpath -ldflags="-s -w -X github.com/Sub2API-Devs/sup2api/next/subhub/hubcore.Revision=${REVISION}" -o /out/codex-hub ./cmd/codex-hub
 
 # -----------------------------------------------------------------------------
 # Stage 4: Binary export for host deployments (--target codex-hub-bin)
@@ -101,5 +108,8 @@ EXPOSE 18900
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=3 \
   CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/18900 && printf 'GET /healthz HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+
+ARG REVISION
+LABEL org.opencontainers.image.revision="${REVISION}"
 
 ENTRYPOINT ["/app/codex-hub"]

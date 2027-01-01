@@ -23,8 +23,17 @@
 cd next/codex-cli && cargo build --release --locked
 sh ../.github/next-ci/next-check-static-tls.sh target/release/sub2api-codex-cli   # Linux 构建核验静态 OpenSSL 无宿主 libssl 依赖
 install -Dm0755 target/release/sub2api-codex-cli ../hubs/codex/internal/clibin/bin/linux-amd64/sub2api-codex-cli
-cd ../hubs/codex && GOWORK=off CGO_ENABLED=0 go build -tags embedcli -o codex-hub ./cmd/codex-hub
+cd ../hubs/codex && GOWORK=off CGO_ENABLED=0 go build -tags embedcli \
+  -ldflags "-X github.com/Sub2API-Devs/sup2api/next/subhub/hubcore.Revision=$(git rev-parse HEAD)" -o codex-hub ./cmd/codex-hub
 ```
+
+用镜像构建时在仓库根执行，`REVISION` 传当前提交号：
+
+```sh
+docker build --build-arg REVISION=$(git rev-parse HEAD) -f next/hubs/codex/Dockerfile next/ -t codex-hub:latest
+```
+
+- **构建标识 `revision`**：`REVISION` 写进二进制（`next/subhub/hubcore.Revision`）和镜像标签 `org.opencontainers.image.revision`，启动日志的 `codex-hub listening` 行和 `GET /healthz` 都有 `revision` 字段。没传时这两处为 `unknown`，镜像标签为空字符串。`codex-hub` 没有单独的版本号，更新后用它确认新代码已生效：`curl -s http://127.0.0.1:18900/healthz` 返回的 `revision` 应等于构建时的提交号。
 
 - **glibc 基线**：Rust 二进制动态链接构建机 `glibc`。目标宿主机或容器为 Debian Bookworm（`glibc 2.36`）时，须在 Bookworm 环境或使用 `next/hubs/codex/Dockerfile`（`--target codex-hub-bin`）构建，避免在高版本 `glibc` 机器直编后报 `GLIBC_2.39 not found`。
 - **解包与进程监管（`internal/clibin`、`internal/bridge`）**：启动时流式校验并原子解包至 `$CODEX_HUB_STATE_DIR/cli/<version>/`（先写 `.tmp-*`、`chmod 0755`、`fsync` 后 `rename`，目录权限收紧为 `0700`，新子进程就绪后清理旧版本目录与 >10 分钟残留临时文件）。启动遇 `ETXTBSY` 自动重试最多 3 次（间隔 20ms）；不使用 `Pdeathsig`（避免 Go 线程回收误杀子进程），子进程通过 `stdin` EOF 感知父进程退出。未带 `-tags embedcli` 构建时须显式配置 `CODEX_HUB_CLI_BIN`。
@@ -77,7 +86,7 @@ cd ../hubs/codex && GOWORK=off CGO_ENABLED=0 go build -tags embedcli -o codex-hu
   1. `codex_oauth`（`ChatGPT（Codex） · OAuth`，排首位，控制台新建账号默认选中）：通过 `codex-hub` 执行 Sign in with Codex 浏览器 PKCE 授权，或直接绑定已有单号密钥 `cxh_ak_...`；
   2. `codex_device`（`ChatGPT（Codex） · 设备码`）：通过 `codex-hub` 执行 Codex 设备码授权，或直接绑定已有 `cxh_ak_...`。
 - **默认模型与端点**：内置 10 个默认模型——`gpt-6.3-astra`（默认测试模型 `DefaultTestModel`，测试提示词 `"Reply with OK only."`）、`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.1-sol`、`gpt-6.1-terra`、`gpt-6-astra`、`gpt-6-sol`、`gpt-6-luna`、`gpt-5.6-luna`、`gpt-image-2`（已下线的 `gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-5.5` 已移除）。挂内置 `openai` 平台，`answer: "passthrough"`，开放 `endpoints: ["responses", "responses_websocket", "images_generations", "images_edits"]`；`suggestedProtocols: ["anthropic.messages", "gemini.generate", "openai.chat"]`，`suggestedModelProtocols` 将 `gpt-image-2` 预绑定至 `["openai.images"]`。
-- **`streamOnly: ["openai.responses"]` 与原生 WebSocket 动态上报**：ChatGPT Codex 上游仅接受 `stream: true`。当下游发起非流式请求（或转换自非流式 Chat/Messages/Gemini）时，核心自动将上游请求置为流式，按 SSE 读取 `response.completed` / `response.incomplete`（`output` 为空时按 `output_index` 收集沿途 `response.output_item.done`）合成为非流式 JSON 后走计费与响应转换，使用记录的 `stream` 仍记客户端视角 `false`（[`CONTRACTS.md`](CONTRACTS.md) §83）。插件实现 `UpstreamWebSocket()`，按远端设置 `native_websocket_enabled`（默认 `true`）实时向核心开关原生 WebSocket（关闭时自动回退核心 HTTP SSE 桥，见 [`OPENAI-RESPONSES-WEBSOCKET.md`](OPENAI-RESPONSES-WEBSOCKET.md)）。
+- **`streamOnly: ["openai.responses"]` 与原生 WebSocket 动态上报**：ChatGPT Codex 上游仅接受 `stream: true`。当下游发起非流式请求（或转换自非流式 Chat/Messages/Gemini）时，核心自动将上游请求置为流式，按 SSE 读取 `response.completed` / `response.incomplete`（`output` 为空时按 `output_index` 收集沿途 `response.output_item.done`）合成为非流式 JSON 后走计费与响应转换；客户请求到的搜索结果（`results`、`action.sources`）和推理摘要（`summary`）也在这些条目里，随非流式回答一起返回（§5.2），使用记录的 `stream` 仍记客户端视角 `false`（[`CONTRACTS.md`](CONTRACTS.md) §83）。插件实现 `UpstreamWebSocket()`，按远端设置 `native_websocket_enabled`（默认 `true`）实时向核心开关原生 WebSocket（关闭时自动回退核心 HTTP SSE 桥，见 [`OPENAI-RESPONSES-WEBSOCKET.md`](OPENAI-RESPONSES-WEBSOCKET.md)）。
 - **跨跳上下文头与网关双签名**：`BuildUpstream` 改写映射后的上游 `model`，附加 `Authorization: Bearer <cxh_ak_...>`、`X-Codex-Hub-Request-Id`、`X-Codex-Hub-Client-Protocol`、`X-Codex-Hub-Session-Fingerprint`、`X-Codex-Hub-Upstream-Model`、`X-Codex-Hub-Endpoint`、WebSocket 握手种子 `X-Codex-Hub-WS-Init`，以及防伪造网关双签名 `X-Codex-Hub-Gateway-Sig`（同时携带覆盖 `account_api_key` + `is_probe` 的 `codex-hub-gw-v1` 与额外绑定 `UserID` + `APIKeyID` 的 `codex-hub-gw-v2`）。清单声明 `accountBoundHeaders: ["x-codex-turn-state"]`，换号重试时由核心自动剥除旧账号粘性令牌。
 
 ### 3.2 OpenAI OAuth PKCE、设备码、令牌续期与 JWT 声明
@@ -144,20 +153,49 @@ cd ../hubs/codex && GOWORK=off CGO_ENABLED=0 go build -tags embedcli -o codex-hu
 
 ### 5.2 请求体顶层字段、元数据白名单与工具 Schema 15 键结构归一化
 
-- **顶层字段白名单与顺序**：按 `codex-api/src/common.rs` `ResponsesApiRequest` / `ResponseCreateWsRequest` 字段声明顺序输出；强制 `store: false`、`stream: true`，`prompt_cache_key` 覆写为加盐 `simstate` `session_id`；无条件剥离顶层 `instructions`、`background`（绝不输出 `"background": false`）、`temperature`、`top_p`、`max_output_tokens`、`truncation`、`user`、`metadata`、`safety_identifier`、`access_programs`、`request_country`、`conversation`、`conversation_id` 及 `"cache_control"` / `"prompt_cache_breakpoint"`。`include` 默认固定 `["reasoning.encrypted_content"]`（仅入站显式请求 `"output.encrypted_content"` 时保留该第 2 项），其余未知值一律过滤。`"web_search_call.results"` 与 `"web_search_call.action.sources"` 官方 CLI 不会发送，只在客户 `include` 显式写了该值、且出站请求顶层 `tools` 仍带托管 `web_search` 工具时逐个放行，HTTP 与 WebSocket 相同；历史回放的 `web_search_call` 一律去掉 `results` 与 `action.sources`（官方 `ResponseItem::WebSearchCall` 没有这两个字段）。`Responses Lite` 请求会去掉托管 `web_search`，因此不放行。
-- **推理摘要与 `stream_options`**：`reasoning.summary` 有值（含 Hub 补的 `auto`）而客户没传该字段（或为 `null`）时，默认补 `{"reasoning_summary_delivery":"sequential_cutoff"}`。例外只适用于原生 Responses 客户端（`X-Codex-Hub-Client-Protocol` 为 `openai.responses` 或 `openai.responses_ws`；没有这个头的直连请求沿用现有规则，按 `openai.responses` 处理）：客户在 `reasoning` 里显式写了有效的 `summary`（`auto` / `concise` / `detailed`），且请求没有官方 Codex 标记（`isOfficialCodexSender` 与 `x-codex-turn-metadata`）时不补，否则上游不返回摘要；这与官方关闭 `features.concurrent_reasoning_summaries` 后的形态一致。从 chat、messages、Gemini 等协议转换来的请求，摘要是转换器写的，不是客户要的，仍然补。HTTP 与 WebSocket 规则相同。客户可能回传的上游内容不算官方标记：`x-codex-turn-state` 请求头（Hub 会把它返回给客户；WebSocket 帧里的值来自客户或上游握手）、`previous_response_id`、历史开头的 assistant 消息、带 `encrypted_content` 的项和 compaction 类项；因此不得改用 `isOfficialCodexTrack1` 判断。实际执行了网页搜索的那一轮，上游不返回 `reasoning` 项，所以没有摘要。
+- **顶层字段白名单与顺序**：按 `codex-api/src/common.rs` `ResponsesApiRequest` / `ResponseCreateWsRequest` 字段声明顺序输出；强制 `store: false`、`stream: true`，`prompt_cache_key` 覆写为加盐 `simstate` `session_id`；无条件剥离顶层 `instructions`、`background`（绝不输出 `"background": false`）、`temperature`、`top_p`、`max_output_tokens`、`truncation`、`user`、`metadata`、`safety_identifier`、`access_programs`、`request_country`、`conversation`、`conversation_id` 及 `"cache_control"` / `"prompt_cache_breakpoint"`。`include` 默认固定 `["reasoning.encrypted_content"]`（仅入站显式请求 `"output.encrypted_content"` 时保留该第 2 项），除下一条的两个搜索结果值外，其余值一律过滤。
+- **`include` 里的搜索结果**：
+  - `"web_search_call.results"` 与 `"web_search_call.action.sources"` 只在客户 `include` 显式写了该值、且出站请求顶层 `tools` 仍带托管 `web_search` 工具时逐个放行，HTTP 与 WebSocket 相同。`Responses Lite` 请求会去掉托管 `web_search`，因此不放行。
+  - `web_search_<日期>`（如 `web_search_2025_08_26`）有意原样转发，不算托管搜索，也不放行搜索 `include`；客户要拿搜索结果请用 `web_search`。
+  - 历史回放的 `web_search_call` 一律去掉 `results` 与 `action.sources`（官方 `ResponseItem::WebSearchCall` 没有这两个字段）。
+  - **不得改成原样透传**：官方客户端从不发送其他值，每多放行一个就多一处可识别的差异，所以只在客户显式请求时放行确有需要的值。
+- **推理摘要与 `stream_options`**：
+  - 默认：`reasoning.summary` 有值（含 Hub 补的 `auto`）而客户没传 `stream_options`（或为 `null`）时，补 `{"reasoning_summary_delivery":"sequential_cutoff"}`。
+  - 例外：客户请求里的 `reasoning.summary` 是有效值（`auto` / `concise` / `detailed`），且不是官方请求时，不补。这与官方关闭 `features.concurrent_reasoning_summaries` 后的形态一致。例外不区分客户端协议，HTTP 与 WebSocket 相同；从 Chat、Messages、Gemini 转换来的请求同样适用：`summary: "auto"` 由核心的协议转换器按客户的思考或 effort 参数写入（`next/sdk/irconv/canon/req_responses.go`）。只更新了 `codex-hub`、核心还没到 0.3.37 时，客户端关了思考、没要求返回思考或要求不返回，但带了思考或 effort 类参数，转换器也会写，所以可能收到思考内容（四种情况见 `CHANGELOG.md`）；核心 0.3.37 起由协议转换器修正。
+  - “官方请求”的判断（`isOfficialCodexSender`）见 §5.3。第三方把官方基座指令照抄进顶层 `instructions` 时按官方处理，显式要摘要需要自己传 `"stream_options": {}`。
+  - 实测依据（2027-01-01，HTTP，`effort: medium`、`summary: detailed`、不带工具）：带 `sequential_cutoff` 的 3 条（`gpt-6.2-astra` 2 条、`gpt-6.2-sol` 1 条）有 `reasoning` 项但 `summary` 为空；不带的 3 条（模型分布相同）都返回了摘要。样本少，不能当成上游的固定规则。
+  - 实测执行了网页搜索的那一轮没有返回 `reasoning` 项，也就没有摘要：同日 15 条全部如此（`gpt-6.2-astra` 11 条、`gpt-6.2-sol` 3 条、`gpt-6.3-astra` 1 条，含不带 `sequential_cutoff` 的）；带搜索工具但没有触发搜索的 1 条正常返回摘要。
 - **`client_metadata` 与 `x-codex-turn-metadata` 重建**：丢弃未知 `client_metadata` 键（HTTP 自动过滤 `ws_request_header_*` / `x-codex-ws-*`），由 `sub2api-codex-cli` 在出站前按 Rust `HashMap` 随机键序序列化；`mergeTurnMetadataMap` 按 `knownTurnMetadataKeys` 重建加盐身份与血缘 ID，无加盐父线程时 `delete(m, "parent_thread_id")`，无 `forked_from_thread_id` 时将 `fork` 类 `history_initialization` 回退为 `"new"`，剥离本地路径后**整键省略 `workspaces`**（不输出 `"workspaces":{}`），按账号 OS 对齐 `sandbox` / `sandbox_mode`，单调钳制 `turn_started_at_unix_ms >= UUIDv7(turn_id/thread_id)`，非 subagent 收敛 `agent_name = "/root"`，按账号有效遥测状态强制写 `analytics_enabled`。`turn` 请求体（非请求头/预热/压缩/记忆/生图）写入 `CallerScope` 隔离的步级 `sampling_request_id` 与同轮已校验 `predecessor_response_ids`（超 `8096` 字节上限时依次先裁 `predecessor_response_ids` 再裁 `sampling_request_id`）。
 - **模型推理/详略度与 `codex_output_schema`**：`reasoning.effort`（`gpt-6.3*` 支持 `"none"` 且 `"persistent" -> "disabled"`；不支持 `"minimal"`/`"none"` 的 RLite 模型钳制为 `"low"`，缺省按 `models.json` 默认档位并补 `"summary": "auto"`）与 `text.verbosity` 按模型能力表归一化，未知新模型默认继承 `gpt-6.3-astra` 能力集。结构化输出 `text.format.schema`（`codex_output_schema`）完整保留全部 JSON Schema 关键字与客户端显式布尔 `strict`（`json_object` 转换置 `strict: false`）。
 - **工具 `JsonSchema` 15 键结构归一化 vs 零正文篡改**：**严禁篡改工具 `name`、工具与属性 `description` 原文、`enum` 字面量及 Track 2 `function_call.arguments` / `function_call_output.output` 正文**；同时无条件按 `codex-rs/tools/src/json_schema/types.rs` 15 键白名单做结构归一化（强制 `strict: false`、省略 `defer_loading: false`、`const` 折叠为单元素 `enum`、推断缺失 `type`、空 `object` 补 `"properties": {}`、空 `array` 补 `"items": {"type":"string"}`、元组 `items: [...]` 折叠为 `{"anyOf": [...]}`、裁剪 `$schema`/`title`/`default`/`format`/`examples`/`maxItems`/`unevaluatedProperties` 等扩展键与不可达 `$defs`/`definitions`），并将非 OpenAI 格式 `call_id`（如 `toolu_*`）按 `CallerScope` 确定性映射为 `call_<24hex>`、为工具输出稳定生成加盐 `fco_<uuidv7>` / `ctco_<uuidv7>` 等线级 ID。显式携带托管 `web_search` 或对象形态 `tool_choice` 时跳过 Auto-RLite 保留顶层 `tools`。
 
 ### 5.3 双轨出口（Track 1 官方客户端 vs Track 2 `isolated_dynamic_tools`）
 
-| 维度 | Track 1：官方 Codex 客户端（CLI / Desktop / App-Server） | Track 2：全部非官方 / 第三方 API 请求（`isolated_dynamic_tools`） |
+**原则：真官方请求用官方形式（Track 1），其余一律按第三方处理（Track 2）。** 布局、环境信息处理、是否补 `sequential_cutoff`（§5.2）用同一个判断 `isOfficialCodexSender`，满足任一条即为官方请求：
+
+- 带 `x-codex-turn-metadata`（请求头或 `client_metadata`）；
+- 带官方 `originator`，或请求头、`client_metadata` 里有其他官方标记（`x-codex-window-id`、`x-codex-installation-id`、`x-codex-guardian`、`x-openai-subagent`、`x-openai-memgen-request`）；
+- 顶层 `instructions` 以官方基座指令开头（`isOfficialCodexBaseInstructions`），用来认出只靠 `originator` 表明身份的旧版官方客户端，因为插件不把 `originator` 传给 Hub。只认四种开头：`You are Codex`、`You are a coding agent running in the Codex`，以及 GPT-5.1、GPT-5.2 的 `You are GPT-5.x running in the Codex CLI, a terminal-based coding assistant.`；新增开头须有官方仓库原文依据；
+- 探测请求。guardian、记忆请求不另设条件，它们总带上面的标记。
+
+说明：
+
+- **不算官方标记的内容**：`x-codex-turn-state`（请求头和 `client_metadata` 里都一样，客户可能把它传回来，上游握手返回时 Hub 也会把它写进首帧的 `client_metadata`）、`previous_response_id`、WebSocket 预热，以及 `input` 里的任何内容（压缩项、`encrypted_content`、照抄的官方提示词）。第三方请求带这些时仍走 Track 2。
+- **第三方系统提示词的位置**：没有顶层 `instructions` 时，`system` 消息是 `input` 第一条才提升为 `model.base_instructions`；带完整历史的请求满足这个条件时，与首轮形式一致。前面还有其他条目（包括 `additional_tools`）时，它留在原位，只把角色改为 `developer`。
+- **第三方 `input` 开头的 `developer` 消息一律不提升**，即使内容像官方指令。客户自己已标 `model.base_instructions`、内容又以官方基座指令开头的，标记保留。
+- **官方请求同时有两处官方基座指令时**：顶层 `instructions` 作为基座指令发送；`input` 里那条如果客户端已标 `model.base_instructions`，标记保留。
+- **续接帧例外**：带 `previous_response_id` 的 WebSocket 续接帧只含增量，第一条是 `system` 消息时不提升为 `model.base_instructions`，只把角色改为 `developer`。
+- **已知差别**：客户在续接帧里重复传 `tools` 或 `instructions` 时，Hub 会再加一条 `additional_tools` 或基座指令，官方客户端不会重发。这是原有行为，没有改。
+- **旧版官方客户端**：没有头和元数据标识、顶层 `instructions` 又不是官方基座指令的（例如用了自定义指令），按第三方处理。官方 0.180.0 每个请求都带标识，不受影响。
+- **第三方照抄官方基座指令**：放进顶层 `instructions` 时按官方处理，走 Track 1 的布局，环境信息里的日期、时区等会被统一；路径和其他文字不动。
+- **本地路径原样发给上游，官方请求也一样**（2027-01-01 用户决定）：消息和工具输出里 `<image>`、`<audio>` 标签的 `path`，以及 `<permissions instructions>` 里的 `The writable root(s)...` 句子都不删除。理由是与官方客户端发出的内容一致，模型也需要知道文件位置和可写目录。代价是多人共用一个账号时，上游会看到各人的真实路径。元数据里的 `workspaces` 仍整键省略（§5.2）。
+
+| 维度 | Track 1：官方请求（CLI / Desktop / App-Server） | Track 2：其余全部请求（`isolated_dynamic_tools`） |
 |---|---|---|
-| 识别条件（`isOfficialCodexTrack1`） | 入站带 `x-codex-turn-metadata`、官方 `Originator` / `x-codex-*` / `x-openai-*` 头，或请求体含官方基座指令、前导 `<permissions instructions>` / `<environment_context>`、原生项（`additional_tools`、`context_compaction`、`compaction`、`compaction_summary`、`agent_message`）、`internal_chat_message_metadata_passthrough` 或 `encrypted_content`（已运行 `isolated_dynamic_tools` 的官方 App-Server 请求归入本轨，绝不二次包裹） | 其余全部入站请求（对齐官方 App-Server `isolated_dynamic_tools: true`：`SessionIsolation::Explicit` + `ExplicitSessionInstructions` + `ToolPolicy { dynamic_tools_only: true }`，`BaseInstructionsProvenance::Custom`） |
-| 工具布局 | 原样保留官方 `input` 消息结构与工具布局（工具 Schema 仍按 `0.180.0` 15 键规范校验） | 携带外部工具且满足 Auto-RLite 条件时剥离顶层 `tools`，在 `input[0]` 生成 `additional_tools`（`at_<UUIDv5(thread,tools)>`，`functions` 命名空间，`parallel_tool_calls: false`）；无工具时两者一并省略 |
-| 基座指令（`model.base_instructions`） | 顶层 `instructions` 或 `input[]` 前导 `developer`/`system` 若带官方基座指令，归一化为无 `turn_id` / 无 `create_time` 的 `msg_<UUIDv5(thread,text)>` `model.base_instructions` | 紧随 `additional_tools` 之后（无工具时位于 `input[0]`）：将非空顶层 `instructions`（或缺省/为空时的首条纯文本 `role: "system"` 首段，同条剩余非空段转为 `"generic.developer_instructions"` `developer`）100% 原文零改动封装为 `msg_<UUIDv5(thread,text)>` `model.base_instructions`（RLite 带 `provenance: {"type":"harness","hook":false}`，无 `turn_id`/`create_time`）；均为空或缺失时**直接省略该条目** |
-| 上下文与正文处理 | 保本地工具可用精准脱敏：① `<environment_context>` 保留 `<cwd>`/`<shell>`/`<filesystem>`，剥离 `<shell_version>`，归一化 UTC `YYYY-MM-DD` `<current_date>` 与 `<timezone>Etc/UTC</timezone>`；② 无视同/跨 OS 全量剥离代码块外 `<permissions instructions>` 中的 `The writable root(s)...` 句子；③ 剥离用户消息与工具输出（含 `view_image` JSON 转义 `\u003cimage`/`\u003caudio`）中的本地 `path="..."`；④ 加盐条目 `id` 与 `passthrough` 并钳制时间戳 | **零合成提示词注入**（绝不注入 `"You are Codex..."`、`<permissions instructions>`、`<environment_context>`、`AGENTS.md`）、**零第三方品牌词表/正则替换**；后续 `developer`/`system`（仅角色名转为 `"developer"`）、`user`、`assistant`、`function_call`、`function_call_output` 正文与代码 diff 100% 字节级原样保留；辅助标题/分类请求由 Agent 无关的 `isAuxiliaryHelperCall` 借用 `CallerScope` 隔离的 `HelperTurn` |
+| 识别条件（`isOfficialCodexSender`） | 满足上面任一条（已运行 `isolated_dynamic_tools` 的官方 App-Server 请求归入本轨，绝不二次包裹） | 其余全部入站请求（对齐官方 App-Server `isolated_dynamic_tools: true`：`SessionIsolation::Explicit` + `ExplicitSessionInstructions` + `ToolPolicy { dynamic_tools_only: true }`，`BaseInstructionsProvenance::Custom`） |
+| 工具布局 | 保留官方 `input` 消息结构；`input` 已带 `additional_tools` 时原样保留其位置，仍用顶层 `tools` 的旧版请求按右栏同样的 Auto-RLite 条件处理（工具 Schema 仍按 `0.180.0` 15 键规范校验） | 携带外部工具且满足 Auto-RLite 条件时剥离顶层 `tools`，在 `input[0]` 生成 `additional_tools`（`at_<UUIDv5(thread,tools)>`，`functions` 命名空间，`parallel_tool_calls: false`）；无工具时两者一并省略 |
+| 基座指令（`model.base_instructions`） | 非空顶层 `instructions`；没有时，为 `input` 最前（或紧随 `additional_tools`）以官方基座指令开头的 `developer`/`system` 消息。归一化为无 `turn_id` / 无 `create_time` 的 `msg_<UUIDv5(thread,text)>` `model.base_instructions` | 紧随 `additional_tools` 之后（无工具时位于 `input[0]`）：将非空顶层 `instructions`（或缺省/为空时的首条纯文本 `role: "system"` 首段，续接帧除外；同条剩余非空段转为 `"generic.developer_instructions"` `developer`）100% 原文零改动封装为 `msg_<UUIDv5(thread,text)>` `model.base_instructions`（RLite 带 `provenance: {"type":"harness","hook":false}`，无 `turn_id`/`create_time`）；均为空或缺失时**直接省略该条目** |
+| 上下文与正文处理 | 只统一 user 消息里 `<environment_context>` 的环境信息：日期改为 UTC `YYYY-MM-DD` `<current_date>`，时区改为 `<timezone>Etc/UTC</timezone>`，去掉 `<shell_version>` 和非官方子标签，保留 `<cwd>`/`<shell>`/`<filesystem>` 等官方子标签。始终执行，与遥测开关无关。**本地路径一律不删**（见上文）。条目 `id` 与 `passthrough` 照常加盐并钳制时间戳 | **零合成提示词注入**（绝不注入 `"You are Codex..."`、`<permissions instructions>`、`<environment_context>`、`AGENTS.md`）、**零第三方品牌词表/正则替换**；后续 `developer`/`system`（仅角色名转为 `"developer"`）、`user`、`assistant`、`function_call`、`function_call_output` 正文与代码 diff 100% 字节级原样保留；辅助标题/分类请求由 Agent 无关的 `isAuxiliaryHelperCall` 借用 `CallerScope` 隔离的 `HelperTurn` |
 
 ### 5.4 `service_tier` 官方模型目录校验
 
@@ -199,6 +237,7 @@ cd ../hubs/codex && GOWORK=off CGO_ENABLED=0 go build -tags embedcli -o codex-hu
 - **有界双槽位池（`simstate`）**：
   - **`SessionSlotPool`**（`session_pool_size` 默认 `4`，范围 `0..64`；`session_ttl_minutes` 默认 `240` 分钟空闲 TTL、`3×` 硬上限）：绑定会话命中滑动续期，工具调用间隙保留 45s `InFlightUntilMs` 软租约；并发合成首轮撞在途槽位触发 `CollisionForked` 隔离，满槽在途溢出采用粘性借槽且不抢占活跃流、不延长原槽寿命，槽位跨租户轮换时签发全新 UUIDv7 `thread-id`（探测专用 `ProbeThreadID`）。池化改写同步重算 `at_<uuidv5>`、`msg_<uuidv5>` 及客户端条目单调时间戳。
   - **`RootTurnPool`**（`turn_pool_size` 默认 `5`，范围 `0..128`；`turn_ttl_minutes` 默认 `10` 分钟**固定窗口**）：WS `prewarm`（`generate: false`，`turn_id: ""`）与 `memory` 豁免占槽；窗口配额内真实根用户轮次输出 `root_turn_id == turn_id`，超额才借用活跃根槽（`turn_id != root_turn_id` 且不覆盖原租户 `LastTurnID`、不延长固定窗口到期时间），保证 `Root -> Child -> Grandchild` 的 `parent_turn_id` 精确闭合。
+- **已知限制**：部分第三方 WebSocket 对话的 `prompt_cache_key` 与 `session-id` 可能不一致，一个对话可能多占会话槽；官方客户端不受影响。
 - **RFC 6265 Cookie 罐与 `x-codex-turn-state` 单轮边界**：Cookie 罐在 `kvstore` 采用 `AlwaysRevalidate` 每请求直读 Valkey，收到非 2xx、WS 握手被拒或流内 `error`/`response.failed` 时立即剔除负载均衡粘性 Cookie（`__oailb`、`__cflb`）并保留 Cloudflare 盾 Cookie（`__cf_bm`、`cf_clearance`）。`x-codex-turn-state` 严格限同一用户轮次（同一 `active_user_turn_anchor`）工具续步/重试回放：Go `context_inject.go` 与 Rust `turn_anchor.rs` 同步跳过全部 13 类官方合成上下文块（含 `<environment_context>`、`<{current_}time_reminder>`、`<current_time_unavailable>`、`<permissions instructions>`、`<collaboration_mode>`、`<turn_aborted>`、`<skill{s_instructions}>`、`<subagent_notification>`、`<user_shell_command>`、`<budget_reminder>`、`<rollout_budget>`、`<context_window{_reminder}>` 及 `AGENTS.md` `<INSTRUCTIONS>`）；一旦用户锚点推进或预初始化首轮被拒（`DiscardRefusedTurn`），即刻清空并屏蔽旧 `x-codex-turn-state`。
 - **`ThreadReasoningCache`（`64` 条 / `48 KiB`）与 Flake `rs_*` 核验修复**：`thr:rs:<acct>:<logical>` 按消息文本哈希与工具 `call_id` 缓存最多 64 条、总计 `<= 48 KiB` 的推理密文（单条超 `8 KiB` 自动清空 `summary` 为 `[]`）及最多 128 条 `enc_hash -> rs_id` 绑定，为剥离了签名的转换协议无损回填推理上下文。回放校验两层把关：① `IsValidOpenAIReasoningID` 校验真实 50 位小写 hex OpenAI Flake `rs_*` 结构（偏移第 8 字节版本 `01` + 大端秒级时间戳），直接剥离伪造 ID；② `enc_hash` 命中当前线程缓存时保留或原地修复错配的真实 `rs_*`，未知跨渠道/跨号密文剥离外层 `id` 交由上游在 `store: false` 下从 Fernet 密文内嵌 `item_id` 水合。
 - **同号 0ms 密文归属环与 `encrypted_rectify_enabled` 整流开关（默认 `true`）**：

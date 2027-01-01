@@ -1,7 +1,6 @@
 package wiredisguise
 
 import (
-	"cmp"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -142,14 +141,13 @@ func rewriteOneInputObject(
 	effTurnID string,
 	ids TurnIdentity,
 	scrubNowMs int64,
-	track1Official, allowCustomBase, responsesLite, emulateClient bool,
+	scrubEnvContext, allowCustomBase, responsesLite, emulateClient bool,
 	profile ModelProfile,
 	mappableCallIDs map[string]bool,
 ) []byte {
 	workSlice := elemSlice
-	if track1Official {
-		runtimeOS := runtimeOSForSandbox(cmp.Or(ids.ExplicitSandbox, ids.effectiveSandbox()))
-		workSlice = scrubTrack1InputObject(elemSlice, scrubNowMs, runtimeOS)
+	if scrubEnvContext {
+		workSlice = scrubMessageEnvContext(elemSlice, scrubNowMs)
 	}
 	var dropItem bool
 	edited, err := jsonedit.Edit(workSlice, func(sub *jsonedit.Doc) {

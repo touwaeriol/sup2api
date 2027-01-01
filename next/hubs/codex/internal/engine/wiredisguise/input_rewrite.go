@@ -180,12 +180,11 @@ func isDeveloperOrSystemItem(item gjson.Result) bool {
 	return role == "developer" || role == "system"
 }
 
-func normalizeLeadOfficialBaseItem(elem gjson.Result, threadID, runtimeOS string, responsesLite bool) []byte {
+func normalizeLeadOfficialBaseItem(elem gjson.Result, threadID string, responsesLite bool) []byte {
 	baseText, ok := extractSingleOfficialBaseText(elem)
 	if !ok {
 		return nil
 	}
-	baseText = scrubForeignPermissionsWritableRoots(baseText, runtimeOS)
 	return buildBaseInstructionsItem(threadID, baseText, responsesLite)
 }
 
@@ -199,23 +198,22 @@ func rewriteAndBuildFinalInput(
 	profile ModelProfile,
 ) []byte {
 	scrubNowMs := ids.NowMs
-	runtimeOS := runtimeOSForSandbox(cmp.Or(ids.ExplicitSandbox, ids.effectiveSandbox()))
 	leadAll := collectNonEmptyItems(atItem, slots.slot1Base, slots.slot2Dev)
 	switch {
 	case !input.Exists() || input.Type == gjson.Null:
 		return joinJSONArray(leadAll)
 	case input.Type == gjson.String:
-		return rewriteStringInput(src, input, leadAll, ids, scrubNowMs, slots.track1Official, prewarm, responsesLite)
+		return rewriteStringInput(src, input, leadAll, ids, scrubNowMs, slots.official, prewarm, responsesLite)
 	case input.IsObject():
-		return rewriteSingleObjectInput(src, input, atItem, slots, leadAll, ids, scrubNowMs, runtimeOS, prewarm, responsesLite, emulateClient, profile)
+		return rewriteSingleObjectInput(src, input, atItem, slots, leadAll, ids, scrubNowMs, prewarm, responsesLite, emulateClient, profile)
 	case input.IsArray():
-		return rewriteArrayInput(src, input, atItem, slots, ids, scrubNowMs, runtimeOS, prewarm, responsesLite, emulateClient, profile)
+		return rewriteArrayInput(src, input, atItem, slots, ids, scrubNowMs, prewarm, responsesLite, emulateClient, profile)
 	default:
 		return sliceOfResult(src, input)
 	}
 }
 
-func rewriteStringInput(src []byte, input gjson.Result, leadItems [][]byte, ids TurnIdentity, scrubNowMs int64, track1Official, prewarm, responsesLite bool) []byte {
+func rewriteStringInput(src []byte, input gjson.Result, leadItems [][]byte, ids TurnIdentity, scrubNowMs int64, scrubEnvContext, prewarm, responsesLite bool) []byte {
 	firstTurnID := ids.TurnID
 	if prewarm {
 		firstTurnID = ""
@@ -225,8 +223,8 @@ func rewriteStringInput(src []byte, input gjson.Result, leadItems [][]byte, ids 
 		return joinJSONArray(leadItems)
 	}
 	cleanedText := input.Str
-	if track1Official {
-		cleanedText = scrubTrack1UserText(input.Str, scrubNowMs)
+	if scrubEnvContext {
+		cleanedText = scrubEnvironmentContextBlocks(input.Str, scrubNowMs)
 		if cleanedText != input.Str {
 			rawStrLiteral = marshalJSONNoEscape(cleanedText)
 		}
@@ -245,7 +243,6 @@ func rewriteSingleObjectInput(
 	leadAll [][]byte,
 	ids TurnIdentity,
 	scrubNowMs int64,
-	runtimeOS string,
 	prewarm, responsesLite, emulateClient bool,
 	profile ModelProfile,
 ) []byte {
@@ -253,7 +250,7 @@ func rewriteSingleObjectInput(
 		return joinJSONArray(leadAll)
 	}
 	if slots.normalizeLeadBaseAt == 0 {
-		if baseItem := normalizeLeadOfficialBaseItem(input, ids.ThreadID, runtimeOS, responsesLite); len(baseItem) > 0 {
+		if baseItem := normalizeLeadOfficialBaseItem(input, ids.ThreadID, responsesLite); len(baseItem) > 0 {
 			return joinJSONArray(collectNonEmptyItems(atItem, baseItem))
 		}
 	}
@@ -265,8 +262,8 @@ func rewriteSingleObjectInput(
 		firstTurnID = ""
 	}
 	mappableCallIDs := collectMappableCallIDs(input, ids.ForceSalted)
-	allowCustomBase := slots.track1Official && len(slots.slot1Base) == 0
-	editedObj := rewriteOneInputObject(sliceOfResult(src, input), 0, firstTurnID, ids, scrubNowMs, slots.track1Official, allowCustomBase, responsesLite, emulateClient, profile, mappableCallIDs)
+	allowCustomBase := slots.official && len(slots.slot1Base) == 0
+	editedObj := rewriteOneInputObject(sliceOfResult(src, input), 0, firstTurnID, ids, scrubNowMs, slots.official, allowCustomBase, responsesLite, emulateClient, profile, mappableCallIDs)
 	if len(atItem) == 0 && isAdditionalToolsItem(input) {
 		return joinJSONArray(collectNonEmptyItems(editedObj, slots.slot1Base, slots.slot2Dev))
 	}
@@ -283,7 +280,6 @@ func rewriteArrayInput(
 	slots preparedPromptSlots,
 	ids TurnIdentity,
 	scrubNowMs int64,
-	runtimeOS string,
 	prewarm, responsesLite, emulateClient bool,
 	profile ModelProfile,
 ) []byte {
@@ -294,7 +290,7 @@ func rewriteArrayInput(
 
 	rewriteAt := func(idx int) []byte {
 		if idx == slots.normalizeLeadBaseAt {
-			if baseItem := normalizeLeadOfficialBaseItem(kept[idx], ids.ThreadID, runtimeOS, responsesLite); len(baseItem) > 0 {
+			if baseItem := normalizeLeadOfficialBaseItem(kept[idx], ids.ThreadID, responsesLite); len(baseItem) > 0 {
 				return baseItem
 			}
 		}
@@ -302,8 +298,8 @@ func rewriteArrayInput(
 		if idx < len(perElemTurnID) {
 			elemTurn = perElemTurnID[idx]
 		}
-		allowCustomBase := slots.track1Official && len(slots.slot1Base) == 0 && (idx == 0 || (idx == 1 && leadHasAT))
-		return rewriteOneInputObject(sliceOfResult(src, kept[idx]), idx, elemTurn, ids, scrubNowMs, slots.track1Official, allowCustomBase, responsesLite, emulateClient, profile, mappableCallIDs)
+		allowCustomBase := slots.official && len(slots.slot1Base) == 0 && (idx == 0 || (idx == 1 && leadHasAT))
+		return rewriteOneInputObject(sliceOfResult(src, kept[idx]), idx, elemTurn, ids, scrubNowMs, slots.official, allowCustomBase, responsesLite, emulateClient, profile, mappableCallIDs)
 	}
 
 	outItems := make([][]byte, 0, len(kept)+3)

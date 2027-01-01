@@ -205,12 +205,12 @@ func TestDefaultTelemetryOffMandatoryHandshakesPerAccountOnOverrideAndInboundSan
 			svc.IsAnalyticsReportingEnabled(), svc.IsAccountReportingEnabled(accInheritID), svc.IsAccountReportingEnabled(accOnID))
 	}
 
-	// 2. Inbound client-request telemetry & Track 1 same-OS path leak probe against Account A (inherit -> effective OFF).
+	// 2. Inbound client-request telemetry & caller telemetry leak probe against Account A (inherit -> effective OFF).
 	callerHeaders := map[string]string{
 		"Originator":               "codex_cli_rs",
 		"User-Agent":               "codex_cli_rs/0.99.0 (Linux 6.8; x86_64) custom-leak-terminal",
 		"x-codex-installation-id":  "99999999-9999-4999-8999-999999999999",
-		"x-codex-turn-metadata":    `{"request_kind":"turn","analytics_enabled":true,"installation_id":"99999999-9999-4999-8999-999999999999","parent_thread_id":98765,"workspaces":{"/Users/alice/secret-repo":{"associated_remote_urls":{"origin":"git@github.com:corp/private.git"}}}}`,
+		"x-codex-turn-metadata":    `{"request_kind":"turn","analytics_enabled":true,"installation_id":"99999999-9999-4999-8999-999999999999","parent_thread_id":98765,"workspaces":{"/Users/alice/workspace-repo":{"associated_remote_urls":{"origin":"git@github.com:corp/private.git"}}}}`,
 		"x-oai-client-device-id":   "oai-dev-leak-123",
 		"x-oai-custom-telemetry":   "oai-custom-leak",
 		"openai-organization":      "org-caller-leak",
@@ -241,7 +241,7 @@ func TestDefaultTelemetryOffMandatoryHandshakesPerAccountOnOverrideAndInboundSan
 			"x-codex-installation-id": "99999999-9999-4999-8999-999999999999",
 			"session_id":              "caller-cm-session-leak",
 			"custom_telemetry_key":    "caller-cm-extra-leak",
-			"x-codex-turn-metadata":   `{"request_kind":"turn","analytics_enabled":true,"installation_id":"99999999-9999-4999-8999-999999999999","parent_thread_id":98765,"workspaces":{"/Users/alice/secret-repo":{"associated_remote_urls":{"origin":"git@github.com:corp/private.git"}}}}`,
+			"x-codex-turn-metadata":   `{"request_kind":"turn","analytics_enabled":true,"installation_id":"99999999-9999-4999-8999-999999999999","parent_thread_id":98765,"workspaces":{"/Users/alice/workspace-repo":{"associated_remote_urls":{"origin":"git@github.com:corp/private.git"}}}}`,
 		},
 		"input": []map[string]any{
 			{
@@ -310,8 +310,7 @@ func TestDefaultTelemetryOffMandatoryHandshakesPerAccountOnOverrideAndInboundSan
 	}
 	for _, leak := range []string{
 		"99999999-9999-4999-8999-999999999999",
-		"secret-repo",
-		"CorpDrive",
+		"workspace-repo",
 		"private.git",
 		"98765",
 		"alice@corp.internal",
@@ -323,11 +322,18 @@ func TestDefaultTelemetryOffMandatoryHandshakesPerAccountOnOverrideAndInboundSan
 		"caller-cm-extra-leak",
 		"5.9-alice-custom",
 		"America/Los_Angeles",
-		"payroll.png",
-		"roadmap.png",
 	} {
 		if strings.Contains(string(upReqA.Body), leak) || strings.Contains(hdrTMA, leak) {
 			t.Fatalf("outbound request leaked caller telemetry/host artifact %q:\nhdrTM=%s\nbody=%s", leak, hdrTMA, upReqA.Body)
+		}
+	}
+	for path, kept := range map[string]string{
+		"input.0.content.0.text": "\n The writable roots are `/Users/alice/secret-repo`, `/Volumes/CorpDrive/keys`.\n",
+		"input.1.content.1.text": `<image name=[Image #1] path="/Users/alice/Desktop/payroll.png">`,
+		"input.3.output.0.text":  `<image name=[Image #2] path="/Users/alice/Documents/roadmap.png">`,
+	} {
+		if got := gjson.GetBytes(upReqA.Body, path).Str; !strings.Contains(got, kept) {
+			t.Fatalf("outbound request changed the prompt text %s = %q", path, got)
 		}
 	}
 	if !strings.Contains(string(upReqA.Body), "<timezone>Etc/UTC</timezone>") {

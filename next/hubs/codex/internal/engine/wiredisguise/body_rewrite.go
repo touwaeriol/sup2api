@@ -126,7 +126,7 @@ func shapeBodyMode(
 
 	canonicalTC := normalizeToolChoice(d, root.Get("tool_choice"))
 	cm := root.Get("client_metadata")
-	tm, tmFromHeader, hasCodexTurnMeta := parseInboundTurnMetadata(cm, inboundHeaders)
+	tm, _, hasCodexTurnMeta := parseInboundTurnMetadata(cm, inboundHeaders)
 	subHint := NormalizeSubagentHeader(firstNonEmpty(cm.Get("x-openai-subagent").Str, codexprim.LookupHeaderCI(inboundHeaders, "x-openai-subagent")))
 	earlyGuardian := detectGuardian(cm, tm, inboundHeaders, subHint)
 	serviceTier, err := ResolveServiceTier(root.Get("service_tier"), model, profile, earlyGuardian || env.IsGuardian)
@@ -145,18 +145,14 @@ func shapeBodyMode(
 	ws := env.WebSocket
 	prewarm := ws && root.Get("generate").Type == gjson.False
 	inField := root.Get("input")
-	prelimGuard, prelimMemgen, prelimKind := resolveBodyPreliminaryFlags(root, tm, tmFromHeader, inboundHeaders, env, earlyGuardian, prewarm)
-	slots := preparePromptSlots(
-		d, body, root, cm, inField, inboundHeaders, env, ids,
-		prewarm, prelimGuard, prelimMemgen, hasCodexTurnMeta, prelimKind,
-		isRLite, profile.SupportsReasoningEffortUpdates,
-	)
+	official := isOfficialCodexSender(root, cm, inboundHeaders, env)
+	slots := preparePromptSlots(d, body, root, inField, env, ids, official, prewarm, isRLite, profile.SupportsReasoningEffortUpdates)
 	mergedMeta := mergeClientMetadata(cm, inboundHeaders, ids, model, reasoningEffort, isRLite, nowMs, ws, prewarm)
 	if mergedMeta.IsGuardian {
 		d.Delete("service_tier")
 		serviceTier = ""
 	}
-	addDelivery := env.PopulateDefaults && !wantsPlainReasoningSummary(root, inboundHeaders, env, profile)
+	addDelivery := env.PopulateDefaults && (official || !asksForReasoningSummary(root))
 	stripAndApplyTransportFields(d, root, ws, env.EmulateClient, addDelivery, reasoningSummary)
 
 	finalInput := rewriteAndBuildFinalInput(body, inField, atItem, slots, ids, prewarm, isRLite, env.EmulateClient, profile)
@@ -217,19 +213,6 @@ func buildShapedBodyInfo(
 			ToolExposures:        exposures,
 		},
 	}
-}
-
-func resolveBodyPreliminaryFlags(
-	root, tm gjson.Result, tmFromHeader bool, inboundHeaders map[string]string,
-	env InboundEnvelope, earlyGuardian, prewarm bool,
-) (isGuardian, memgen bool, reqKind string) {
-	isGuardian = earlyGuardian || env.IsGuardian
-	memgen = env.MemgenRequest || isMemgenTurnRequest(root, inboundHeaders, tm)
-	rawRK := strings.TrimSpace(tm.Get("request_kind").Str)
-	if tmFromHeader && !prewarm && strings.EqualFold(rawRK, "prewarm") {
-		rawRK = ""
-	}
-	return isGuardian, memgen, resolvePreliminaryRequestKind(prewarm, memgen, cmp.Or(env.RequestKind, rawRK))
 }
 
 func shapeToolsAndRLite(

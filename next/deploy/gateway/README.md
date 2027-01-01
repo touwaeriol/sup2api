@@ -26,9 +26,9 @@ docker build -f deploy/gateway/Dockerfile --build-arg VERSION=X.Y.Z -t sup2api-g
 
 | 服务 | 上游传输 / 子进程 | 镜像 | 只导出二进制时加 |
 |---|---|---|---|
-| `codex-hub` | 内嵌 `sub2api-codex-cli`（仅 `linux/amd64`） | `docker build -f next/hubs/codex/Dockerfile next/ -t codex-hub:latest` | `--target codex-hub-bin --output type=local,dest=<目录>` |
-| `grok-hub` | 内嵌 `sub2api-grok-cli`（仅 `linux/amd64`） | `docker build -f next/hubs/grok/Dockerfile next/ -t grok-hub:latest` | `--target grok-hub-bin --output type=local,dest=<目录>` |
-| `antigravity-hub` | 镜像内置官方 `/usr/local/bin/agy` 子进程 | `docker build -f next/hubs/antigravity/Dockerfile next/ -t antigravity-hub:latest` | `--target antigravity-hub-bin --output type=local,dest=<目录>`（仅导出 Go 服务二进制，宿主机需另装官方 `agy`） |
+| `codex-hub` | 内嵌 `sub2api-codex-cli`（仅 `linux/amd64`） | `docker build --build-arg REVISION=$(git rev-parse HEAD) -f next/hubs/codex/Dockerfile next/ -t codex-hub:latest` | `--target codex-hub-bin --output type=local,dest=<目录>` |
+| `grok-hub` | 内嵌 `sub2api-grok-cli`（仅 `linux/amd64`） | `docker build --build-arg REVISION=$(git rev-parse HEAD) -f next/hubs/grok/Dockerfile next/ -t grok-hub:latest` | `--target grok-hub-bin --output type=local,dest=<目录>` |
+| `antigravity-hub` | 镜像内置官方 `/usr/local/bin/agy` 子进程 | `docker build --build-arg REVISION=$(git rev-parse HEAD) -f next/hubs/antigravity/Dockerfile next/ -t antigravity-hub:latest` | `--target antigravity-hub-bin --output type=local,dest=<目录>`（仅导出 Go 服务二进制，宿主机需另装官方 `agy`） |
 
 `sub2api-codex-cli` 在 Linux 下从源码静态编译 OpenSSL，没有缓存时构建较久（`PLUGIN-CODEX.md` 第 2.1 节）。`sub2api-grok-cli` 用纯 `rustls`，只动态链接 glibc；两者的构建镜像都是 Debian bookworm，导出的二进制要求宿主机 glibc 不低于 2.36。`grok-hub` 与 `antigravity-hub` 的环境变量、部署与升级顺序分别见 `PLUGIN-GROK-BUILD.md` 第 2、4 节与 `PLUGIN-ANTIGRAVITY.md`（CONTRACTS §179–§181）：**先部署并配置好对应的独立 Hub，再在插件设置中填入地址与管理密钥**。
 

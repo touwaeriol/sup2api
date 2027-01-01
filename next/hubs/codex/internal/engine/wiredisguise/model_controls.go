@@ -2,8 +2,6 @@ package wiredisguise
 
 import (
 	"cmp"
-	"maps"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -190,38 +188,13 @@ func resolveReasoningObjectSummary(sm gjson.Result, effectiveEffort string, hasC
 	return "", false
 }
 
-// wantsPlainReasoningSummary reports whether a native Responses client without official Codex markers asked for a
-// valid reasoning.summary. The upstream returns no summary under sequential_cutoff, so none is added for it; this is
-// the wire shape of official codex-rs with features.concurrent_reasoning_summaries=false. In requests converted from
-// another protocol (or an unknown one) the converter wrote the summary, not the client.
-func wantsPlainReasoningSummary(root gjson.Result, inboundHeaders map[string]string, env InboundEnvelope, profile ModelProfile) bool {
-	if env.ClientProtocol != ProtocolResponses && env.ClientProtocol != ProtocolResponsesWS {
-		return false
-	}
-	_, omitted, valid := normalizeReasoningSummaryValue(root.Get("reasoning.summary").Str)
-	return valid && !omitted && !env.HasCodexTurnMetadata && !isOfficialCodexSender(root, inboundHeaders, profile)
-}
-
-// isOfficialCodexSender looks for what only an official client puts into a request. Unlike isOfficialCodexTrack1 it
-// ignores what any client may hand back from an earlier answer: previous_response_id, the x-codex-turn-state header
-// and output items at the head of a trimmed history.
-func isOfficialCodexSender(root gjson.Result, inboundHeaders map[string]string, profile ModelProfile) bool {
-	headers := maps.Clone(inboundHeaders)
-	maps.DeleteFunc(headers, func(name, _ string) bool { return strings.EqualFold(name, "x-codex-turn-state") })
-	if hasOfficialCodexHeaderMarkers(root.Get("client_metadata"), headers) || isOfficialCodexBaseInstructions(root.Get("instructions").Str) {
-		return true
-	}
-	input := root.Get("input")
-	if input.Type == gjson.String {
-		return startsWithOfficialPrefixBlock(input.Str)
-	}
-	items, _ := filterConfigurationUpdates(input.Array(), profile.SupportsReasoningEffortUpdates)
-	return leadingItemsHaveOfficialMarkers(slices.DeleteFunc(items, isReturnedOutputItem))
-}
-
-func isReturnedOutputItem(item gjson.Result) bool {
-	return item.Get("role").Str == "assistant" || item.Get("encrypted_content").Exists() ||
-		isCompactionReplayItemType(strings.TrimSpace(item.Get("type").Str))
+// asksForReasoningSummary reports whether the inbound request itself carries a valid reasoning.summary; the one the Hub
+// fills in does not count. Such a request gets no sequential_cutoff unless an official client sent it: in our tests the
+// upstream returned no summary with it. This is the wire shape of official codex-rs with
+// features.concurrent_reasoning_summaries=false.
+func asksForReasoningSummary(root gjson.Result) bool {
+	_, _, valid := normalizeReasoningSummaryValue(root.Get("reasoning.summary").Str)
+	return valid
 }
 
 func applyStreamOptions(d *jsonedit.Doc, root gjson.Result, emulateClient, addDelivery bool, reasoningSummary string) {

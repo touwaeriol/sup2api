@@ -88,7 +88,7 @@ func run[C Config](proc *httpapi.Process, h Hub[C], cfg C, log *slog.Logger) err
 		Addr:        rt.cfg.ListenAddr,
 		Handler:     httpapi.LimitInflightBodies(service.Handler, rt.cfg),
 		Logger:      log,
-		LogAttrs:    append([]any{"schema", rt.cfg.DBSchema}, service.LogAttrs...),
+		LogAttrs:    append([]any{"revision", hubcore.Revision, "schema", rt.cfg.DBSchema}, service.LogAttrs...),
 		Closers:     rt.closers,
 		Lease:       rt.lease,
 		Valkey:      rt.Valkey,
