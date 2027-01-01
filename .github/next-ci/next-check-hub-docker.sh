@@ -8,11 +8,11 @@
 #
 #   1. builds the exported binary (--target <name>-hub-bin) and the runtime
 #      image from the same Dockerfile, and checks they carry the same binary;
-#   2. checks the image runs as uid 10001 (antigravity: and that this user can
-#      run the bundled agy CLI);
+#   2. checks the image is labelled with the commit and runs as uid 10001
+#      (antigravity: and that this user can run the bundled agy CLI);
 #   3. starts the image on a real PostgreSQL and Redis and waits for /healthz
 #      to answer 200 with every dependency healthy (antigravity: on the acp
-#      channel);
+#      channel) and the commit as its revision;
 #   4. checks the console is the built one: / refers to a hashed asset that is
 #      served too;
 #   5. for a Hub with an embedded transport helper (internal/clibin), copies
@@ -35,6 +35,8 @@
 #   AGY_SHA256
 #       Pins the agy CLI of the antigravity image; empty takes the current
 #       official release.
+#   REVISION
+#       The commit to build into the images; empty takes the checked out one.
 #   DOCKER
 #       The docker command, e.g. DOCKER="sudo -n docker".
 #
@@ -67,6 +69,7 @@ for tool in curl jq; do
   command -v "$tool" >/dev/null 2>&1 || fail "$tool is required"
 done
 
+revision=${REVISION:-$(git rev-parse HEAD)}
 tmp=$(mktemp -d)
 run_id="next-hub-smoke-$(basename "$tmp" | tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]')"
 hub_container='' # the running Hub, whose log a failure prints
@@ -103,7 +106,7 @@ build() {
   if [ "$build_name" = antigravity ] && [ -n "${AGY_SHA256:-}" ]; then
     set -- --build-arg "AGY_SHA256=$AGY_SHA256" "$@"
   fi
-  docker buildx build --progress plain -f "next/hubs/$build_name/Dockerfile" "$@" next
+  docker buildx build --progress plain --build-arg "REVISION=$revision" -f "next/hubs/$build_name/Dockerfile" "$@" next
 }
 
 # build_image <name> <tag>: the runtime image. Its build runs every stage, so
@@ -198,6 +201,8 @@ check_image() {
   exported=$(sha256sum "$tmp/$name/$name-hub" | cut -d' ' -f1)
   shipped=$(in_image "$image" sha256sum "/app/$name-hub" | cut -d' ' -f1)
   [ "$exported" = "$shipped" ] || fail "$name: the image's /app/$name-hub is not the exported binary"
+  label=$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
+  [ "$label" = "$revision" ] || fail "$name: the image is labelled with revision '$label', not '$revision'"
   uid=$(in_image "$image" id -u)
   [ "$uid" = "$HUB_UID" ] || fail "$name: the image runs as uid $uid, not $HUB_UID"
   echo "$name: uid $uid, /app/$name-hub sha256 $shipped"
@@ -241,11 +246,12 @@ check_health() {
     sleep 1
   done
   echo "$name: /healthz $(cat "$body")"
-  want='.db_healthy == true and .valkey_healthy == true and .bridge_healthy == true'
+  # shellcheck disable=SC2016 # $revision is a jq variable
+  want='.db_healthy == true and .valkey_healthy == true and .bridge_healthy == true and .revision == $revision'
   if [ "$name" = antigravity ]; then
     want="$want and .agy_available == true and .effective_engine == \"acp\""
   fi
-  jq -e "$want" "$body" >/dev/null || fail "$name: /healthz does not satisfy: $want"
+  jq -e --arg revision "$revision" "$want" "$body" >/dev/null || fail "$name: /healthz does not satisfy: $want"
 }
 
 check_console() {

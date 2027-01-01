@@ -158,6 +158,7 @@ func (s *Server) handleHealthz(c *gin.Context) {
 		"bridge_healthy":   bridgeOK,
 		"effective_engine": channel,
 		"agy_available":    agyAvailable,
+		"revision":         hubcore.Revision,
 	})
 }
 

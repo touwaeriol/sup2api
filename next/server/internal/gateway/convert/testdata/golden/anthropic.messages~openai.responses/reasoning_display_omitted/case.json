@@ -1,0 +1,9 @@
+{
+  "client_endpoint": "messages",
+  "upstream_endpoint": "responses",
+  "options": {
+    "model": "gpt-5",
+    "stream": false
+  },
+  "note": "Thinking the client wants omitted: the effort goes through, the thinking is not asked for. An upstream that cannot be told so loses display."
+}

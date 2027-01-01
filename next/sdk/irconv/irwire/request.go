@@ -345,8 +345,9 @@ func (e *reqEncoder) reasoning(c *canon.Request) *irv1.Reasoning {
 // format has no field for them): each is there, as true, when the option is
 // set. They come last of the ext.
 const (
-	extIncludeUsage    = "reply.include_usage"
-	extLegacyFunctions = "reply.legacy_functions"
+	extIncludeUsage         = "reply.include_usage"
+	extLegacyFunctions      = "reply.legacy_functions"
+	extReasoningUnrequested = "reply.reasoning_unrequested"
 )
 
 func (e *reqEncoder) reply(o canon.ReplyOptions) []*irv1.Ext {
@@ -354,7 +355,7 @@ func (e *reqEncoder) reply(o canon.ReplyOptions) []*irv1.Ext {
 	for _, opt := range []struct {
 		key string
 		set bool
-	}{{extIncludeUsage, o.IncludeUsage}, {extLegacyFunctions, o.LegacyFunctions}} {
+	}{{extIncludeUsage, o.IncludeUsage}, {extLegacyFunctions, o.LegacyFunctions}, {extReasoningUnrequested, o.ReasoningUnrequested}} {
 		if opt.set {
 			out = append(out, e.asExt(canon.Param{Name: opt.key, Value: true}))
 		}
@@ -372,6 +373,8 @@ func restoreReply(o *canon.ReplyOptions, x *irv1.Ext, v any) bool {
 		o.IncludeUsage = true
 	case extLegacyFunctions:
 		o.LegacyFunctions = true
+	case extReasoningUnrequested:
+		o.ReasoningUnrequested = true
 	default:
 		return false
 	}

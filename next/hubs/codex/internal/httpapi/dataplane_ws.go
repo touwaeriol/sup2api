@@ -38,6 +38,7 @@ func (s *Server) handleResponsesWS(c *gin.Context) {
 	if !ok {
 		return
 	}
+	acc.Timezone = s.eng.EffectiveTimezone(acc.TimezoneChoice()).String() // one zone for every frame of the connection
 	cleanHeaders, meta, wsInitRaw, isProbe := s.extractDataplaneHeaders(c.Request.Context(), c.Request.Header, p)
 	meta.Endpoint = "/v1/responses"
 	meta.Stream = true

@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -154,18 +155,26 @@ func TestPipelineBillingErrorThenRetry(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 	f.ledger.fail.Store(billTries)
-	f.svc.Start(ctx)
-	f.svc.Submit(f.record("flaky", true))
+	// The scan at start may find the row still pending between the pool's tries
+	// and take one of the injected failures: no retry until the first failure is checked.
+	var retry atomic.Bool
+	opts := f.svc.opts
+	opts.CanRetry = retry.Load
+	svc := New(f.db, f.ledger, f.bill, event.NewPublisher(f.db), opts)
+	svc.Start(ctx)
+	t.Cleanup(func() { svc.Stop(ctx) })
+	svc.Submit(f.record("flaky", true))
 	waitFor(t, func() bool { return f.scalar(`SELECT count(*) FROM usage_logs WHERE billing_status = 'failed'`) == "1" })
 	require.Equal(t, "failed 1 ledger unavailable 0.70800000", f.scalar(`SELECT billing_status || ' ' || (billing_detail->>'attempts') || ' ' ||
 		(billing_detail->>'error') || ' ' || total_cost::text FROM usage_logs WHERE request_id = 'flaky'`))
 	require.True(t, f.balance().Equal(decimal.NewFromInt(10)))
+	retry.Store(true) // a scan still to come may now meet the retries below: the row is billed once
 	for range 3 {
-		_, err := f.svc.RetryPending(ctx)
+		_, err := svc.RetryPending(ctx)
 		require.NoError(t, err)
 	}
 	require.Equal(t, "billed 0.70800000", f.scalar(`SELECT billing_status || ' ' || total_cost::text FROM usage_logs WHERE request_id = 'flaky'`))
-	f.svc.Stop(ctx)
+	svc.Stop(ctx)
 	f.assertBilledOnce(decimal.NewFromInt(10))
 }
 

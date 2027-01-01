@@ -82,7 +82,7 @@ func Healthz(db, valkey Pinger, bridgeHealthy func() bool) gin.HandlerFunc {
 		if !dbOK || !vkOK || !brOK {
 			httpStatus, state = http.StatusServiceUnavailable, "unhealthy"
 		}
-		c.JSON(httpStatus, gin.H{"status": state, "bridge_healthy": brOK, "db_healthy": dbOK, "valkey_healthy": vkOK})
+		c.JSON(httpStatus, gin.H{"status": state, "bridge_healthy": brOK, "db_healthy": dbOK, "valkey_healthy": vkOK, "revision": hubcore.Revision})
 	}
 }
 

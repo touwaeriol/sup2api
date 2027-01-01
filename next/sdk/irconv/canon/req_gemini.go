@@ -524,9 +524,13 @@ func (b *geminiBuilder) generationConfig() (jobject, error) {
 	if err := b.output(gc); err != nil {
 		return nil, err
 	}
-	// A client asking for reasoning or its summary sees the thoughts.
+	// A client asking for reasoning or its summary sees the thoughts, one
+	// giving an effort alone does not.
 	_, summary := c.take("reasoning_summary")
-	if t := geminiThinking(b.model(), c.Reasoning, c.ReasoningOff, summary || c.Reasoning != nil, b.l); t != nil {
+	visible := summary || (c.Reasoning != nil && !c.Reply.ReasoningUnrequested)
+	t := geminiThinking(b.model(), c.Reasoning, c.ReasoningOff, visible, b.l)
+	c.takeDisplay(t["includeThoughts"] != nil)
+	if t != nil {
 		gc["thinkingConfig"] = t
 	}
 	return gc, nil

@@ -1,0 +1,9 @@
+{
+  "client_endpoint": "messages",
+  "upstream_endpoint": "generate_content",
+  "options": {
+    "model": "gemini-2.5-flash",
+    "stream": false
+  },
+  "note": "Thinking the client wants summarized: the thoughts are asked for, so display is no loss."
+}

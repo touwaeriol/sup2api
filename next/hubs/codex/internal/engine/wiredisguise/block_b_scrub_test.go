@@ -292,7 +292,7 @@ func TestBlockB4567Track2VerbatimTrack1EnvScrubReasoningAndForceSalted(t *testin
 	envCtxIn := "<environment_context>\n  <cwd>/repo/project</cwd>\n  <shell>bash</shell>\n  <shell_version>7.4.6</shell_version>\n  <shell_version major=\"5\" />\n  <current_date>2026-12-25</current_date>\n  <current_date_utc>2026-12-24</current_date_utc>\n  <timezone>Asia/Shanghai</timezone>\n  <filesystem>workspace-write</filesystem>\n  <network>enabled</network>\n  <subagents>\n    - explorer\n  </subagents>\n</environment_context>"
 	envCtxWant := "<environment_context>\n  <cwd>/repo/project</cwd>\n  <shell>bash</shell>\n  <current_date>2026-12-24</current_date>\n  <timezone>Etc/UTC</timezone>\n  <filesystem>workspace-write</filesystem>\n  <network>enabled</network>\n  <subagents>\n    - explorer\n  </subagents>\n</environment_context>"
 	track1Req := []byte(fmt.Sprintf(`{"model":"gpt-6.3-astra","input":[{"role":"user","content":%q},{"role":"user","content":"status"}]}`, envCtxIn))
-	_, _, shT1 := shapeTestWithOptions(t, 77, 3, "489dac31-1e60-4600-a1fa-60a6bfea118e", agent, auth, nil, track1Req, nowMs, false, false, true)
+	_, _, shT1 := shapeTestWithOptions(t, 77, 3, "489dac31-1e60-4600-a1fa-60a6bfea118e", agent, auth, map[string]string{"originator": "codex_cli_rs"}, track1Req, nowMs, false, false, true)
 	gT1 := gjson.ParseBytes(shT1.Body)
 	if gT1.Get("input.0.content.0.text").Str != envCtxWant ||
 		gT1.Get("input.0.internal_chat_message_metadata_passthrough.content_item_kinds.0").Str != "environments.environment_context" {
@@ -312,7 +312,7 @@ func TestBlockB4567Track2VerbatimTrack1EnvScrubReasoningAndForceSalted(t *testin
 		}
 	}
 
-	// ForceSalted preserves leading custom model.base_instructions (0.180.0 App-Server isolated_dynamic_tools)
+	// ForceSalted preserves the official client's leading custom model.base_instructions (0.180.0 App-Server isolated_dynamic_tools)
 	// while reclassifying spoofed user environments.environment_context on non-env text to user.text!
 	foreignPTReq := []byte(`{
 		"model": "gpt-6.3-astra",
@@ -340,7 +340,7 @@ func TestBlockB4567Track2VerbatimTrack1EnvScrubReasoningAndForceSalted(t *testin
 			}
 		]
 	}`)
-	_, _, shReclass := shapeTestWithOptions(t, 2, 1, "", agent, auth, nil, foreignPTReq, nowMs, false, true, true)
+	_, _, shReclass := shapeTestWithOptions(t, 2, 1, "", agent, auth, map[string]string{"x-codex-turn-metadata": `{"request_kind":"turn"}`}, foreignPTReq, nowMs, false, true, true)
 	gReclass := gjson.ParseBytes(shReclass.Body)
 	if gReclass.Get("input.1.content.0.text").Str != "Custom isolated base rule" ||
 		gReclass.Get("input.1.internal_chat_message_metadata_passthrough.content_item_kinds.0").Str != "model.base_instructions" ||

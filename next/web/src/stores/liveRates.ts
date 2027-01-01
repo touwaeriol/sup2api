@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { api, session } from '@sub2api/host'
 import type { RateLive, UsageLive } from '@/api/types'
 
@@ -19,15 +19,16 @@ export const useLiveRatesStore = defineStore('liveRates', () => {
   /** An answer (or a failure) has arrived: null figures then are unavailable, not on their way. */
   const loaded = ref(false)
   let seq = 0
-  let applied = 0
+  /** The stamp of the read shown now. */
+  const applied = ref(0)
 
   /** Stamps a read about to be sent. */
   const stamp = () => ++seq
 
   /** Takes up the answer of the read stamped `at`; none means the counters could not be read. */
   function adopt(next: RateLive | null | undefined, at = ++seq) {
-    if (at < applied) return
-    applied = at
+    if (at < applied.value) return
+    applied.value = at
     live.value = next ?? null
     loaded.value = true
   }
@@ -45,10 +46,10 @@ export const useLiveRatesStore = defineStore('liveRates', () => {
   // Signed out: reads still on their way belong to the previous user.
   session.onChange((s) => {
     if (s) return
-    applied = ++seq
+    applied.value = ++seq
     live.value = null
     loaded.value = false
   })
 
-  return { live, loaded, stamp, adopt, refresh }
+  return { live, loaded, applied: computed(() => applied.value), stamp, adopt, refresh }
 })

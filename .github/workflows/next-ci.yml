@@ -463,7 +463,10 @@ jobs:
           helper=internal/clibin/bin/linux-amd64/sub2api-codex-cli
           trap 'rm -f "$helper"' EXIT
           install -Dm0755 ../../codex-cli/target/release/sub2api-codex-cli "$helper"
-          CGO_ENABLED=0 go build -tags embedcli -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/codex-hub" ./cmd/codex-hub
+          revision=$(git rev-parse HEAD)
+          CGO_ENABLED=0 go build -tags embedcli -trimpath \
+            -ldflags="-s -w -X github.com/Sub2API-Devs/sup2api/next/subhub/hubcore.Revision=$revision" \
+            -o "$RUNNER_TEMP/codex-hub" ./cmd/codex-hub
           out=$(go test -tags embedcli -race -count=1 -v ./internal/clibin ./internal/bridge -run '^TestEmbedded' 2>&1) || {
             printf '%s\n' "$out"
             exit 1
@@ -483,7 +486,10 @@ jobs:
           helper=internal/clibin/bin/linux-amd64/sub2api-grok-cli
           trap 'rm -f "$helper"' EXIT
           install -Dm0755 ../../grok-cli/target/release/sub2api-grok-cli "$helper"
-          CGO_ENABLED=0 go build -tags embedcli -trimpath -ldflags="-s -w" -o "$RUNNER_TEMP/grok-hub" ./cmd/grok-hub
+          revision=$(git rev-parse HEAD)
+          CGO_ENABLED=0 go build -tags embedcli -trimpath \
+            -ldflags="-s -w -X github.com/Sub2API-Devs/sup2api/next/subhub/hubcore.Revision=$revision" \
+            -o "$RUNNER_TEMP/grok-hub" ./cmd/grok-hub
           out=$(go test -tags embedcli -race -count=1 -v ./internal/clibin ./internal/bridge -run '^TestEmbedded' 2>&1) || {
             printf '%s\n' "$out"
             exit 1
@@ -531,10 +537,11 @@ jobs:
   # -------------------------------------------------------------- Hub images
   # Builds every next/hubs/*/Dockerfile (the exported binary and the runtime
   # image), starts each image on the services below and checks /healthz, the
-  # embedded console, the non-root user, the Rust helpers' static TLS and the
-  # agy CLI. Pull requests only read BuildKit's GitHub Actions cache; pushes to
-  # develop and main write it. A cached layer also keeps the agy release it was
-  # built with, so a new official release does not break unrelated changes.
+  # reported commit, the embedded console, the non-root user, the Rust
+  # helpers' static TLS and the agy CLI. Pull requests only read BuildKit's
+  # GitHub Actions cache; pushes to develop and main write it. A cached layer
+  # also keeps the agy release it was built with, so a new official release
+  # does not break unrelated changes.
   hub-docker:
     name: Hub images (build and smoke test)
     runs-on: *linux

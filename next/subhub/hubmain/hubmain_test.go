@@ -1,7 +1,9 @@
 package hubmain
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net"
@@ -84,6 +86,39 @@ func TestRunServesAndClosesInReverseOrder(t *testing.T) {
 		}
 		if keys := mr.DB(cfg.RedisDB).Keys(); len(keys) != 0 {
 			t.Errorf("failed=%v: the lease was kept: %v", failed, keys)
+		}
+	}
+}
+
+func TestListeningLogNamesTheRevision(t *testing.T) {
+	built := hubcore.Revision
+	t.Cleanup(func() { hubcore.Revision = built })
+	for _, revision := range []string{built, "0123abcd"} {
+		hubcore.Revision = revision
+		_, cfg, id := testHub(t)
+		hub := Hub[testConfig]{Identity: id, Start: func(context.Context, *Runtime, testConfig) (Service, error) {
+			return Service{Handler: http.NotFoundHandler()}, nil
+		}}
+		proc := httpapi.NewProcess()
+		var log bytes.Buffer
+		done := make(chan error, 1)
+		go func() { done <- run(proc, hub, cfg, slog.New(slog.NewJSONHandler(&log, nil))) }()
+		waitForServer(t, cfg.ListenAddr)
+		proc.Stop()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		var line struct{ Msg, Revision, Schema string }
+		for raw := range bytes.Lines(log.Bytes()) {
+			if err := json.Unmarshal(raw, &line); err != nil {
+				t.Fatal(err)
+			}
+			if line.Msg == "acme-hub listening" {
+				break
+			}
+		}
+		if line.Msg != "acme-hub listening" || line.Revision != revision || line.Schema != "acme_hub" {
+			t.Errorf("revision %q: log = %s", revision, log.String())
 		}
 	}
 }

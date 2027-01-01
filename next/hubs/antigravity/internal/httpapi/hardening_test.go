@@ -14,6 +14,7 @@ import (
 	"github.com/Sub2API-Devs/sup2api/next/hubs/antigravity/internal/identity"
 	"github.com/Sub2API-Devs/sup2api/next/hubs/antigravity/internal/store"
 	"github.com/Sub2API-Devs/sup2api/next/subhub/crypto"
+	"github.com/Sub2API-Devs/sup2api/next/subhub/hubcore"
 )
 
 // bannedAnswer is how agy reports a call of an account Google has closed.
@@ -646,13 +647,15 @@ func TestACPUnauthorizedIsRefreshedAndReplayed(t *testing.T) {
 }
 
 func TestHealthzTellsWhetherAgyCanRun(t *testing.T) {
-	t.Parallel()
+	built := hubcore.Revision // the handler reads it: not parallel
+	t.Cleanup(func() { hubcore.Revision = built })
+	hubcore.Revision = "3f2a91c"
 	for bin, want := range map[string]struct {
 		code int
 		doc  map[string]any
 	}{
-		"":                 {200, map[string]any{"status": "ok", "db_healthy": true, "valkey_healthy": true, "bridge_healthy": true, "effective_engine": "acp", "agy_available": true}},
-		"/nonexistent/agy": {503, map[string]any{"status": "unhealthy", "db_healthy": true, "valkey_healthy": true, "bridge_healthy": false, "effective_engine": "acp", "agy_available": false}},
+		"":                 {200, map[string]any{"status": "ok", "db_healthy": true, "valkey_healthy": true, "bridge_healthy": true, "effective_engine": "acp", "agy_available": true, "revision": "3f2a91c"}},
+		"/nonexistent/agy": {503, map[string]any{"status": "unhealthy", "db_healthy": true, "valkey_healthy": true, "bridge_healthy": false, "effective_engine": "acp", "agy_available": false, "revision": "3f2a91c"}},
 	} {
 		env := setupTestHubWithOptions(t, hubOptions{agyBin: bin})
 		st, _, raw := doJSON(t, http.MethodGet, env.srv.URL+"/healthz", "", nil, nil)

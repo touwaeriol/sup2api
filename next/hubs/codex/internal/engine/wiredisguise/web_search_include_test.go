@@ -78,6 +78,19 @@ func TestWebSearchIncludeValues(t *testing.T) {
 	}
 }
 
+// On purpose: only web_search and web_search_preview* are the hosted tool. A dated web_search goes out as sent, like any
+// tool type the Hub does not know, and the upstream answers for it.
+func TestDatedWebSearchIsForwardedAsSent(t *testing.T) {
+	const tools = `[{"type":"web_search_2025_08_26","search_context_size":"low"}]`
+	for _, ws := range []bool{false, true} {
+		got := shapeWebSearchTurn(t, ws, false, `{"model":"gpt-6.3-astra","input":"news","tools":`+tools+
+			`,"include":["web_search_call.results","web_search_call.action.sources"]}`)
+		if got.Get("tools").Raw != tools || got.Get("include").Raw != `["reasoning.encrypted_content"]` {
+			t.Errorf("ws=%v: tools = %s, include = %s", ws, got.Get("tools").Raw, got.Get("include").Raw)
+		}
+	}
+}
+
 func TestWebSearchCallReplayDropsResultsAndSources(t *testing.T) {
 	const page = "long page text"
 	for _, tc := range []struct{ name, in, want string }{

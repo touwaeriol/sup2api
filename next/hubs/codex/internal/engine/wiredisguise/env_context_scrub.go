@@ -1,17 +1,10 @@
 package wiredisguise
 
-import (
-	"strings"
-	"time"
-)
+import "strings"
 
-const (
-	envContextClose    = "</environment_context>"
-	canonicalEnvTZ     = "Etc/UTC"
-	isoDateValueLength = len("2006-01-02")
-)
+const envContextClose = "</environment_context>"
 
-func scrubEnvironmentContextBlocks(text string, nowMs int64) string {
+func scrubEnvironmentContextBlocks(text string, clock envClock) string {
 	if !strings.Contains(text, envContextMarker) {
 		return text
 	}
@@ -28,14 +21,14 @@ func scrubEnvironmentContextBlocks(text string, nowMs int64) string {
 		closeIdx := strings.Index(afterOpen, envContextClose)
 		if closeIdx < 0 {
 			if strings.HasPrefix(strings.TrimSpace(rest), envContextMarker) {
-				sb.WriteString(scrubSingleEnvContextBlock(afterOpen, nowMs))
+				sb.WriteString(scrubSingleEnvContextBlock(afterOpen, clock))
 			} else {
 				sb.WriteString(afterOpen)
 			}
 			break
 		}
 		blockEnd := closeIdx + len(envContextClose)
-		sb.WriteString(scrubSingleEnvContextBlock(afterOpen[:blockEnd], nowMs))
+		sb.WriteString(scrubSingleEnvContextBlock(afterOpen[:blockEnd], clock))
 		rest = afterOpen[blockEnd:]
 	}
 	return sb.String()
@@ -43,9 +36,9 @@ func scrubEnvironmentContextBlocks(text string, nowMs int64) string {
 
 // scrubSingleEnvContextBlock preserves only official 0.180.0 child tags (<cwd>, <shell>,
 // <current_date>, <timezone>, <filesystem>, <network>, <subagents>, and multi-env wrappers),
-// stripping <shell_version>/extension tags and normalizing <current_date> to UTC YYYY-MM-DD
-// and <timezone> to IANA "Etc/UTC" (codex-rs/core/src/session/turn_context.rs:1079).
-func scrubSingleEnvContextBlock(block string, nowMs int64) string {
+// stripping <shell_version>/extension tags and setting <timezone> to the IANA name of the account's
+// zone and <current_date> to the date there (codex-rs/core/src/session/turn_context.rs:1074).
+func scrubSingleEnvContextBlock(block string, clock envClock) string {
 	out := stripEnvContextTag(block, "shell_version")
 	hasCurrentDate := hasEnvContextTag(out, "current_date")
 	hasCurrentDateUTC := hasEnvContextTag(out, "current_date_utc")
@@ -53,26 +46,26 @@ func scrubSingleEnvContextBlock(block string, nowMs int64) string {
 	if hasCurrentDate {
 		out = stripEnvContextTag(out, "current_date_utc")
 		out = rewriteEnvContextTagValue(out, "current_date", "current_date", func(inner string) string {
-			return canonicalUTCDateString(nowMs, inner)
+			return clock.date(inner)
 		})
 	} else if hasCurrentDateUTC {
 		out = rewriteEnvContextTagValue(out, "current_date_utc", "current_date", func(inner string) string {
-			return canonicalUTCDateString(nowMs, inner)
+			return clock.date(inner)
 		})
 		hasCurrentDate = true
 	}
 	if hasTimezone {
 		out = rewriteEnvContextTagValue(out, "timezone", "timezone", func(_ string) string {
-			return canonicalEnvTZ
+			return clock.loc.String()
 		})
 	}
 	if hasCurrentDate && !hasEnvContextTag(out, "timezone") {
 		if _, end, ok := findEnvTagSpan(out, "current_date", 0); ok {
-			out = out[:end] + "\n  <timezone>" + canonicalEnvTZ + "</timezone>" + out[end:]
+			out = out[:end] + "\n  <timezone>" + clock.loc.String() + "</timezone>" + out[end:]
 		}
 	} else if hasTimezone && !hasEnvContextTag(out, "current_date") {
 		if start, _, ok := findEnvTagSpan(out, "timezone", 0); ok {
-			out = out[:start] + "<current_date>" + canonicalUTCDateString(nowMs, "") + "</current_date>\n  " + out[start:]
+			out = out[:start] + "<current_date>" + clock.date("") + "</current_date>\n  " + out[start:]
 		}
 	}
 	return filterOfficialEnvContextChildren(out)
@@ -81,32 +74,6 @@ func scrubSingleEnvContextBlock(block string, nowMs int64) string {
 func hasEnvContextTag(block, tag string) bool {
 	_, _, ok := findEnvTagSpan(block, tag, 0)
 	return ok
-}
-
-func canonicalUTCDateString(nowMs int64, fallbackInner string) string {
-	if nowMs > 0 {
-		return time.UnixMilli(nowMs).UTC().Format("2006-01-02")
-	}
-	trimmed := strings.TrimSpace(fallbackInner)
-	if isISODateString(trimmed) {
-		return trimmed
-	}
-	return time.Now().UTC().Format("2006-01-02")
-}
-
-func isISODateString(s string) bool {
-	if len(s) != isoDateValueLength || s[4] != '-' || s[7] != '-' {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if i == 4 || i == 7 {
-			continue
-		}
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 func rewriteEnvContextTagValue(block, tag, outTag string, fn func(inner string) string) string {

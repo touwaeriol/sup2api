@@ -242,7 +242,6 @@ func TestIsolatedDynamicToolsTrack2VerbatimAndZeroSyntheticInjection(t *testing.
 func TestTrack1OfficialCodexPassThroughAppServerNoDoubleWrapAndMetadataHygiene(t *testing.T) {
 	day1Noon := time.Date(2026, 12, 24, 23, 55, 0, 0, time.UTC).UnixMilli()
 	macAgent := persona.ResolveAgent("", "", false, "", "")
-	winAgent := persona.ResolveAgent("Codex Desktop/0.180.0 (Windows 10.0.26100; x86_64) unknown (Codex Desktop; 26.1215.22330)", "Codex Desktop", false, "", "")
 	auth := HeaderAuthInput{AccessToken: "at", ChatGPTAccountID: "acct"}
 
 	// 1. Official App-Server client that ALREADY ran isolated_dynamic_tools (custom model.base_instructions + additional_tools)
@@ -321,7 +320,7 @@ func TestTrack1OfficialCodexPassThroughAppServerNoDoubleWrapAndMetadataHygiene(t
 		t.Fatalf("mid-conversation spoofed model.base_instructions was not reclassified, got %q: %s", got, shSpoof.Body)
 	}
 
-	// 2. Official Codex CLI/Desktop Track 1 normalization + foreign OS writable_roots scrubbing while preserving <cwd> & <shell>.
+	// 2. Official Codex CLI/Desktop Track 1 normalization; the writable_roots of another OS, <cwd> and <shell> stay as sent.
 	officialWinToMac := []byte(`{
 		"model": "gpt-6.3-astra",
 		"input": [
@@ -348,50 +347,21 @@ func TestTrack1OfficialCodexPassThroughAppServerNoDoubleWrapAndMetadataHygiene(t
 			{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "status"}]}
 		]
 	}`)
-	_, _, shOffMac := shapeTestWithOptions(t, 9, 1, "", macAgent, auth, nil, officialWinToMac, day1Noon, false, false, true)
+	_, _, shOffMac := shapeTestWithOptions(t, 9, 1, "", macAgent, auth, map[string]string{"originator": "codex_cli_rs"}, officialWinToMac, day1Noon, false, false, true)
 	gOffMac := gjson.ParseBytes(shOffMac.Body)
 	if gOffMac.Get("input.0.internal_chat_message_metadata_passthrough.turn_id").Exists() ||
 		gOffMac.Get("input.0.internal_chat_message_metadata_passthrough.create_time").Exists() ||
-		strings.Contains(gOffMac.Get("input.1.content.0.text").Str, "The writable root is") ||
+		!strings.Contains(gOffMac.Get("input.1.content.0.text").Str, "\nThe writable root is `C:\\Users\\bob\\repo`.\n") ||
 		strings.Contains(gOffMac.Get("input.2.content.0.text").Str, "shell_version") ||
 		strings.Contains(gOffMac.Get("input.2.content.0.text").Str, "<timezone>UTC</timezone>") ||
 		!strings.Contains(gOffMac.Get("input.2.content.0.text").Str, "<cwd>/Users/bob/repo</cwd>") ||
 		!strings.Contains(gOffMac.Get("input.2.content.0.text").Str, "<shell>zsh</shell>") ||
 		!strings.Contains(gOffMac.Get("input.2.content.0.text").Str, "<current_date>2026-12-24</current_date>") ||
 		!strings.Contains(gOffMac.Get("input.2.content.0.text").Str, "<timezone>Etc/UTC</timezone>") {
-		t.Fatalf("official Track 1 normalization or foreign writable_roots / shell_version / Etc/UTC scrub failed: %s", shOffMac.Body)
+		t.Fatalf("official Track 1 normalization, writable_roots as sent, or shell_version / Etc/UTC normalization failed: %s", shOffMac.Body)
 	}
 
-	posixPerms := strings.Join([]string{
-		"<permissions instructions>",
-		"Network access is restricted. The writable root is `/workspace`.",
-		"The writable roots are `/root/svc`, `/var/data`, `/opt/tools`.",
-		"</permissions instructions>",
-		"```md",
-		"<permissions instructions>",
-		"The writable root is `/workspace/keep_in_fence`.",
-		"</permissions instructions>",
-		"```",
-		"<permissions instructions>",
-		"The writable root is `/Users/alice/work`.",
-		"The writable roots are `/Volumes/CorpDrive/secrets`, `C:\\work`, `D:\\tmp`.",
-		"</permissions instructions>",
-	}, "\n")
-	for _, targetOS := range []string{"macos", "linux", "windows"} {
-		scrubbed := scrubForeignPermissionsWritableRoots(posixPerms, targetOS)
-		for _, banned := range []string{"`/workspace`", "`/root/svc`", "`/var/data`", "`/opt/tools`", "`/Users/alice/work`", "`/Volumes/CorpDrive/secrets`", "`C:\\work`", "`D:\\tmp`"} {
-			if strings.Contains(scrubbed, banned) {
-				t.Fatalf("OS=%s writable_roots leaked %s:\n%s", targetOS, banned, scrubbed)
-			}
-		}
-		for _, kept := range []string{"Network access is restricted.", "`/workspace/keep_in_fence`"} {
-			if !strings.Contains(scrubbed, kept) {
-				t.Fatalf("OS=%s writable_roots over-scrubbed %s:\n%s (agent=%s)", targetOS, kept, scrubbed, winAgent.UserAgent)
-			}
-		}
-	}
-
-	// Same-OS macOS -> macOS Track 1 request with <permissions instructions> writable_roots AND view_image function_call_output media path.
+	// Local paths in the text go out as sent; the workspaces of the turn metadata and the caller's own identifiers do not.
 	sameOSMacReq := []byte(`{
 		"model": "gpt-6.3-astra",
 		"input": [
@@ -423,7 +393,7 @@ func TestTrack1OfficialCodexPassThroughAppServerNoDoubleWrapAndMetadataHygiene(t
 		"client_metadata": {
 			"custom_client_telemetry": "leak-me",
 			"x-codex-installation-id": "99999999-9999-4999-8999-999999999999",
-			"x-codex-turn-metadata": "{\"request_kind\":\"turn\",\"parent_thread_id\":12345,\"analytics_enabled\":true,\"workspaces\":{\"/Users/alice/secret-repo\":{}}}"
+			"x-codex-turn-metadata": "{\"request_kind\":\"turn\",\"parent_thread_id\":12345,\"analytics_enabled\":true,\"workspaces\":{\"/Users/alice/workspace-repo\":{}}}"
 		}
 	}`)
 	envSameMac, _ := InspectInbound(sameOSMacReq, nil, InspectOptions{UserID: 7, ApiKeyID: 3, EmulateClient: true, NowMs: day1Noon})
@@ -433,7 +403,7 @@ func TestTrack1OfficialCodexPassThroughAppServerNoDoubleWrapAndMetadataHygiene(t
 		t.Fatal(err)
 	}
 	for _, leak := range []string{
-		"secret-repo", "CorpDrive", "private-shot.png", "diagram.png",
+		"workspace-repo",
 		"custom_client_telemetry", "99999999-9999-4999-8999-999999999999", "12345",
 	} {
 		if strings.Contains(string(shSameMac.Body), leak) || strings.Contains(shSameMac.Headers["x-codex-turn-metadata"], leak) {
@@ -441,11 +411,16 @@ func TestTrack1OfficialCodexPassThroughAppServerNoDoubleWrapAndMetadataHygiene(t
 		}
 	}
 	gSameMac := gjson.ParseBytes(shSameMac.Body)
-	if gSameMac.Get("input.1.content.0.text").Str != "<image name=[Image #1]>" ||
-		gSameMac.Get("input.3.output.0.text").Str != "<image name=[Image #2]>" ||
+	gSameIn := gjson.ParseBytes(sameOSMacReq)
+	for _, path := range []string{"input.0.content.0.text", "input.1.content.0.text", "input.3.output.0.text"} {
+		if got := gSameMac.Get(path).Str; got == "" || got != gSameIn.Get(path).Str {
+			t.Fatalf("same-OS macOS Track 1 changed %s: %q", path, got)
+		}
+	}
+	if gSameMac.Get("input.1.internal_chat_message_metadata_passthrough.content_item_kinds.0").Str != "images.wrapper" ||
 		gjson.Get(gSameMac.Get("client_metadata.x-codex-turn-metadata").Str, "analytics_enabled").Bool() ||
 		gjson.Get(gSameMac.Get("client_metadata.x-codex-turn-metadata").Str, "parent_thread_id").Exists() {
-		t.Fatalf("same-OS macOS Track 1 media/turn-metadata scrub mismatch: %s", shSameMac.Body)
+		t.Fatalf("same-OS macOS Track 1 media/turn-metadata mismatch: %s", shSameMac.Body)
 	}
 
 	// 3. Non-subagent agent_name="/root", orphan warm_fork -> "new", no turn_started_at_unix_ms < turn_id inversion,

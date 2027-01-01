@@ -1,0 +1,9 @@
+{
+  "client_endpoint": "messages",
+  "upstream_endpoint": "responses",
+  "options": {
+    "model": "gpt-5",
+    "stream": false
+  },
+  "note": "Thinking the client wants summarized: the summary is asked for, so display is no loss."
+}

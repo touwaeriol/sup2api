@@ -44,7 +44,6 @@ type InboundModelSpec struct {
 // InboundMetaSpec holds turn-metadata classification facts.
 type InboundMetaSpec struct {
 	IsGuardian           bool
-	MemgenRequest        bool
 	RequestKind          string
 	ThreadSource         string
 	Subagent             string
@@ -55,7 +54,6 @@ type InboundMetaSpec struct {
 
 // InboundClientSpec holds client session, thread, turn, and lineage identifiers.
 type InboundClientSpec struct {
-	ClientProtocol              string
 	UserID                      int64
 	ClientPCK                   string
 	ExternalSessKey             string
@@ -155,7 +153,6 @@ func InspectInbound(rawBody []byte, inboundHeaders map[string]string, opts Inspe
 	bodyDigest := bodyDigestSeed(rawBody)
 
 	clientSpec, subagent := inspectClientCorrelation(root, cm, tm, tmFromHeader, inboundHeaders, opts, scan, bodyDigest, subagent)
-	clientSpec.ClientProtocol = opts.ClientProtocol
 	reqKind := resolvePreliminaryRequestKind(prewarm, isMemgen, rawReqKind)
 	threadSrc := resolvePreliminaryThreadSource(tm, rawReqKind, subagent, clientSpec.RawParentThread, isGuardian)
 	historyInit := "new"
@@ -176,7 +173,6 @@ func InspectInbound(rawBody []byte, inboundHeaders map[string]string, opts Inspe
 		InboundModelSpec: modelSpec,
 		InboundMetaSpec: InboundMetaSpec{
 			IsGuardian:           isGuardian,
-			MemgenRequest:        isMemgenHeaderFlag(cm, inboundHeaders, reqKind, subagent),
 			RequestKind:          reqKind,
 			ThreadSource:         threadSrc,
 			Subagent:             subagent,

@@ -8,16 +8,27 @@
 
 记录已合入 `develop`（部分或全部生产环境已先行灰度上线核验、待晋升 `main` 打 tag 发 GitHub Release）或尚未上线的改动。晋升 `main` 发正式 Release 时改成对应发布日期的一节。
 
-### codex-hub（未发布；无数据库迁移，只需更新 `codex-hub`；核心、`codex` 插件与 `sub2api-codex-cli` 版本不变）：客户显式请求时返回网页搜索结果和推理摘要
+### codex-hub（未发布；无数据库迁移，只需更新 `codex-hub`；核心、全部插件与 `sub2api-codex-cli` 版本不变）：客户显式请求时返回网页搜索结果和推理摘要，第三方正文不再被清理
 
-- **`/v1/responses` 可以拿到网页搜索的结果和来源**（`PLUGIN-CODEX.md` §5.2）：出站请求顶层 `tools` 仍带托管 `web_search` 工具（含 `web_search_preview` 写法），并且客户在 `include` 里写 `web_search_call.results` 或 `web_search_call.action.sources` 时，`codex-hub` 把写了的值发给上游，结果随 `web_search_call` 原样返回，HTTP 与 WebSocket 相同。以前这两个值会被过滤。官方 CLI 不会发送这两个值，所以只在客户显式请求时放行；没有写的请求，发给上游的内容不变。
+- **`/v1/responses` 可以拿到网页搜索的结果和来源**（`PLUGIN-CODEX.md` §5.2）：出站请求顶层 `tools` 仍带托管 `web_search` 工具（含 `web_search_preview` 写法），并且客户在 `include` 里写 `web_search_call.results` 或 `web_search_call.action.sources` 时，`codex-hub` 把写了的值发给上游，结果随 `web_search_call` 原样返回，HTTP 与 WebSocket 相同。以前这两个值会被过滤。官方 CLI 不会发送这两个值，所以只在客户显式请求时放行；没有写的请求，发给上游的内容不因此改变，只有历史里带搜索结果的除外（见下一条）。
 - **下一轮不重复发送搜索结果**：客户把带 `results`、`action.sources` 的 `web_search_call` 放回 `input` 时，`codex-hub` 去掉这两个字段再发给上游，`id`、`status` 和 `action` 的其他字段按原有规则处理。
-- **`/v1/responses` 可以拿到推理摘要**（`PLUGIN-CODEX.md` §5.2）：直接使用 Responses 接口（HTTP 或 WebSocket）的第三方客户端在 `reasoning.summary` 写了 `auto`、`concise` 或 `detailed`，又没传 `stream_options` 时，`codex-hub` 不再自动补 `sequential_cutoff`；以前补了它，上游就不返回摘要。多轮对话带回上一轮的回答、密文或压缩历史时同样有效。从 chat、messages、Gemini 接口转换来的请求、官方 Codex 客户端的请求、没写 `summary` 的请求和自己传了 `stream_options` 的请求不变。实际执行了网页搜索的那一轮，上游不返回 `reasoning` 项，所以没有摘要。
+- **第三方客户端可以拿到推理摘要**（`PLUGIN-CODEX.md` §5.2）：请求里的 `reasoning.summary` 是 `auto`、`concise` 或 `detailed`，又没传 `stream_options` 时，`codex-hub` 不再自动补 `sequential_cutoff`；实测补了它就没有返回摘要（2027-01-01，`gpt-6.2-astra` 与 `gpt-6.2-sol`，带与不带各 3 条）。HTTP 与 WebSocket 相同，多轮对话带回上一轮的回答、密文、压缩历史或 `x-codex-turn-state` 时同样有效。从 Chat、Messages、Gemini 接口转换来的请求，客户带了思考或 effort 参数时也一样。官方 Codex 客户端的请求（判断方法见下文）、没写 `summary` 的请求和自己传了 `stream_options` 的请求不变。实测执行了网页搜索的那一轮没有返回 `reasoning` 项，也就没有摘要（15 条全部如此）。
+  - ⚠️ **已知限制（只更新了 `codex-hub`、核心还没到 0.3.37 时存在）**：客户端关了思考、没要求返回思考或要求不返回，但带了思考或 effort 类参数时，可能收到思考内容，因为旧核心的协议转换器这时也会请求摘要。核心 0.3.37 起由协议转换器修正。有四种情况：
+    - Messages：`thinking: {"type": "disabled"}` 同时带 `output_config.effort`；
+    - Messages：只写 `output_config.effort`，没写 `thinking`；
+    - Messages：开了 `thinking`（`enabled` / `adaptive`），但写了 `display: "omitted"`；
+    - Gemini：给了 `thinkingLevel` 或非 0 的 `thinkingBudget`，但 `includeThoughts` 为 `false` 或没写。
+- **第三方请求的正文逐字不变**（`PLUGIN-CODEX.md` §5.3）：以前第三方请求在 WebSocket 续接（带 `previous_response_id`）、WebSocket 预热、带回 `x-codex-turn-state`、历史以压缩项开头，或消息里照抄官方提示词开头（如 “You are Codex…”）时，正文里的 `<environment_context>`、权限块中的可写目录句子，以及 `<image>`、`<audio>` 标签的本地路径会被删改，现在都不再改动。这些请求也统一按第三方方式发送；带完整历史、且 `system` 消息是 `input` 第一条的请求，系统提示词的位置与首轮一致；`system` 前面还有其他条目时留在原位，只把角色改为 `developer`，WebSocket 续接帧（只含增量）里的 `system` 消息也只改角色。是不是官方客户端看请求头和元数据里的官方标识，以及顶层 `instructions` 是否以官方基座指令开头（含 GPT-5.1、GPT-5.2），不再看 `input`。两者都没有的旧版官方客户端（例如用了自定义指令）按第三方处理，官方 0.180.0 每个请求都带标识，不受影响。⚠️ 第三方把官方基座指令照抄进顶层 `instructions` 时按官方处理：按官方形式发送，环境信息里的日期、时区等会被统一，路径和其他文字不动；要推理摘要需要自己传 `"stream_options": {}`。
+- **官方 Codex 客户端的本地路径也不再删除**（`PLUGIN-CODEX.md` §5.3）：`<image>`、`<audio>` 标签的路径和权限块中的可写目录句子原样发给上游，与官方客户端发出的内容一致，模型也能知道文件位置和可写目录。只统一 `<environment_context>` 里的日期和时区，并去掉 `<shell_version>` 和非官方子标签，与遥测开关无关。⚠️ 多人共用一个账号时，上游会看到各人的真实路径。
+- **旧版官方基座指令放在 `input` 最前时也按基座指令发送**（`PLUGIN-CODEX.md` §5.3）：官方请求里 GPT-5.1、GPT-5.2 的指令现在同样标为 `model.base_instructions`；正在进行的这类会话升级后可能有一次缓存未命中。
+- **可以确认正在运行的是哪次构建**（`PLUGIN-CODEX.md` §2.1）：构建镜像时传 `--build-arg REVISION=$(git rev-parse HEAD)`，启动日志、`/healthz` 的 `revision` 字段和镜像标签都会显示这个提交号；没传时前两处为 `unknown`，镜像标签为空。`grok-hub` 与 `antigravity-hub` 下次发布时自然带上，不用单独更新。
 
 ### 核心 0.3.37（未发布；无核心与插件数据库迁移，多节点升级可走 rolling-v1；插件协议 4、Host API 11 与全部内置插件版本不变）：控制台顶栏常驻全站实时并发 / RPM / TPM
 
-- **顶栏显示全站实时用量**（CONTRACTS §66.6）：余额左侧常驻「并发 / RPM / TPM」，任何页面都能看到，与全站仪表盘「性能」卡片共用同一份实时数据，同屏时两处数字同步变化。只有能看全站使用记录（`usage:all:read`）的管理员可见，普通用户和没有这项权限的子管理员看不到。手机窄屏（<768px）不显示也不刷新；标签页切到后台时暂停定时刷新，切回前台后补刷恢复。
+- **顶栏显示全站实时用量**（CONTRACTS §66.6）：余额左侧常驻「并发 / RPM / TPM」，任何页面都能看到，与全站仪表盘「性能」卡片共用同一份实时数据，同屏时两处数字同步变化；实时读取失败时两处都显示 `—`，恢复后自动更新。刚打开或刷新仪表盘时，如果概览没带实时计数，卡片先显示近 5 分钟平均值。只有能看全站使用记录（`usage:all:read`）的管理员可见，普通用户和没有这项权限的子管理员看不到。手机窄屏（<768px）不显示也不刷新；标签页切到后台时暂停定时刷新，切回前台后补刷恢复。
 - **新增接口 `GET /api/v1/usage/live`**（`usage:all:read`）：返回 `{"live":{"rpm","tpm","concurrency"}}`。只读 Valkey 里的实时计数，不查使用记录，频繁刷新不增加数据库统计负担；访问密钥可正常读取。计数读取失败时返回 200 并省略 `live`；整个 Valkey 不可用时，控制台登录会话先在鉴权处返回 503，访问密钥仍得到省略 `live` 的 200（顶栏均显示 `—`）。
+- **新建、编辑 API Key 时先检查限额**：RPM、TPM、并发不是范围内的整数，或额度为负时，保存前就在对应字段提示。
+- **没要思考内容的请求，核心转换时不再写入思考摘要的请求**（`CONVERT-MATRIX.md` §9.4）：适用于转换到 Responses、Gemini 上游的三种请求：Anthropic 客户端只写了 `output_config.effort`、没有开启 `thinking`；Anthropic 客户端开启了 `thinking`，但写了 `display: "omitted"`；Gemini 客户端没有写 `includeThoughts: true`。思考强度照常生效；明确要了思考内容的请求不受影响。
 
 ### 核心 0.3.36（未发布；含核心数据库迁移 0139，多节点升级走 primary-first-v1；插件协议 4、Host API 11 不变，插件与 Hub 不用更新）：用户级并发 / RPM / TPM 限流与声明式多维统一限流统计层
 

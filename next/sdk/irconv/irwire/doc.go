@@ -15,8 +15,8 @@
 //   - an effort the enum does not name ("High", a level a provider added)
 //     travels as the Ext "reasoning_effort" and comes back as the effort;
 //   - the options of the client's reply (canon.ReplyOptions) travel as the
-//     Ext "reply.include_usage" and "reply.legacy_functions" and come back
-//     as the options;
+//     Ext "reply.include_usage", "reply.legacy_functions" and
+//     "reply.reasoning_unrequested" and come back as the options;
 //   - elements carry their client path (src); the path of a scalar inside
 //     one is not carried and comes back as the IR path
 //     ("sampling.temperature") or below the element's ("<src>.detail");

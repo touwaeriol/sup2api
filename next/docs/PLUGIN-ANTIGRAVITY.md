@@ -36,14 +36,14 @@ Hub 显示的 `active`、`rate_limited`、`auth_expired`、`error` 是最近一�
 构建上下文是 `next/`：
 
 ```sh
-docker build -f next/hubs/antigravity/Dockerfile next/ -t antigravity-hub:latest
+docker build --build-arg REVISION=$(git rev-parse HEAD) -f next/hubs/antigravity/Dockerfile next/ -t antigravity-hub:latest
 ```
 
 - **单容器**：镜像里已装官方 `/usr/local/bin/agy`，不需要另起容器，也不用从宿主机挂载程序。
 - 安装脚本总是取 `agy` 的当前版本。构建日志会打印版本和 SHA-256；要保证重复构建得到同一个版本，用它锁定，对不上时构建失败：
 
   ```sh
-  docker build -f next/hubs/antigravity/Dockerfile next/ -t antigravity-hub:latest \
+  docker build --build-arg REVISION=$(git rev-parse HEAD) -f next/hubs/antigravity/Dockerfile next/ -t antigravity-hub:latest \
     --build-arg AGY_SHA256=<构建日志里的 sha256>
   ```
 
@@ -97,7 +97,7 @@ docker run -d --name antigravity-hub --restart unless-stopped \
 - 只能运行**一个实例**，所有 `sup2api` 节点连接同一个 Hub。
 - 像密钥一样保护 `/app/state` 卷：里面有明文令牌。它不需要备份，丢失后会按数据库重新生成（见 1.1）。
 - 停止时留出时间（如 `docker stop -t 30`），让 `agy` 刚刷新的令牌写回数据库，否则可能丢失刚轮换的 `refresh_token`。
-- `GET /healthz`：数据库或 Valkey 不正常，或 `agy` 不能执行时返回 `503`。`agy_available` 表示 `agy` 能否执行，部署后要看一眼。
+- `GET /healthz`：数据库或 Valkey 不正常，或 `agy` 不能执行时返回 `503`。`agy_available` 表示 `agy` 能否执行，部署后要看一眼；`revision` 是构建时的提交号，没传时为 `unknown`。
 - 浏览器打开服务地址就是管理台。
 
 ## 3. 防封参数（15 项全局设置）

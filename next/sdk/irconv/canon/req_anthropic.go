@@ -601,6 +601,8 @@ type anthropicParser struct {
 	// sig reads the signature values the core placed in the client's
 	// history (nil: none are).
 	sig SignatureCodec
+	// shown: the client turned thinking on without omitting its text.
+	shown bool
 }
 
 func parseAnthropicRequest(req ParseInput, l *losses) (*Request, error) {
@@ -614,6 +616,7 @@ func parseAnthropicRequest(req ParseInput, l *losses) (*Request, error) {
 			return nil, err
 		}
 	}
+	p.c.Reply.ReasoningUnrequested = p.reasoningUnrequested()
 	if p.c.Model == "" {
 		return nil, cfail("model", "expected nonempty string")
 	}
@@ -729,11 +732,18 @@ func (p *anthropicParser) speed(v any) error {
 
 // thinking reads the thinking configuration as an effort, keeping an
 // enabled budget for builders taking tokens and a disabled one as
-// reasoningOff; an explicit output_config.effort wins (outputConfig).
+// reasoningOff; an explicit output_config.effort wins (outputConfig). A
+// display of omitted or summarized is a param: a builder whose request
+// honors it takes it (takeDisplay).
 func (p *anthropicParser) thinking(v any) error {
 	o, err := jobj(v, "thinking")
 	if err != nil {
 		return err
+	}
+	display := o["display"]
+	if o["type"] != "disabled" && (display == "omitted" || display == "summarized") {
+		delete(o, "display")
+		p.c.param("thinking_display", "thinking.display", display)
 	}
 	keepOther(o, "thinking", p.l, "type", "budget_tokens")
 	effort, budget := "", int64(0)
@@ -754,11 +764,18 @@ func (p *anthropicParser) thinking(v any) error {
 	default:
 		return cfail("thinking.type", "expected enabled, adaptive or disabled")
 	}
+	p.shown = display != "omitted"
 	if p.c.Reasoning == nil {
 		p.c.Reasoning = &Reasoning{Path: "thinking", Effort: effort, Budget: budget}
 	}
 	return nil
 }
+
+// reasoningUnrequested reports an effort whose thinking the client did not
+// ask to see, once every member is read: output_config.effort says how much
+// work the reply is worth, only thinking asks to see it. Thinking without a
+// display counts as asking, whatever the model's own default is.
+func (p *anthropicParser) reasoningUnrequested() bool { return p.c.Reasoning != nil && !p.shown }
 
 func (p *anthropicParser) outputConfig(v any) error {
 	const path = "output_config"

@@ -66,24 +66,104 @@ describe('operator dashboard', () => {
     expect(average).not.toContain('当前并发')
   })
 
-  it('follows the counters the top bar polls, without reading the overview again', async () => {
-    get.mockResolvedValue({ ...overview, live: { rpm: 1, tpm: 2, concurrency: 3 } })
+  /** The dashboard on `answer`, its throughput card, and a poll of the counters as the top bar does it. */
+  async function open(answer: object) {
+    get.mockResolvedValue(answer)
     const w = render()
     await flushPromises()
-    const card = () => w.get('[data-testid="card-throughput"]').text()
-    const liveRates = useLiveRatesStore()
-    expect(liveRates.live).toEqual({ rpm: 1, tpm: 2, concurrency: 3 }) // and the top bar follows the overview
+    const poll = async (next: object | Error) => {
+      get.mockImplementation(() => (next instanceof Error ? Promise.reject(next) : Promise.resolve(next)))
+      await useLiveRatesStore().refresh()
+      await flushPromises()
+    }
+    return { w, poll, card: () => w.get('[data-testid="card-throughput"]').text() }
+  }
+  const NEXT = { live: { rpm: 42, tpm: 180_000, concurrency: 6 } }
+  const expectNext = (text: string) => {
+    for (const part of ['42 RPM', '180.0K TPM · 近 1 分钟', '当前并发 6']) expect(text).toContain(part)
+  }
+  const expectUnread = (text: string) => {
+    for (const part of ['— RPM', '— TPM · 近 1 分钟', '当前并发 —']) expect(text).toContain(part)
+    expect(text).not.toContain('近 5 分钟')
+  }
 
-    get.mockResolvedValue({ live: { rpm: 42, tpm: 180_000, concurrency: 6 } })
-    await liveRates.refresh()
-    await flushPromises()
-    for (const text of ['42 RPM', '180.0K TPM · 近 1 分钟', '当前并发 6']) expect(card()).toContain(text)
-
-    get.mockRejectedValue(new Error('503'))
-    await liveRates.refresh()
-    await flushPromises()
-    expect(card()).toContain('100 TPM · 近 5 分钟')
+  it('follows the counters the top bar polls, without reading the overview again', async () => {
+    const { card, poll } = await open({ ...overview, live: { rpm: 1, tpm: 2, concurrency: 3 } })
+    expect(useLiveRatesStore().live).toEqual({ rpm: 1, tpm: 2, concurrency: 3 }) // and the top bar follows the overview
+    await poll(NEXT)
+    expectNext(card())
+    for (const failed of [new Error('503'), {}]) {
+      await poll(failed)
+      expectUnread(card())
+      await poll(NEXT)
+      expectNext(card())
+    }
     expect(get.mock.calls.filter(([path]) => path === '/usage/overview')).toHaveLength(1)
+  })
+
+  it('shows the average of an overview without the counters only until the next poll', async () => {
+    const failing = await open(overview)
+    expect(failing.card()).toContain('100 TPM · 近 5 分钟')
+    await failing.poll(new Error('503'))
+    expectUnread(failing.card())
+
+    const answering = await open(overview)
+    expect(answering.card()).toContain('100 TPM · 近 5 分钟')
+    await answering.poll(NEXT)
+    expectNext(answering.card())
+  })
+
+  it.each([['figures', NEXT, expectNext], ['failure', new Error('503'), expectUnread]])('keeps the %s of a later poll when a slower overview comes without the counters', async (_, polled, expectPolled) => {
+    let answer: (o: object) => void = () => {}
+    const { w, card, poll } = await open(new Promise<object>((r) => (answer = r)))
+    await poll(polled)
+    answer(overview)
+    await flushPromises()
+    expect(w.text()).toContain('$3.50') // the overview is in
+    expectPolled(card())
+  })
+
+  it('does not pass an earlier average off as current when the overview cannot be read again', async () => {
+    const { w, card } = await open(overview)
+    expect(card()).toContain('100 TPM · 近 5 分钟')
+    get.mockRejectedValue(new Error('503'))
+    await w.setProps({ revision: 1 })
+    await flushPromises()
+    expectUnread(card())
+  })
+
+  it('shows no earlier figures as live when the overview cannot be read again and nothing polls', async () => {
+    const { w, card } = await open({ ...overview, ...NEXT })
+    expectNext(card())
+    get.mockRejectedValue(new Error('503'))
+    await w.setProps({ revision: 1 })
+    await flushPromises()
+    expectUnread(card())
+    expect(useLiveRatesStore().live).toBeNull() // and so does the top bar
+
+    get.mockResolvedValue({ ...overview, ...NEXT })
+    await w.setProps({ revision: 2 })
+    await flushPromises()
+    expectNext(card())
+  })
+
+  it('keeps the figures of a later poll when a slower overview fails', async () => {
+    const { w, card, poll } = await open({ ...overview, live: { rpm: 1, tpm: 2, concurrency: 3 } })
+    let fail: (e: Error) => void = () => {}
+    get.mockImplementation(() => new Promise((_, reject) => (fail = reject)))
+    await w.setProps({ revision: 1 })
+    await poll(NEXT)
+    fail(new Error('503'))
+    await flushPromises()
+    expect(w.text()).toContain('503') // the failure is in
+    expectNext(card())
+  })
+
+  it('shows no throughput when neither the overview nor the counters were read', async () => {
+    get.mockRejectedValue(new Error('503'))
+    const w = render()
+    await flushPromises()
+    expectUnread(w.get('[data-testid="card-throughput"]').text())
   })
 
   it('ranks the top 10 users and opens their records with the range', async () => {

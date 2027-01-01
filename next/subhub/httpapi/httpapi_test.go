@@ -283,7 +283,9 @@ type pinger struct{ err error }
 func (p pinger) Ping(context.Context) error { return p.err }
 
 func TestHealthz(t *testing.T) {
-	t.Parallel()
+	built := hubcore.Revision // the handler reads it: not parallel
+	t.Cleanup(func() { hubcore.Revision = built })
+	hubcore.Revision = "3f2a91c"
 	down := pinger{errors.New("down")}
 	for _, tc := range []struct {
 		db, vk pinger
@@ -291,10 +293,10 @@ func TestHealthz(t *testing.T) {
 		status int
 		body   string
 	}{
-		{pinger{}, pinger{}, nil, 200, `{"bridge_healthy":true,"db_healthy":true,"status":"ok","valkey_healthy":true}`},
-		{down, pinger{}, nil, 503, `{"bridge_healthy":true,"db_healthy":false,"status":"unhealthy","valkey_healthy":true}`},
-		{pinger{}, down, nil, 503, `{"bridge_healthy":true,"db_healthy":true,"status":"unhealthy","valkey_healthy":false}`},
-		{pinger{}, pinger{}, func() bool { return false }, 503, `{"bridge_healthy":false,"db_healthy":true,"status":"unhealthy","valkey_healthy":true}`},
+		{pinger{}, pinger{}, nil, 200, `{"bridge_healthy":true,"db_healthy":true,"revision":"3f2a91c","status":"ok","valkey_healthy":true}`},
+		{down, pinger{}, nil, 503, `{"bridge_healthy":true,"db_healthy":false,"revision":"3f2a91c","status":"unhealthy","valkey_healthy":true}`},
+		{pinger{}, down, nil, 503, `{"bridge_healthy":true,"db_healthy":true,"revision":"3f2a91c","status":"unhealthy","valkey_healthy":false}`},
+		{pinger{}, pinger{}, func() bool { return false }, 503, `{"bridge_healthy":false,"db_healthy":true,"revision":"3f2a91c","status":"unhealthy","valkey_healthy":true}`},
 	} {
 		rec := ginCall(nil, httpapi.Healthz(tc.db, tc.vk, tc.bridge))
 		if rec.Code != tc.status || rec.Body.String() != tc.body {

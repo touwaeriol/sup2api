@@ -408,10 +408,11 @@ func TestAnthropicToGeminiThinking(t *testing.T) {
 			t.Errorf("%s: got %s, want %s", c.name, got, c.want)
 		}
 	}
-	// An explicit output_config.effort wins over thinking disabled.
+	// An explicit output_config.effort wins over thinking disabled, which
+	// keeps the thoughts unseen.
 	out, _ := anthropicToGemini(t, `{"model":"gemini-2.5-flash","max_tokens":100,"thinking":{"type":"disabled"},
 		"output_config":{"effort":"high"},"messages":[{"role":"user","content":"hi"}]}`, Options{})
-	if got := jsonOf(t, out["generationConfig"].(map[string]any)["thinkingConfig"]); got != `{"includeThoughts":true,"thinkingBudget":24576}` {
+	if got := jsonOf(t, out["generationConfig"].(map[string]any)["thinkingConfig"]); got != `{"thinkingBudget":24576}` {
 		t.Errorf("effort over disabled: %s", got)
 	}
 	// Media in a function response only on Gemini 3 and later, judged by the
