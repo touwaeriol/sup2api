@@ -31,6 +31,8 @@ const liveRates = useLiveRatesStore()
 // Today's figures.
 const overview = ref<UsageOverview | null>(null)
 const overviewError = ref<unknown>(null)
+/** The stamp of the overview shown. */
+const overviewStamp = ref(0)
 const loadingOverview = ref(false)
 async function loadOverview() {
   loadingOverview.value = true
@@ -39,8 +41,10 @@ async function loadOverview() {
   try {
     overview.value = await api.get<UsageOverview>('/usage/overview', { tz: browserTZ() })
     liveRates.adopt(overview.value?.live, stamp)
+    overviewStamp.value = stamp
   } catch (e) {
     overviewError.value = e
+    liveRates.adopt(null, stamp)
   } finally {
     loadingOverview.value = false
   }
@@ -74,8 +78,8 @@ const cards = computed(() => {
     latency: num(today?.latency_ms_avg)
   }
 })
-// The top bar's polled counters: both places change together.
-const throughput = computed(() => throughputFigures(overview.value, t, liveRates.loaded ? liveRates.live : overview.value?.live))
+// The overview's own throughput until a newer read of the counters, then what the top bar shows.
+const throughput = computed(() => throughputFigures(overview.value, t, overviewStamp.value === liveRates.applied ? undefined : liveRates.live))
 const first = computed(() => loadingOverview.value && !overview.value)
 
 // The charts' range: last 7 days by default, automatic granularity.

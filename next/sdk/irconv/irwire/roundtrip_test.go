@@ -29,7 +29,7 @@ func fullRequest() *canon.Request {
 		Protocol:  "anthropic.messages",
 		Model:     "claude-sonnet-4-5",
 		Stream:    true,
-		Reply:     canon.ReplyOptions{IncludeUsage: true, LegacyFunctions: true},
+		Reply:     canon.ReplyOptions{IncludeUsage: true, LegacyFunctions: true, ReasoningUnrequested: true},
 		MaxTokens: 4096,
 		MaxPath:   "sampling.max_tokens",
 		System: []canon.Part{

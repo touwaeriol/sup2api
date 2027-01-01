@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { SField } from '@sub2api/ui'
 import { i18n } from '@/i18n'
 import type { ApiKey, Group } from '@/api/types'
 import KeyEditor from './KeyEditor.vue'
@@ -61,6 +62,33 @@ describe('API key editor', () => {
     await flushPromises()
     expect(w.emitted('update:open')).toBeUndefined()
     expect(w.text()).toContain('invalid IP')
+  })
+  it.each([['a new key', null], ['an existing key', key]])('shows the caps and quota the server would refuse in their fields, for %s', async (_, apiKey) => {
+    const w = render(apiKey)
+    const error = (field: string) => w.findAllComponents(SField).find((f) => f.find(`[data-testid="key-limit-${field}"]`).exists())!.props('error')
+    const values = { rpm_limit: '1.5', tpm_limit: '-1', max_concurrency: '100001', quota_limit: '-0.01' }
+    await input(w, 'key-name').setValue('laptop')
+    for (const [field, v] of Object.entries(values)) await input(w, `key-limit-${field}`).setValue(v)
+    await input(w, 'save-key').trigger('click')
+    await flushPromises()
+    expect(Object.keys(values).map(error)).toEqual([
+      '请输入 0 到 1,000,000 之间的整数，或留空',
+      '请输入 0 到 1,000,000,000,000 之间的整数，或留空',
+      '请输入 0 到 100,000 之间的整数，或留空',
+      '额度不能为负，留空表示不限'
+    ])
+    for (const field of Object.keys(values)) expect(w.text()).toContain(error(field))
+    expect(post).not.toHaveBeenCalled()
+    expect(patch).not.toHaveBeenCalled()
+
+    // Emptied, they are unlimited: the errors go and the form is sent.
+    for (const field of Object.keys(values)) await input(w, `key-limit-${field}`).setValue('')
+    await input(w, 'save-key').trigger('click')
+    await flushPromises()
+    expect(Object.keys(values).map(error).filter(Boolean)).toEqual([])
+    const request = apiKey ? patch : post
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(request.mock.calls[0][1]).toMatchObject({ rpm_limit: 0, tpm_limit: 0, max_concurrency: 0, quota_limit: 0 })
   })
   it('resets the used quota after confirmation, staying open and handing the key as it is now to its owner', async () => {
     const k = { ...key }

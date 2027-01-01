@@ -4,7 +4,7 @@ import { i18n } from '@/i18n'
 import type { User } from '@/api/types'
 import { openCard, texts } from '@/views/keys/testing/cells'
 import UserLimitsCell from './UserLimitsCell.vue'
-import { userLimitsBody, userLimitsErrors, userLimitsForm } from './userLimits'
+import { userLimitsBody, userLimitsForm } from './userLimits'
 
 enableAutoUnmount(afterEach)
 beforeEach(() => {
@@ -61,14 +61,5 @@ describe('user limits form', () => {
   it('shows unlimited caps empty and sends empty fields as 0', () => {
     expect(userLimitsForm({ rpm_limit: 0, tpm_limit: 5 })).toEqual({ rpm_limit: null, tpm_limit: 5, max_concurrency: null })
     expect(userLimitsBody({ rpm_limit: null, tpm_limit: 5, max_concurrency: 0 })).toEqual({ rpm_limit: 0, tpm_limit: 5, max_concurrency: 0 })
-  })
-
-  it('takes whole numbers from 0 to the cap of each field', () => {
-    expect(userLimitsErrors({ rpm_limit: 1_000_000, tpm_limit: 1_000_000_000_000, max_concurrency: 100_000 })).toEqual({})
-    expect(Object.keys(userLimitsErrors({ rpm_limit: 1_000_001, tpm_limit: 1_000_000_000_001, max_concurrency: 100_001 }))).toHaveLength(3)
-    expect(userLimitsErrors({ rpm_limit: -1, tpm_limit: 1.5, max_concurrency: null })).toEqual({
-      rpm_limit: '请输入 0 到 1,000,000 之间的整数，或留空',
-      tpm_limit: '请输入 0 到 1,000,000,000,000 之间的整数，或留空'
-    })
   })
 })

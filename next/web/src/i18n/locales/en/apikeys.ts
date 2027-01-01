@@ -33,6 +33,7 @@ export default {
     rpm: 'Requests / min (RPM)',
     tpm: 'Tokens / min (TPM)',
     concurrency: 'Max concurrency',
+    invalid: 'Enter a whole number from 0 to {max}, or leave it empty',
     short: { rpm: 'RPM', tpm: 'TPM', concurrency: 'Concurrent' },
     detail: {
       title: '{name} · Live limits',
@@ -54,6 +55,7 @@ export default {
     remaining: 'Quota left',
     charged: 'Charged so far',
     limit: 'Quota (USD)',
+    negative: 'The quota cannot be negative. Leave it empty for unlimited.',
     hint: 'The quota adds up what requests were charged; once used up, requests get 402. Requests running at the same time count when they finish, so the quota can be passed slightly.',
     used: 'Used {n}',
     reset: 'Reset used',

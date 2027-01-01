@@ -1,0 +1,16 @@
+{
+  "model": "gpt-5",
+  "max_tokens": 32000,
+  "thinking": {
+    "type": "disabled"
+  },
+  "output_config": {
+    "effort": "high"
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": "Is 9973 prime?"
+    }
+  ]
+}

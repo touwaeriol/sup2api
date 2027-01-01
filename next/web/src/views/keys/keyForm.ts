@@ -43,6 +43,7 @@ export function keyFormErrors(f: KeyForm): Record<string, string> {
   if (!f.group_id) errors.group_id = 'common.required'
   const exp = fromLocalInput(f.expires_at)
   if (exp && new Date(exp).getTime() <= Date.now()) errors.expires_at = 'apikeys.expiresInPast'
+  if ((f.caps.quota_limit || 0) < 0) errors.quota_limit = 'apikeys.quota.negative'
   return errors
 }
 

@@ -1,4 +1,6 @@
 import type { RateLimits } from '@/api/types'
+import { i18n } from '@/i18n'
+import { formatNumber } from '@/utils/format'
 
 /** The rate caps in the order of the form, each with the largest value the server takes. */
 export const RATE_LIMITS = [
@@ -22,3 +24,10 @@ export const rateLimitsBody = (form: RateLimitsForm): RateLimits => ({
   tpm_limit: form.tpm_limit || 0,
   max_concurrency: form.max_concurrency || 0
 })
+
+/** Field errors (translated) of values the server would refuse: caps are whole numbers from 0 to their maximum. */
+export function rateLimitsErrors(form: RateLimitsForm): Record<string, string> {
+  const body = rateLimitsBody(form)
+  const bad = RATE_LIMITS.filter(({ field, max }) => !Number.isInteger(body[field]) || body[field] < 0 || body[field] > max)
+  return Object.fromEntries(bad.map(({ field, max }) => [field, i18n.global.t('apikeys.limits.invalid', { max: formatNumber(max) })]))
+}

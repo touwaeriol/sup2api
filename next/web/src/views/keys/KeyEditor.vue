@@ -4,6 +4,7 @@ import { useI18n } from 'vue-i18n'
 import { api, type ConfirmOptions } from '@sub2api/host'
 import { SButton, SCode, SField, SInput, SFormModal, SSelect, STextarea, confirm, toast } from '@sub2api/ui'
 import type { ApiKey, Group } from '@/api/types'
+import { rateLimitsErrors } from '@/components/limits/rateLimitForm'
 import { usePlatforms } from '@/composables/platforms'
 import { notifyError } from '@/utils/errors'
 import { applyFormError } from '@/utils/formErrors'
@@ -45,7 +46,8 @@ const close = () => !saving.value && emit('update:open', false)
 
 async function save() {
   if (saving.value) return
-  errors.value = Object.fromEntries(Object.entries(keyFormErrors(form.value)).map(([k, v]) => [k, t(v)]))
+  const fields = Object.entries(keyFormErrors(form.value)).map(([k, v]) => [k, t(v)])
+  errors.value = { ...Object.fromEntries(fields), ...rateLimitsErrors(form.value.caps) }
   if (Object.keys(errors.value).length) return
   saving.value = true
   try {

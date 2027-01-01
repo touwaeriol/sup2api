@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -53,10 +54,14 @@ func (m *realHubMockOpenAI) lastHTTP(path string) (last realHubUpstreamHTTP, cou
 	return last, count
 }
 
-// wantLinuxTUI checks the client identity of a new account: the official terminal client on Linux.
-func wantLinuxTUI(t *testing.T, what, originator, userAgent string) {
+// macDesktopUserAgent is the User-Agent of the official Desktop app on an Apple Silicon Mac. New accounts are spread
+// over several macOS releases, and the Desktop build moves on its own.
+var macDesktopUserAgent = regexp.MustCompile(`^Codex Desktop/0\.180\.0 \(Mac OS \d+\.\d+\.\d+; arm64\) unknown \(Codex Desktop; \d+\.\d+\.\d+\)$`)
+
+// wantMacDesktop checks the client identity of a new account: the official Desktop app on macOS.
+func wantMacDesktop(t *testing.T, what, originator, userAgent string) {
 	t.Helper()
-	if originator != "codex-tui" || !strings.HasPrefix(userAgent, "codex-tui/0.180.0 (") || strings.Contains(userAgent, "Mac OS") || strings.Contains(userAgent, "Windows") {
+	if originator != "Codex Desktop" || !macDesktopUserAgent.MatchString(userAgent) {
 		t.Errorf("%s: originator %q, User-Agent %q", what, originator, userAgent)
 	}
 }
@@ -124,7 +129,7 @@ func TestCodexRealHubProxyTestAndNewIdentityTwoNodeE2E(t *testing.T) {
 					t.Errorf("node %d, %s: the proxy test sent a login", node+1, name)
 				}
 				// The official client names no originator to this endpoint.
-				wantLinuxTUI(t, "the proxy test", "codex-tui", req.Headers.Get("User-Agent"))
+				wantMacDesktop(t, "the proxy test", "Codex Desktop", req.Headers.Get("User-Agent"))
 			}
 
 			_, sent := openAI.lastHTTP(usagePath)
@@ -159,9 +164,9 @@ func TestCodexRealHubProxyTestAndNewIdentityTwoNodeE2E(t *testing.T) {
 		"credentials": map[string]any{"account_api_key": creds.Get("account_api_key").String(), "remote_account_id": creds.Get("remote_account_id").Int()},
 	}).Get("id").Int()
 
-	t.Run("a new account is a Linux terminal client", func(t *testing.T) {
+	t.Run("a new account is a macOS Desktop client", func(t *testing.T) {
 		stored := hub.adminCall(t, http.MethodGet, remotePath, nil)
-		wantLinuxTUI(t, "stored", stored.Get("originator").String(), stored.Get("user_agent").String())
+		wantMacDesktop(t, "stored", stored.Get("originator").String(), stored.Get("user_agent").String())
 		api.mustOK(http.MethodPost, "/prices", map[string]any{"model": "gpt-6-sol", "mode": "expression", "expression": "p*2 + c*10", "note": "new"})
 		api.mustOK(http.MethodPost, fmt.Sprintf("/users/%d/balance/adjust", adminID), map[string]any{"amount": "100", "credit": true, "note": "seed"}, "Idempotency-Key", "codex-new")
 		key := api.mustOK(http.MethodPost, "/me/api-keys", map[string]any{"name": "new", "group_id": group}).Get("key").String()
@@ -170,7 +175,7 @@ func TestCodexRealHubProxyTestAndNewIdentityTwoNodeE2E(t *testing.T) {
 				return send(t, http.MethodPost, nodes[node].baseURL+"/v1/responses", key, map[string]any{"model": "gpt-6-sol", "input": "hello"}).status == http.StatusOK
 			})
 			turn, _ := openAI.lastResponsesHTTP()
-			wantLinuxTUI(t, "the turn", turn.Headers.Get("Originator"), turn.Headers.Get("User-Agent"))
+			wantMacDesktop(t, "the turn", turn.Headers.Get("Originator"), turn.Headers.Get("User-Agent"))
 			if got := turn.Headers.Get("User-Agent"); got != stored.Get("user_agent").String() {
 				t.Errorf("node %d sends %q, stored %q", node+1, got, stored.Get("user_agent").String())
 			}

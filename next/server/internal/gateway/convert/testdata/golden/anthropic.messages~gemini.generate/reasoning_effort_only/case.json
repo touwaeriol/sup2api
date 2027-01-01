@@ -1,0 +1,9 @@
+{
+  "client_endpoint": "messages",
+  "upstream_endpoint": "generate_content",
+  "options": {
+    "model": "gemini-2.5-flash",
+    "stream": false
+  },
+  "note": "An effort without thinking: the effort goes through, the thinking is not asked for."
+}

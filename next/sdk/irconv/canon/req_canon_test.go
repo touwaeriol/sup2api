@@ -349,7 +349,7 @@ func TestAnthropicToResponses(t *testing.T) {
 		]}`, Options{})
 	expectJSON(t, j, map[string]string{
 		"store": "false", "max_output_tokens": "16", "instructions": "sys", "service_tier": "default",
-		"reasoning.effort": "xhigh", "reasoning.summary": "auto", "text.format.type": "json_schema", "text.format.strict": "false",
+		"reasoning": `{"effort":"xhigh"}`, "text.format.type": "json_schema", "text.format.strict": "false",
 		"input.#": "3", "input.0.content.0.type": "input_file", "input.0.content.0.file_data": "data:application/pdf;base64,JV",
 		"input.0.content.0.filename": "f.pdf", "input.1.type": "function_call", "input.1.arguments": "{}",
 		"input.2.type": "function_call_output", "input.2.output": "fine",

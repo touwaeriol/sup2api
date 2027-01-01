@@ -1,0 +1,9 @@
+{
+  "client_endpoint": "messages",
+  "upstream_endpoint": "chat_completions",
+  "options": {
+    "model": "gpt-5",
+    "stream": false
+  },
+  "note": "Thinking the client wants summarized: a chat upstream cannot be told so and loses display."
+}

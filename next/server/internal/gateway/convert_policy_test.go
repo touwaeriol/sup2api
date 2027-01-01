@@ -211,6 +211,25 @@ func TestLossPolicies(t *testing.T) {
 	}
 }
 
+// A strict group takes a request whose thinking display the upstream is asked
+// for, and still refuses one the upstream cannot be told of.
+func TestStrictPolicyTakesSummarizedThinking(t *testing.T) {
+	const body = `{"model":"m","max_tokens":32000,"thinking":{"type":"adaptive","display":"summarized"},"messages":[{"role":"user","content":"hi"}]}`
+	for upstream, admitted := range map[string]bool{"openai.responses": true, "gemini.generate": true, "openai.chat": false} {
+		conv, ok := convert.Default().Resolve("anthropic.messages", upstream)
+		if !ok {
+			t.Fatalf("no conversion to %s", upstream)
+		}
+		c, route := policyCall(body), &typeRoute{conv: conv, upstream: upstream}
+		if !c.prepareRoute(context.Background(), route, &core.AccountRef{}) {
+			t.Fatalf("%s: not converted", upstream)
+		}
+		if got := c.admits(route, core.LossPolicyStrict); got != admitted {
+			t.Errorf("%s: admitted %v, refusal %+v", upstream, got, c.unsupportedConversion())
+		}
+	}
+}
+
 func TestConversionTrace(t *testing.T) {
 	c := policyCall("{}")
 	if c.conversionTrace() != nil {

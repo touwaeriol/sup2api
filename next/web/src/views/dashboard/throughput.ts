@@ -12,20 +12,22 @@ export interface ThroughputFigures {
 }
 
 /**
- * Throughput of an overview: the last minute and the requests in flight when
- * they are live (the overview's counters unless given newer ones), else the
- * average of the last 5 minutes.
+ * Throughput of an overview: the last minute and the requests in flight
+ * (`live`, else the overview's own counters), or the average of the last 5
+ * minutes when the overview came without them. null stands for counters that
+ * could not be read: the average is as old as the overview, so the figures
+ * are '—' instead.
  */
 export function throughputFigures(overview: UsageOverview | null, t: Translate, live: RateLive | null | undefined = overview?.live): ThroughputFigures {
-  if (live) {
+  if (live === undefined) {
     return {
-      value: t('dashboard.user.rpm', { n: formatNumber(live.rpm) }),
-      sub: t('dashboard.user.liveTpm', { n: formatTokens(live.tpm) }),
-      sub2: t('dashboard.user.liveConcurrency', { n: formatNumber(live.concurrency) })
+      value: t('dashboard.user.rpm', { n: formatNumber(num(overview?.last_5m.requests) / 5, 1) }),
+      sub: t('dashboard.user.tpm', { n: formatTokens(num(overview?.last_5m.tokens) / 5) })
     }
   }
   return {
-    value: t('dashboard.user.rpm', { n: formatNumber(num(overview?.last_5m.requests) / 5, 1) }),
-    sub: t('dashboard.user.tpm', { n: formatTokens(num(overview?.last_5m.tokens) / 5) })
+    value: t('dashboard.user.rpm', { n: formatNumber(live?.rpm) }),
+    sub: t('dashboard.user.liveTpm', { n: live ? formatTokens(live.tpm) : '—' }),
+    sub2: t('dashboard.user.liveConcurrency', { n: formatNumber(live?.concurrency) })
   }
 }

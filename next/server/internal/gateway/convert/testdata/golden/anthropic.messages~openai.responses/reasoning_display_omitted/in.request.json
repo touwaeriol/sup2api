@@ -1,0 +1,15 @@
+{
+  "model": "gpt-5",
+  "max_tokens": 32000,
+  "thinking": {
+    "type": "enabled",
+    "budget_tokens": 16000,
+    "display": "omitted"
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": "Is 9973 prime?"
+    }
+  ]
+}

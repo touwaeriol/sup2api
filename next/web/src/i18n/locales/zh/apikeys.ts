@@ -52,6 +52,7 @@ export default {
     rpm: '每分钟请求（RPM）',
     tpm: '每分钟 Token（TPM）',
     concurrency: '最大并发',
+    invalid: '请输入 0 到 {max} 之间的整数，或留空',
     short: { rpm: 'RPM', tpm: 'TPM', concurrency: '并发' },
     detail: {
       title: '{name} · 实时限速',
@@ -73,6 +74,7 @@ export default {
     remaining: '剩余额度',
     charged: '已累计计费',
     limit: '额度（美元）',
+    negative: '额度不能为负，留空表示不限',
     hint: '额度按实际扣费累计，用完后请求返回 402；同时进行的请求在结束后才计入，可能略超额度。',
     used: '已用 {n}',
     reset: '清零已用',

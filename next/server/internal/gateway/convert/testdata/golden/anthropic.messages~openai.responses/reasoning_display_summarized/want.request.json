@@ -1,0 +1,21 @@
+{
+  "input": [
+    {
+      "content": [
+        {
+          "text": "Is 9973 prime?",
+          "type": "input_text"
+        }
+      ],
+      "role": "user",
+      "type": "message"
+    }
+  ],
+  "max_output_tokens": 32000,
+  "model": "gpt-5",
+  "reasoning": {
+    "effort": "high",
+    "summary": "auto"
+  },
+  "store": false
+}

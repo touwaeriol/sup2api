@@ -1,0 +1,9 @@
+{
+  "client_endpoint": "messages",
+  "upstream_endpoint": "responses",
+  "options": {
+    "model": "gpt-5",
+    "stream": false
+  },
+  "note": "An effort with thinking disabled: the effort goes through, the thinking is not asked for."
+}

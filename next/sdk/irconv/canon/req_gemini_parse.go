@@ -499,7 +499,7 @@ func (p *geminiParser) genMember(k string, v any, path string) (err error) {
 	case "responseModalities":
 		err = p.modalities(v, path)
 	case "thinkingConfig":
-		c.Reasoning, err = readGeminiThinking(v, path, p.l)
+		err = p.thinkingConfig(v, path)
 	case "responseMimeType", "responseSchema", "responseJsonSchema":
 		// responseFormat
 	default:
@@ -509,6 +509,18 @@ func (p *geminiParser) genMember(k string, v any, path string) (err error) {
 			c.param(path, path, v)
 		}
 	}
+	return err
+}
+
+// thinkingConfig reads the effort, and whether the client wants to see the
+// thoughts: Gemini shows them for includeThoughts alone.
+func (p *geminiParser) thinkingConfig(v any, path string) (err error) {
+	c := p.c
+	if c.Reasoning, err = readGeminiThinking(v, path, p.l); err != nil || c.Reasoning == nil {
+		return err
+	}
+	o, err := jobj(v, path) // readGeminiThinking left its names in camel case
+	c.Reply.ReasoningUnrequested = o["includeThoughts"] != true
 	return err
 }
 
