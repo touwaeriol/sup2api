@@ -51,7 +51,7 @@ jobs:
   # checkout or holding a runner slot during next CI. Weekly schedule and
   # workflow_dispatch always run the full scan.
   backend-security:
-    runs-on: namespace-profile-linux-amd64
+    runs-on: &linux ${{ vars.KILN_SPOT == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && format('gcp-spot-linux-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - name: Check whether legacy backend paths changed
@@ -118,7 +118,7 @@ jobs:
   # 4-worker parallel pool so all 4 vCPUs stay busy while keeping per-module
   # ::group:: logs clean.
   next-security:
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     timeout-minutes: 20
     env:
       GOFLAGS: -buildvcs=false
@@ -226,7 +226,7 @@ jobs:
           key: ${{ steps.go-cache.outputs.cache-primary-key }}
 
   frontend-security:
-    runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    runs-on: *linux
     steps:
       - name: Check whether legacy frontend paths changed
         id: filter

@@ -53,7 +53,7 @@ env:
 jobs:
   meta:
     name: validate tag
-    runs-on: namespace-profile-linux-amd64
+    runs-on: &linux ${{ vars.KILN_SPOT == 'true' && format('gcp-spot-linux-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
     permissions:
       contents: read
     outputs:
@@ -122,7 +122,7 @@ jobs:
     name: build core
     needs: [meta, gate]
     if: needs.meta.outputs.line == 'core'
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     permissions:
       contents: read
     # Plugins are packed with the GORM model check (sub2api-plugin db check).
@@ -206,7 +206,7 @@ jobs:
     name: build gateway
     needs: [meta, gate]
     if: needs.meta.outputs.line == 'gateway'
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     permissions:
       contents: read
       packages: write
@@ -273,7 +273,7 @@ jobs:
     name: package
     needs: [meta, core-build, gateway-build]
     if: ${{ !cancelled() && (needs.core-build.result == 'success' || needs.gateway-build.result == 'success') }}
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     environment: release
     permissions:
       contents: read
@@ -344,7 +344,7 @@ jobs:
     name: publish
     needs: [meta, gateway-build, package]
     if: ${{ !cancelled() && needs.package.result == 'success' && needs.meta.outputs.dry_run != 'true' }}
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     permissions:
       contents: write
       packages: write

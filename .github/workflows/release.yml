@@ -34,7 +34,7 @@ env:
 
 jobs:
   prepare:
-    runs-on: namespace-profile-linux-amd64
+    runs-on: &linux ${{ vars.KILN_SPOT == 'true' && format('gcp-spot-linux-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
     outputs:
       sha: ${{ steps.plan.outputs.sha }}
       owner_lower: ${{ steps.plan.outputs.owner_lower }}
@@ -82,7 +82,7 @@ jobs:
 
   build-frontend:
     needs: prepare
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     steps:
       - uses: actions/checkout@v6
         with:
@@ -107,7 +107,7 @@ jobs:
 
   build-binaries:
     needs: [prepare, build-frontend]
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
@@ -192,7 +192,7 @@ jobs:
 
   release:
     needs: [prepare, build-binaries]
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     permissions:
       contents: write
       packages: write
@@ -378,7 +378,7 @@ jobs:
   sync-version-file:
     needs: [prepare, release]
     if: ${{ needs.release.result == 'success' && needs.prepare.outputs.dry_run != 'true' }}
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     permissions:
       contents: write
     env:

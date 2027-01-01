@@ -76,7 +76,7 @@ jobs:
   #   PostgreSQL 16),
   #   hub-docker (every next/hubs/*/Dockerfile: build, start, smoke test),
   #   server, server-race (includes gateway)
-  #   next-ci-result (2x4): needs all of them; the one check to require.
+  #   next-ci-result: needs all of them; the one check to require.
   #
   # Go caches are split into two layers and saved on both develop and main
   # pushes (main is the default branch, so PRs targeting main and release tag
@@ -90,7 +90,7 @@ jobs:
   # -------------------------------------------------------------- sdk / tools
   sdk-tools:
     name: sdk, tools and e2e
-    runs-on: namespace-profile-linux-amd64
+    runs-on: &linux ${{ vars.KILN_SPOT == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && format('gcp-spot-linux-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
     services:
       postgres:
         image: postgres:16
@@ -232,7 +232,7 @@ jobs:
   # ---------------------------------------------------------------- plugins
   plugins:
     name: plugins
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     services:
       postgres:
         image: postgres:16
@@ -337,7 +337,7 @@ jobs:
   # (-tags embedcli) and runs the tests that drive the real helpers.
   rust-check:
     name: Rust bridges (fmt, clippy, test)
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -382,7 +382,7 @@ jobs:
 
   rust-release:
     name: Rust bridges (release build)
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     services:
       postgres:
         image: postgres:16
@@ -537,7 +537,7 @@ jobs:
   # built with, so a new official release does not break unrelated changes.
   hub-docker:
     name: Hub images (build and smoke test)
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     services:
       postgres:
         image: postgres:16
@@ -590,7 +590,7 @@ jobs:
   # does not extend this critical-path job.
   server:
     name: server (with PostgreSQL and Redis)
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     services:
       postgres:
         image: postgres:16
@@ -689,7 +689,7 @@ jobs:
   # with the same services and DSNs as the server job.
   server-race:
     name: update coordination race checks (with PostgreSQL and Redis)
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     services:
       postgres:
         image: postgres:16
@@ -792,7 +792,7 @@ jobs:
   # every Hub console with its production build.
   web:
     name: web console
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -851,7 +851,7 @@ jobs:
   # all 4 cores by next-check-plugin-ui.sh.
   plugin-ui:
     name: plugin UIs
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -893,7 +893,7 @@ jobs:
       - server-race
       - web
       - plugin-ui
-    runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    runs-on: *linux
     steps:
       - name: Every next CI job succeeded
         env:

@@ -63,7 +63,7 @@ concurrency:
 jobs:
   resolve:
     name: resolve tags
-    runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    runs-on: &linux ${{ vars.KILN_SPOT == 'true' && format('gcp-spot-linux-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
     outputs:
       tags: ${{ steps.tags.outputs.tags }}
       platforms: ${{ steps.tags.outputs.platforms }}
@@ -82,7 +82,7 @@ jobs:
           persist-credentials: false
       - id: tags
         run: |
-          all='[{"platform":"linux/amd64","key":"linux-amd64","runner":"namespace-profile-linux-amd64"}]'
+          all='[{"platform":"linux/amd64","key":"linux-amd64"}]'
           append=false
           if [ "$EVENT" = workflow_dispatch ]; then
             if ! printf '%s' "$INPUT_TAG" | grep -Eq '^plugin-[a-z0-9_]+-v[0-9A-Za-z.+-]+$'; then
@@ -114,7 +114,7 @@ jobs:
     name: shared packages
     needs: resolve
     if: needs.resolve.outputs.tags != '[]'
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     services:
       postgres:
         image: postgres:16
@@ -248,7 +248,7 @@ jobs:
       fail-fast: false
       matrix:
         plat: ${{ fromJSON(needs.resolve.outputs.platforms) }}
-    runs-on: ${{ matrix.plat.runner }}
+    runs-on: *linux
     env:
       TAGS: ${{ needs.resolve.outputs.tags }}
       PLATFORM: ${{ matrix.plat.platform }}
@@ -348,7 +348,7 @@ jobs:
     name: compare packages
     needs: [resolve, build]
     if: needs.resolve.outputs.tags != '[]'
-    runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    runs-on: *linux
     env:
       TAGS: ${{ needs.resolve.outputs.tags }}
       APPEND: ${{ needs.resolve.outputs.append }}
@@ -408,7 +408,7 @@ jobs:
     name: publish releases
     needs: [resolve, shared, verify]
     if: needs.resolve.outputs.tags != '[]'
-    runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    runs-on: *linux
     permissions:
       contents: write
     env:

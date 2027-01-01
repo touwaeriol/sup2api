@@ -50,7 +50,7 @@ concurrency:
 
 jobs:
   shell:
-    runs-on: namespace-profile-macos-arm64
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v6
       - name: Check deployment scripts
@@ -63,7 +63,7 @@ jobs:
           /bin/sh deploy/test-caddyfile-cache.sh
 
   test:
-    runs-on: namespace-profile-linux-amd64
+    runs-on: &linux ${{ vars.KILN_SPOT == 'true' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && format('gcp-spot-linux-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v6
       - name: Check Docker Compose simple mode environment
@@ -103,15 +103,9 @@ jobs:
             ~/go/pkg/mod
           key: ${{ steps.go-cache.outputs.cache-primary-key }}
 
-  # The two short Linux checks (release-helpers ran ~9 s, frontend ~80 s) in
-  # one job on a 2 vCPU / 4 GB machine: each used to hold a 4 vCPU slot of the
-  # Namespace concurrency limit and wait minutes for it. Namespace's
-  # nscloud-<image>-<arch>-<cpu>x<mem> label (no profile in this repository
-  # has that shape); ubuntu-24.04 is the image namespace-profile-linux-amd64
-  # runs.
   frontend-release-helpers:
     name: frontend and release helpers
-    runs-on: nscloud-ubuntu-24.04-amd64-2x4
+    runs-on: *linux
     steps:
       - uses: actions/checkout@v6
       # ------------------------------------------------- release helpers
@@ -141,7 +135,7 @@ jobs:
         run: make test-frontend
 
   golangci-lint:
-    runs-on: namespace-profile-linux-amd64
+    runs-on: *linux
     steps:
       - uses: actions/checkout@v6
       - id: setup-go

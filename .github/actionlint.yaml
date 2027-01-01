@@ -1,7 +1,3 @@
-# actionlint configuration: the Namespace runner labels this repository's
-# workflows use (profiles and the nscloud-* machine-shape labels).
 self-hosted-runner:
   labels:
-    - namespace-profile-linux-amd64
-    - namespace-profile-macos-arm64
-    - nscloud-ubuntu-24.04-amd64-2x4
+    - "gcp-spot-linux-*"
