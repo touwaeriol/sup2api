@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/account"
 	"github.com/Sub2API-Devs/sup2api/next/hubs/codex/internal/engine/bgtelemetry"
@@ -36,6 +37,7 @@ type UpstreamInput struct {
 	RestoredLineage     *wiredisguise.LineageOverride
 	ReplaceActiveTurn   bool
 	OutHandshakeLineage *WSHandshakeLineage
+	Timezone            *time.Location // of the account; nil is Etc/UTC
 }
 
 // SimulateUpstream shapes one HTTP or WebSocket /responses request in a single
@@ -124,6 +126,7 @@ func (s *Simulator) SimulateUpstream(ctx context.Context, req UpstreamInput) (*p
 		RectifyEncrypted:         !req.WebSocket && rectifyEnabled,
 		EncryptedRectifyDisabled: !rectifyEnabled,
 		NowMs:                    nowMs,
+		Timezone:                 req.Timezone,
 	})
 	if err != nil {
 		if active {

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/tidwall/gjson"
 	"google.golang.org/grpc/codes"
@@ -25,6 +26,7 @@ type ShapeOptions struct {
 	RectifyEncrypted         bool // HTTP only
 	EncryptedRectifyDisabled bool
 	NowMs                    int64
+	Timezone                 *time.Location // what official requests show; nil is Etc/UTC
 }
 
 // BodyAnalyticsSpec carries post-rewrite turn configuration and tool registration facts
@@ -80,7 +82,7 @@ func ShapeRequest(
 	ids = ids.withAgentDefaults(agent)
 	ids.EncryptedRectifyDisabled = ids.EncryptedRectifyDisabled || opts.EncryptedRectifyDisabled
 	nowMs := cmp.Or(opts.NowMs, ids.NowMs)
-	shapedBody, info, err := shapeBodyMode(body, env, opts.InboundHeaders, ids, nowMs)
+	shapedBody, info, err := shapeBodyMode(body, env, opts.InboundHeaders, ids, nowMs, opts.Timezone)
 	if err != nil {
 		return ShapedRequest{}, err
 	}
@@ -108,6 +110,7 @@ func shapeBodyMode(
 	inboundHeaders map[string]string,
 	ids TurnIdentity,
 	nowMs int64,
+	timezone *time.Location,
 ) ([]byte, BodyInfo, error) {
 	d, err := jsonedit.Parse(body)
 	if err != nil || !d.Root().IsObject() {
@@ -155,7 +158,7 @@ func shapeBodyMode(
 	addDelivery := env.PopulateDefaults && (official || !asksForReasoningSummary(root))
 	stripAndApplyTransportFields(d, root, ws, env.EmulateClient, addDelivery, reasoningSummary)
 
-	finalInput := rewriteAndBuildFinalInput(body, inField, atItem, slots, ids, prewarm, isRLite, env.EmulateClient, profile)
+	finalInput := rewriteAndBuildFinalInput(body, inField, atItem, slots, ids, newEnvClock(ids.NowMs, timezone), prewarm, isRLite, env.EmulateClient, profile)
 	if inField.Exists() {
 		d.Replace(inField, []byte("null"))
 	} else {

@@ -68,6 +68,7 @@ func (e *Engine) shapeResponsesRequest(
 		RestoredLineage:     opts.restored,
 		ReplaceActiveTurn:   opts.replaceTurn,
 		OutHandshakeLineage: opts.outHandshake,
+		Timezone:            e.EffectiveTimezone(acc.TimezoneChoice()),
 	})
 	if err != nil {
 		return nil, creds, err

@@ -140,14 +140,14 @@ func rewriteOneInputObject(
 	idx int,
 	effTurnID string,
 	ids TurnIdentity,
-	scrubNowMs int64,
+	clock envClock,
 	scrubEnvContext, allowCustomBase, responsesLite, emulateClient bool,
 	profile ModelProfile,
 	mappableCallIDs map[string]bool,
 ) []byte {
 	workSlice := elemSlice
 	if scrubEnvContext {
-		workSlice = scrubMessageEnvContext(elemSlice, scrubNowMs)
+		workSlice = scrubMessageEnvContext(elemSlice, clock)
 	}
 	var dropItem bool
 	edited, err := jsonedit.Edit(workSlice, func(sub *jsonedit.Doc) {

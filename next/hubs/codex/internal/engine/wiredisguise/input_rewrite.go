@@ -194,26 +194,26 @@ func rewriteAndBuildFinalInput(
 	atItem []byte,
 	slots preparedPromptSlots,
 	ids TurnIdentity,
+	clock envClock,
 	prewarm, responsesLite, emulateClient bool,
 	profile ModelProfile,
 ) []byte {
-	scrubNowMs := ids.NowMs
 	leadAll := collectNonEmptyItems(atItem, slots.slot1Base, slots.slot2Dev)
 	switch {
 	case !input.Exists() || input.Type == gjson.Null:
 		return joinJSONArray(leadAll)
 	case input.Type == gjson.String:
-		return rewriteStringInput(src, input, leadAll, ids, scrubNowMs, slots.official, prewarm, responsesLite)
+		return rewriteStringInput(src, input, leadAll, ids, clock, slots.official, prewarm, responsesLite)
 	case input.IsObject():
-		return rewriteSingleObjectInput(src, input, atItem, slots, leadAll, ids, scrubNowMs, prewarm, responsesLite, emulateClient, profile)
+		return rewriteSingleObjectInput(src, input, atItem, slots, leadAll, ids, clock, prewarm, responsesLite, emulateClient, profile)
 	case input.IsArray():
-		return rewriteArrayInput(src, input, atItem, slots, ids, scrubNowMs, prewarm, responsesLite, emulateClient, profile)
+		return rewriteArrayInput(src, input, atItem, slots, ids, clock, prewarm, responsesLite, emulateClient, profile)
 	default:
 		return sliceOfResult(src, input)
 	}
 }
 
-func rewriteStringInput(src []byte, input gjson.Result, leadItems [][]byte, ids TurnIdentity, scrubNowMs int64, scrubEnvContext, prewarm, responsesLite bool) []byte {
+func rewriteStringInput(src []byte, input gjson.Result, leadItems [][]byte, ids TurnIdentity, clock envClock, scrubEnvContext, prewarm, responsesLite bool) []byte {
 	firstTurnID := ids.TurnID
 	if prewarm {
 		firstTurnID = ""
@@ -224,7 +224,7 @@ func rewriteStringInput(src []byte, input gjson.Result, leadItems [][]byte, ids 
 	}
 	cleanedText := input.Str
 	if scrubEnvContext {
-		cleanedText = scrubEnvironmentContextBlocks(input.Str, scrubNowMs)
+		cleanedText = scrubEnvironmentContextBlocks(input.Str, clock)
 		if cleanedText != input.Str {
 			rawStrLiteral = marshalJSONNoEscape(cleanedText)
 		}
@@ -242,7 +242,7 @@ func rewriteSingleObjectInput(
 	slots preparedPromptSlots,
 	leadAll [][]byte,
 	ids TurnIdentity,
-	scrubNowMs int64,
+	clock envClock,
 	prewarm, responsesLite, emulateClient bool,
 	profile ModelProfile,
 ) []byte {
@@ -263,7 +263,7 @@ func rewriteSingleObjectInput(
 	}
 	mappableCallIDs := collectMappableCallIDs(input, ids.ForceSalted)
 	allowCustomBase := slots.official && len(slots.slot1Base) == 0
-	editedObj := rewriteOneInputObject(sliceOfResult(src, input), 0, firstTurnID, ids, scrubNowMs, slots.official, allowCustomBase, responsesLite, emulateClient, profile, mappableCallIDs)
+	editedObj := rewriteOneInputObject(sliceOfResult(src, input), 0, firstTurnID, ids, clock, slots.official, allowCustomBase, responsesLite, emulateClient, profile, mappableCallIDs)
 	if len(atItem) == 0 && isAdditionalToolsItem(input) {
 		return joinJSONArray(collectNonEmptyItems(editedObj, slots.slot1Base, slots.slot2Dev))
 	}
@@ -279,7 +279,7 @@ func rewriteArrayInput(
 	atItem []byte,
 	slots preparedPromptSlots,
 	ids TurnIdentity,
-	scrubNowMs int64,
+	clock envClock,
 	prewarm, responsesLite, emulateClient bool,
 	profile ModelProfile,
 ) []byte {
@@ -299,7 +299,7 @@ func rewriteArrayInput(
 			elemTurn = perElemTurnID[idx]
 		}
 		allowCustomBase := slots.official && len(slots.slot1Base) == 0 && (idx == 0 || (idx == 1 && leadHasAT))
-		return rewriteOneInputObject(sliceOfResult(src, kept[idx]), idx, elemTurn, ids, scrubNowMs, slots.official, allowCustomBase, responsesLite, emulateClient, profile, mappableCallIDs)
+		return rewriteOneInputObject(sliceOfResult(src, kept[idx]), idx, elemTurn, ids, clock, slots.official, allowCustomBase, responsesLite, emulateClient, profile, mappableCallIDs)
 	}
 
 	outItems := make([][]byte, 0, len(kept)+3)

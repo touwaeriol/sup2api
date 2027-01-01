@@ -41,7 +41,7 @@ func isOfficialCodexBaseInstructions(text string) bool {
 
 // scrubMessageEnvContext normalizes the <environment_context> blocks of an official user message. All other text goes out
 // as sent, local paths included. Never called on third-party text.
-func scrubMessageEnvContext(elemSlice []byte, nowMs int64) []byte {
+func scrubMessageEnvContext(elemSlice []byte, clock envClock) []byte {
 	if !bytes.Contains(elemSlice, []byte("environment_context")) {
 		return elemSlice
 	}
@@ -52,17 +52,17 @@ func scrubMessageEnvContext(elemSlice []byte, nowMs int64) []byte {
 	}
 	content := item.Get("content")
 	if content.Type == gjson.String {
-		return scrubStringContent(elemSlice, content, nowMs)
+		return scrubStringContent(elemSlice, content, clock)
 	}
 	if content.IsArray() {
-		return scrubArrayContent(elemSlice, content, nowMs)
+		return scrubArrayContent(elemSlice, content, clock)
 	}
 	return elemSlice
 }
 
-func scrubStringContent(elemSlice []byte, content gjson.Result, nowMs int64) []byte {
+func scrubStringContent(elemSlice []byte, content gjson.Result, clock envClock) []byte {
 	orig := content.Str
-	next := scrubEnvironmentContextBlocks(orig, nowMs)
+	next := scrubEnvironmentContextBlocks(orig, clock)
 	if next == orig {
 		return elemSlice
 	}
@@ -75,7 +75,7 @@ func scrubStringContent(elemSlice []byte, content gjson.Result, nowMs int64) []b
 	return edited
 }
 
-func scrubArrayContent(elemSlice []byte, content gjson.Result, nowMs int64) []byte {
+func scrubArrayContent(elemSlice []byte, content gjson.Result, clock envClock) []byte {
 	parts := content.Array()
 	if len(parts) == 0 {
 		return elemSlice
@@ -83,7 +83,7 @@ func scrubArrayContent(elemSlice []byte, content gjson.Result, nowMs int64) []by
 	changed := false
 	kept := make([]json.RawMessage, 0, len(parts))
 	for _, part := range parts {
-		editedPart, didChange := scrubContentPart(elemSlice, part, nowMs)
+		editedPart, didChange := scrubContentPart(elemSlice, part, clock)
 		if didChange {
 			changed = true
 		}
@@ -101,14 +101,14 @@ func scrubArrayContent(elemSlice []byte, content gjson.Result, nowMs int64) []by
 	return edited
 }
 
-func scrubContentPart(elemSlice []byte, part gjson.Result, nowMs int64) (json.RawMessage, bool) {
+func scrubContentPart(elemSlice []byte, part gjson.Result, clock envClock) (json.RawMessage, bool) {
 	rawPart := sliceOfResult(elemSlice, part)
 	tField := part.Get("text")
 	if !part.IsObject() || tField.Type != gjson.String {
 		return rawPart, false
 	}
 	orig := tField.Str
-	next := scrubEnvironmentContextBlocks(orig, nowMs)
+	next := scrubEnvironmentContextBlocks(orig, clock)
 	if next == orig {
 		return rawPart, false
 	}

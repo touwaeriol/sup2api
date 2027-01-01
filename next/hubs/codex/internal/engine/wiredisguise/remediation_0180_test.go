@@ -47,7 +47,7 @@ func TestDim4AP1_3EnvironmentContextChildWhitelist(t *testing.T) {
 		"  <subagents>\n    <agent name=\"/root/explorer\" />\n  </subagents>\n" +
 		"</environment_context>"
 
-	if got := scrubEnvironmentContextBlocks(in, nowMs); got != want {
+	if got := scrubEnvironmentContextBlocks(in, newEnvClock(nowMs, nil)); got != want {
 		t.Fatalf("scrubEnvironmentContextBlocks mismatch:\ngot:\n%s\nwant:\n%s", got, want)
 	}
 
@@ -58,7 +58,7 @@ func TestDim4AP1_3EnvironmentContextChildWhitelist(t *testing.T) {
 	} {
 		raw := "<environment_context>\n  <cwd>/repo</cwd>\n  " + tzTag + "\n</environment_context>"
 		wantNorm := "<environment_context>\n  <cwd>/repo</cwd>\n  <current_date>2026-12-27</current_date>\n  <timezone>Etc/UTC</timezone>\n</environment_context>"
-		if got := scrubEnvironmentContextBlocks(raw, nowMs); got != wantNorm {
+		if got := scrubEnvironmentContextBlocks(raw, newEnvClock(nowMs, nil)); got != wantNorm {
 			t.Fatalf("scrubEnvironmentContextBlocks(%s) mismatch:\ngot:\n%s\nwant:\n%s", tzTag, got, wantNorm)
 		}
 	}
